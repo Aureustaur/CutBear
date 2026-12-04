@@ -1,8 +1,6 @@
 <div align="center">
   <img src="assets/cutbear-logo.jpg" alt="CutBear logo" width="180" />
 
-  # CutBear
-
   **Standalone sign-vinyl cutting for the PhotoBear workspace**
 </div>
 
