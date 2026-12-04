@@ -1,7 +1,7 @@
 //! The production pipeline: cleanup, blade compensation, ordering, weeding,
 //! and passes.
 
-use editor_plotter::{CutJob, Point, Polyline};
+use crate::model::{CutJob, Point, Polyline};
 use serde::{Deserialize, Serialize};
 
 use crate::blade::{BladeSettings, compensate};
@@ -236,7 +236,7 @@ fn cleanup(polylines: &[Polyline], options: CleanupOptions) -> (Vec<Polyline>, C
 #[cfg(test)]
 mod tests {
     use super::*;
-    use editor_plotter::CutterSettings;
+    use crate::profile::CutterSettings;
 
     fn square(size: f32) -> Polyline {
         Polyline {

@@ -4,7 +4,7 @@
 //! machine, blade holder, and batch of media needs a scrap test before a
 //! production run.
 
-use editor_plotter::CutterSettings;
+use crate::profile::CutterSettings;
 
 use crate::production::ProductionSettings;
 

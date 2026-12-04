@@ -6,6 +6,5 @@ license.workspace = true
 
 [dependencies]
 editor-core = { path = "../../crates/editor-core" }
-editor-plotter = { path = "../../crates/editor-plotter" }
 serde.workspace = true
 flate2.workspace = true

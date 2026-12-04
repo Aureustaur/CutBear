@@ -8,16 +8,16 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use cutbear_core::{
-    Bounds, MATERIAL_PRESETS, MaterialPreset, PreflightOptions, PreflightReport,
-    ProductionSettings, Severity, apply_production, inspect, material, polyline_length,
+    Bounds, CUSTOM_CUTTER_ID, CUTTER_PROFILES, CustomCutter, CutJob, CutterProfile,
+    CutterSelection, CutterSettings, MATERIAL_PRESETS, MaterialPreset, PlotterError, Point,
+    Polyline, PreflightOptions, PreflightReport, ProductionSettings, SerialFlowControl,
+    SerialParity, Severity, apply_production, cutter_profile, inspect, material, polyline_length,
 };
 use editor_core::{CanvasDoc, ColorRgba8, Layer, LayerId};
 use editor_plotter::{
-    CUTTER_PROFILES, CustomCutter, CutJob, CutLayerInfo, CutLayout, CutPlan, CutterProfile,
-    CutterSelection, CutterSettings, JobEvent, JobHandle, JobProgress, Point, Polyline,
-    RasterTraceMode, RasterTraceSettings, SerialFlowControl, SerialParity, TiledCutPlan,
-    available_ports, build_cut_plan, build_raster_cut_plan, build_selection_cut_plan, cut_layers,
-    cutter_profile, tile_cut_plan,
+    CutLayerInfo, CutLayout, CutPlan, JobEvent, JobHandle, JobProgress, RasterTraceMode,
+    RasterTraceSettings, TiledCutPlan, available_ports, build_cut_plan, build_raster_cut_plan,
+    build_selection_cut_plan, cut_layers, tile_cut_plan,
 };
 use egui::{Color32, CornerRadius, RichText, Sense, Stroke, vec2};
 use serde::{Deserialize, Serialize};
@@ -567,7 +567,7 @@ impl CutBearState {
         let Some(preset) = self.saved_jobs.get(index).cloned() else {
             return false;
         };
-        if preset.profile_id == editor_plotter::CUSTOM_CUTTER_ID {
+        if preset.profile_id == CUSTOM_CUTTER_ID {
             if !self.is_custom() {
                 self.select_custom();
             }
@@ -1067,7 +1067,7 @@ impl CutBearState {
                 self.preview_error = None;
             }
             Err(error)
-                if matches!(&error, editor_plotter::PlotterError::DoesNotFitMedia { .. })
+                if matches!(&error, PlotterError::DoesNotFitMedia { .. })
                     && self.layout.tile_oversized =>
             {
                 match self.build_tiled_for_layout(doc) {
@@ -1149,10 +1149,7 @@ impl CutBearState {
         }
     }
 
-    fn build_tiled_for_layout(
-        &self,
-        doc: &CanvasDoc,
-    ) -> Result<TiledCutPlan, editor_plotter::PlotterError> {
+    fn build_tiled_for_layout(&self, doc: &CanvasDoc) -> Result<TiledCutPlan, PlotterError> {
         let mut probe = self.layout;
         probe.origin_x_mm = 0.0;
         probe.origin_y_mm = 0.0;
@@ -1184,7 +1181,7 @@ impl CutBearState {
         &self,
         doc: &CanvasDoc,
         layout: CutLayout,
-    ) -> Result<CutPlan, editor_plotter::PlotterError> {
+    ) -> Result<CutPlan, PlotterError> {
         match self.source {
             CutSourceMode::SelectedArtwork => {
                 if !doc.selection.is_empty() {
@@ -3548,10 +3545,11 @@ fn test_job(settings: CutterSettings) -> CutJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cutbear_core::{CAMM1_CM12, CAMM1_CM24, CUSTOM_CUTTER_ID, SerialParity};
     use editor_core::{
         Affine2D, MarqueeMode, PixelRect, SelectionOp, VectorContent, VectorFill, VectorPath,
     };
-    use editor_plotter::{CAMM1_CM12, CAMM1_CM24, CUSTOM_CUTTER_ID, CutSheet, SerialParity};
+    use editor_plotter::CutSheet;
 
     fn tiled_state() -> CutBearState {
         let job = || {

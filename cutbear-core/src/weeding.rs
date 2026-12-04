@@ -1,6 +1,6 @@
 //! Weeding boxes and easy-weed split lines.
 
-use editor_plotter::{Point, Polyline};
+use crate::model::{Point, Polyline};
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::{Bounds, EPSILON_MM};

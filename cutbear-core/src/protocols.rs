@@ -6,7 +6,9 @@
 
 use std::fmt;
 
-use editor_plotter::{CutJob, CutterProfile, Point, encode_job};
+use crate::encode::encode_job;
+use crate::model::{CutJob, Point};
+use crate::profile::CutterProfile;
 
 /// Command dialect sent to a cutter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -171,7 +173,8 @@ fn scaled(value: f32, units_per_mm: f32) -> Result<i32, ProtocolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use editor_plotter::{CAMM1_CM24, CutterSettings, Polyline};
+    use crate::model::Polyline;
+    use crate::profile::{CAMM1_CM24, CutterSettings};
 
     fn square() -> Polyline {
         Polyline {

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use editor_plotter::Transport;
+use crate::transport::Transport;
 
 /// A TCP/IP connection to a network plotter. Network cutters generally accept
 /// the same command stream as their serial port, usually on port 9100.

@@ -6,15 +6,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use cutbear_core::{
-    Bounds, MATERIAL_PRESETS, PreflightOptions, ProductionSettings, Protocol, TcpTransport,
-    apply_production, encode_protocol, inspect, load_dxf, load_pdf, material, send_cups_raw,
-    write_protocol_file,
+    Bounds, CAMM1_CM24, CutterProfile, CutterSettings, MATERIAL_PRESETS, PreflightOptions,
+    ProductionSettings, Protocol, TcpTransport, Transport, apply_production, encode_protocol,
+    inspect, load_dxf, load_pdf, material, send_cups_raw, write_protocol_file,
 };
 use editor_core::{CanvasDoc, load_image_file, load_psd_file, load_rpsd_file, open_svg_file};
-use editor_plotter::{
-    CAMM1_CM24, CutLayout, CutPlan, CutterProfile, CutterSettings, SerialTransport, Transport,
-    build_cut_plan, cut_layers,
-};
+use editor_plotter::{CutLayout, CutPlan, SerialTransport, build_cut_plan, cut_layers};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

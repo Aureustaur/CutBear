@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cutbear_core::{Protocol, encode_protocol, load_dxf, load_pdf};
+use cutbear_core::{CutJob, CutterProfile, Point, Protocol, encode_protocol, load_dxf, load_pdf};
 use cutbear_ui::{
     CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, format_dimension, show_cutbear_panel,
 };
@@ -13,7 +13,7 @@ use editor_core::{
     Affine2D, CanvasDoc, LayerKind, load_image_file, load_psd_file, load_rpsd_file, open_svg_file,
     place_image_layer_from_file,
 };
-use editor_plotter::{CutJob, CutterProfile, Point, SerialTransport, cut_layers, spawn_job};
+use editor_plotter::{SerialTransport, cut_layers, spawn_job};
 use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, pos2, vec2};
 
 const BAR_BG: Color32 = Color32::from_rgb(56, 56, 56);
@@ -845,4 +845,148 @@ fn fit_rect(available: egui::Rect, width_mm: f32, height_mm: f32) -> egui::Rect 
     let scale = (available.width() / width_mm).min(available.height() / height_mm);
     let size = vec2(width_mm * scale, height_mm * scale);
     egui::Rect::from_center_size(available.center(), size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_for_new_project(name: &str, width: f32, height: f32, units: CutUnits) -> CutBearApp {
+        CutBearApp {
+            doc: None,
+            doc_path: None,
+            doc_sequence: 0,
+            cut: CutBearState::default(),
+            status: None,
+            new_project: NewProjectDialog {
+                open: true,
+                name: name.to_string(),
+                width,
+                height,
+                units,
+                error: None,
+            },
+        }
+    }
+
+    struct TempArtwork {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TempArtwork {
+        fn svg(label: &str, contents: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "cutbear-add-artwork-{label}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create artwork test directory");
+            let path = dir.join("artwork.svg");
+            fs::write(&path, contents).expect("write artwork test SVG");
+            Self { dir, path }
+        }
+    }
+
+    impl Drop for TempArtwork {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1.0e-3,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn new_project_converts_inches_to_millimetre_dimensions() {
+        let mut app = app_for_new_project("  Sticker  ", 10.0, 20.0, CutUnits::Inches);
+
+        app.create_new_project();
+
+        let doc = app.doc.as_ref().expect("project should be created");
+        assert_eq!(doc.name, "Sticker");
+        assert_eq!(doc.width, 254);
+        assert_eq!(doc.height, 508);
+        assert_eq!(doc.dpi, 25.4);
+        assert_eq!(app.doc_path, None);
+        assert_eq!(app.doc_sequence, 1);
+        assert_eq!(app.status.as_deref(), Some("Created Sticker: 254 x 508 mm"));
+        assert!(!app.new_project.open);
+        assert_eq!(app.new_project.error, None);
+        assert!(!app.cut.host_is_photobear);
+    }
+
+    #[test]
+    fn new_project_rejects_empty_names_and_out_of_range_dimensions() {
+        let mut unnamed = app_for_new_project("   ", 300.0, 500.0, CutUnits::Millimeters);
+        unnamed.create_new_project();
+
+        assert!(unnamed.doc.is_none());
+        assert_eq!(
+            unnamed.new_project.error.as_deref(),
+            Some("Give the project a name")
+        );
+
+        let mut too_wide = app_for_new_project("Wide", 2_001.0, 500.0, CutUnits::Millimeters);
+        too_wide.create_new_project();
+
+        assert!(too_wide.doc.is_none());
+        assert!(
+            too_wide
+                .new_project
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("width from 1 to 2000 mm")),
+            "unexpected error: {:?}",
+            too_wide.new_project.error
+        );
+    }
+
+    #[test]
+    fn add_artwork_fits_and_centres_svg_on_the_project() {
+        let artwork = TempArtwork::svg(
+            "fit",
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50" viewBox="0 0 100 50">
+                <rect x="0" y="0" width="100" height="50" fill="#000"/>
+            </svg>"##,
+        );
+        let mut target = CanvasDoc::new_blank("Project", 300, 100, None);
+        target.dpi = 25.4;
+
+        let (count, warnings) =
+            add_artwork_to_doc(&mut target, &artwork.path).expect("artwork should be added");
+
+        assert_eq!(count, 1);
+        assert!(warnings.is_empty());
+        let layer = target
+            .layer(target.active_layer_id)
+            .expect("added layer should be active");
+        assert_eq!(layer.name, "SVG Artwork");
+        let LayerKind::Vector(vector) = &layer.kind else {
+            panic!("added artwork should be a vector layer");
+        };
+
+        let top_left = vector.transform.transform_point([0.0, 0.0]);
+        let bottom_right = vector.transform.transform_point([100.0, 50.0]);
+        assert_close(top_left[0], 50.0);
+        assert_close(top_left[1], 0.0);
+        assert_close(bottom_right[0], 250.0);
+        assert_close(bottom_right[1], 100.0);
+    }
+
+    #[test]
+    fn add_artwork_rejects_unsupported_files_without_changing_the_project() {
+        let mut target = CanvasDoc::new_blank("Project", 300, 100, None);
+        let before = target.layers.len();
+
+        let error = add_artwork_to_doc(&mut target, Path::new("notes.txt"))
+            .expect_err("text files should be rejected");
+
+        assert!(error.contains("not a vector or image format"));
+        assert_eq!(target.layers.len(), before);
+    }
 }

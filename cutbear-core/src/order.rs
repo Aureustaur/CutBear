@@ -1,6 +1,6 @@
 //! Cut-order optimization.
 
-use editor_plotter::{Point, Polyline};
+use crate::model::{Point, Polyline};
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::{distance, point_in_polygon, rotate_closed_to_nearest, signed_area};

@@ -1,6 +1,6 @@
 //! Deterministic preflight checks for cutter geometry.
 
-use editor_plotter::{CutJob, Polyline};
+use crate::model::{CutJob, Polyline};
 
 use crate::geometry::{
     Bounds, EPSILON_MM, distance, paths_equal, points_approx_eq, polyline_length,
@@ -321,7 +321,8 @@ fn self_intersection(path: &Polyline) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use editor_plotter::{CutterSettings, Point};
+    use crate::model::Point;
+    use crate::profile::CutterSettings;
 
     fn square(size: f32) -> Polyline {
         Polyline {

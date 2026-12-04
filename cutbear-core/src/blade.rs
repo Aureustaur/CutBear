@@ -1,6 +1,6 @@
 //! Blade-physics compensation for drag-knife cutters.
 
-use editor_plotter::{Point, Polyline};
+use crate::model::{Point, Polyline};
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::{

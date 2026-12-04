@@ -1,6 +1,6 @@
 //! Geometry primitives shared by the production pipeline.
 
-use editor_plotter::{Point, Polyline};
+use crate::model::{Point, Polyline};
 
 /// Distance below which two cutter points are treated as the same point, in
 /// millimetres.
