@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- A standalone CutBear repository with the `cutbear` desktop application, `cutbear-cli`, the shared `cutbear-ui` workspace, and the `cutbear-core` production layer.
+- CutBear now ships from its own repository with independent releases for the desktop app and CLI.
 - Independent Linux, Windows, and macOS release archives with the desktop app, CLI, README, license, logo, and SHA-256 manifests.
 - A `cutbear-plotter` crate for cut planning, SVG and raster tracing, tiling, serial transport, and cancellable send jobs.
 - `cutbear-core` geometry cleanup, blade offset and overcut, inside-out ordering, weeding boxes and easy-weed split lines, material presets, preflight, multi-pass output, and HP-GL/GP-GL/DMPL encoders.
