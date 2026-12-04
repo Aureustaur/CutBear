@@ -1,0 +1,580 @@
+//! Headless CutBear commands for scripted inspection, preflight, and protocol
+//! export. The CLI uses the same `cutbear-core` pipeline as the desktop app.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use cutbear_core::{
+    Bounds, MATERIAL_PRESETS, PreflightOptions, ProductionSettings, Protocol, TcpTransport,
+    apply_production, encode_protocol, inspect, load_dxf, load_pdf, material, send_cups_raw,
+    write_protocol_file,
+};
+use editor_core::{CanvasDoc, load_image_file, load_psd_file, load_rpsd_file, open_svg_file};
+use editor_plotter::{
+    CAMM1_CM24, CutLayout, CutPlan, CutterProfile, CutterSettings, SerialTransport, Transport,
+    build_cut_plan, cut_layers,
+};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("cutbear-cli: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let Some(command) = args.first() else {
+        print_help();
+        return Ok(());
+    };
+    match command.as_str() {
+        "-h" | "--help" | "help" => {
+            print_help();
+            Ok(())
+        }
+        "inspect" => {
+            let path = args.get(1).ok_or("inspect needs a file path")?;
+            cmd_inspect(Path::new(path))
+        }
+        "preflight" => {
+            let path = args.get(1).ok_or("preflight needs a file path")?;
+            cmd_preflight(Path::new(path), &args[2..])
+        }
+        "encode" => {
+            let path = args.get(1).ok_or("encode needs an input file")?;
+            let output = args.get(2).ok_or("encode needs an output file")?;
+            cmd_encode(Path::new(path), Path::new(output), &args[3..])
+        }
+        "send" => {
+            let path = args.get(1).ok_or("send needs an input file")?;
+            cmd_send(Path::new(path), &args[2..])
+        }
+        "materials" => {
+            cmd_materials();
+            Ok(())
+        }
+        "protocols" => {
+            for protocol in [Protocol::Hpgl, Protocol::Gpgl, Protocol::Dmpl] {
+                println!("{:<5} {}", protocol.key(), protocol.label());
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown command '{other}'. Use --help.")),
+    }
+}
+
+fn cmd_inspect(path: &Path) -> Result<(), String> {
+    let doc = load_document(path)?;
+    println!("Name: {}", doc.name);
+    println!(
+        "Canvas: {} x {} px at {:.2} dpi",
+        doc.width, doc.height, doc.dpi
+    );
+    println!("Layers:");
+    for layer in cut_layers(&doc) {
+        println!(
+            "{}{} [{}{}{}]",
+            "  ".repeat(layer.depth + 1),
+            layer.name,
+            if layer.visible { "visible" } else { "hidden" },
+            if layer.cuttable { ", cuttable" } else { "" },
+            if layer.is_svg { ", SVG" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+fn cmd_preflight(path: &Path, args: &[String]) -> Result<(), String> {
+    let mut options = PreflightOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--tiny" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or("--tiny needs a millimetre value")?;
+                options.tiny_feature_mm = parse_number(value, "--tiny")?;
+                index += 2;
+            }
+            other => return Err(format!("unknown preflight option '{other}'")),
+        }
+    }
+
+    let (_, plan, report, layout, _) = build_prepared_plan(path, ProductionSettings::default())?;
+    print_plan_summary(&plan, &report, &layout);
+    let media = Bounds {
+        min_x: 0.0,
+        min_y: 0.0,
+        max_x: layout.media_width_mm,
+        max_y: layout.media_height_mm,
+    };
+    let preflight = inspect(
+        &plan.job,
+        PreflightOptions {
+            media: Some(media),
+            ..options
+        },
+    );
+    println!("{}", preflight.summary());
+    for issue in &preflight.issues {
+        println!("  [{}] {}", severity_label(issue.severity), issue.message);
+    }
+    if preflight.has_errors() {
+        return Err("preflight has blocking errors".to_string());
+    }
+    Ok(())
+}
+
+fn cmd_encode(path: &Path, output: &Path, args: &[String]) -> Result<(), String> {
+    let (protocol, production) = parse_encode_options(args)?;
+    let encoded = prepare_and_encode(path, protocol, production)?;
+    write_protocol_file(output, &encoded)
+        .map_err(|error| format!("could not write {}: {error}", output.display()))?;
+    println!(
+        "Wrote {} ({}, {} bytes)",
+        output.display(),
+        protocol.label(),
+        encoded.len()
+    );
+    Ok(())
+}
+
+fn cmd_send(path: &Path, args: &[String]) -> Result<(), String> {
+    let (protocol, production, tcp, cups, serial) = parse_send_options(args)?;
+    if tcp.is_none() && cups.is_none() && serial.is_none() {
+        return Err("send needs --serial port, --tcp host:port, or --cups queue".to_string());
+    }
+    let encoded = prepare_and_encode(path, protocol, production)?;
+    if let Some(address) = tcp {
+        let mut transport = TcpTransport::connect(&address, Duration::from_secs(5))
+            .map_err(|error| format!("could not connect to {address}: {error}"))?;
+        transport
+            .write_all(encoded.as_bytes())
+            .map_err(|error| format!("could not write to {address}: {error}"))?;
+        transport
+            .flush()
+            .map_err(|error| format!("could not flush {address}: {error}"))?;
+        println!("Sent {} bytes to {address}", encoded.len());
+    }
+    if let Some(port) = serial.as_deref() {
+        let mut transport = SerialTransport::open(port, CAMM1_CM24.serial)
+            .map_err(|error| format!("could not open serial port {port}: {error}"))?;
+        transport
+            .write_all(encoded.as_bytes())
+            .map_err(|error| format!("could not write to {port}: {error}"))?;
+        transport
+            .flush()
+            .map_err(|error| format!("could not flush {port}: {error}"))?;
+        println!("Sent {} bytes to {port}", encoded.len());
+    }
+    if let Some(queue) = cups.as_deref() {
+        send_cups_raw(queue, &encoded)?;
+        println!("Sent {} bytes to CUPS queue {queue}", encoded.len());
+    }
+    Ok(())
+}
+
+fn parse_encode_options(args: &[String]) -> Result<(Protocol, ProductionSettings), String> {
+    let mut production = ProductionSettings::default();
+    let mut protocol = Protocol::Hpgl;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--protocol" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or("--protocol needs hpgl, gpgl, or dmpl")?;
+                protocol = Protocol::from_key(value)
+                    .ok_or_else(|| format!("unknown protocol '{value}'"))?;
+                index += 2;
+            }
+            "--material" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or("--material needs a preset id; run materials")?;
+                let preset = material(value)
+                    .ok_or_else(|| format!("unknown material '{value}'; run materials"))?;
+                production = preset.production();
+                index += 2;
+            }
+            "--passes" => {
+                production.passes = parse_u8(
+                    args.get(index + 1).ok_or("--passes needs a value")?,
+                    "--passes",
+                )?;
+                index += 2;
+            }
+            "--offset" => {
+                production.blade_offset_mm = parse_number(
+                    args.get(index + 1).ok_or("--offset needs a value")?,
+                    "--offset",
+                )?;
+                index += 2;
+            }
+            "--overcut" => {
+                production.overcut_mm = parse_number(
+                    args.get(index + 1).ok_or("--overcut needs a value")?,
+                    "--overcut",
+                )?;
+                index += 2;
+            }
+            "--weed-box" => {
+                production.weed_box = true;
+                index += 1;
+            }
+            "--weed-margin" => {
+                production.weed_margin_mm = parse_number(
+                    args.get(index + 1).ok_or("--weed-margin needs a value")?,
+                    "--weed-margin",
+                )?;
+                index += 2;
+            }
+            "--weed-split-horizontal" => {
+                production.weed_split_horizontal = true;
+                index += 1;
+            }
+            "--weed-split-vertical" => {
+                production.weed_split_vertical = true;
+                index += 1;
+            }
+            "--no-order" => {
+                production.optimize_order = false;
+                index += 1;
+            }
+            other => return Err(format!("unknown encode option '{other}'")),
+        }
+    }
+    production.sanitize();
+    Ok((protocol, production))
+}
+
+type SendOptions = (
+    Protocol,
+    ProductionSettings,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn parse_send_options(args: &[String]) -> Result<SendOptions, String> {
+    let mut production = ProductionSettings::default();
+    let mut protocol = Protocol::Hpgl;
+    let mut tcp = None;
+    let mut cups = None;
+    let mut serial = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--protocol" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or("--protocol needs hpgl, gpgl, or dmpl")?;
+                protocol = Protocol::from_key(value)
+                    .ok_or_else(|| format!("unknown protocol '{value}'"))?;
+                index += 2;
+            }
+            "--material" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or("--material needs a preset id; run materials")?;
+                let preset = material(value)
+                    .ok_or_else(|| format!("unknown material '{value}'; run materials"))?;
+                production = preset.production();
+                index += 2;
+            }
+            "--passes" => {
+                production.passes = parse_u8(
+                    args.get(index + 1).ok_or("--passes needs a value")?,
+                    "--passes",
+                )?;
+                index += 2;
+            }
+            "--offset" => {
+                production.blade_offset_mm = parse_number(
+                    args.get(index + 1).ok_or("--offset needs a value")?,
+                    "--offset",
+                )?;
+                index += 2;
+            }
+            "--overcut" => {
+                production.overcut_mm = parse_number(
+                    args.get(index + 1).ok_or("--overcut needs a value")?,
+                    "--overcut",
+                )?;
+                index += 2;
+            }
+            "--weed-box" => {
+                production.weed_box = true;
+                index += 1;
+            }
+            "--weed-margin" => {
+                production.weed_margin_mm = parse_number(
+                    args.get(index + 1).ok_or("--weed-margin needs a value")?,
+                    "--weed-margin",
+                )?;
+                index += 2;
+            }
+            "--weed-split-horizontal" => {
+                production.weed_split_horizontal = true;
+                index += 1;
+            }
+            "--weed-split-vertical" => {
+                production.weed_split_vertical = true;
+                index += 1;
+            }
+            "--no-order" => {
+                production.optimize_order = false;
+                index += 1;
+            }
+            "--tcp" => {
+                tcp = Some(args.get(index + 1).ok_or("--tcp needs host:port")?.clone());
+                index += 2;
+            }
+            "--cups" => {
+                cups = Some(
+                    args.get(index + 1)
+                        .ok_or("--cups needs a queue name")?
+                        .clone(),
+                );
+                index += 2;
+            }
+            "--serial" => {
+                serial = Some(
+                    args.get(index + 1)
+                        .ok_or("--serial needs a device path")?
+                        .clone(),
+                );
+                index += 2;
+            }
+            other => return Err(format!("unknown send option '{other}'")),
+        }
+    }
+    production.sanitize();
+    Ok((protocol, production, tcp, cups, serial))
+}
+
+fn prepare_and_encode(
+    path: &Path,
+    protocol: Protocol,
+    production: ProductionSettings,
+) -> Result<String, String> {
+    let (_, plan, report, layout, profile) = build_prepared_plan(path, production)?;
+    print_plan_summary(&plan, &report, &layout);
+    let preflight = inspect(
+        &plan.job,
+        PreflightOptions {
+            media: Some(Bounds {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: layout.media_width_mm,
+                max_y: layout.media_height_mm,
+            }),
+            ..PreflightOptions::default()
+        },
+    );
+    if preflight.has_errors() {
+        for issue in &preflight.issues {
+            if issue.severity == cutbear_core::Severity::Error {
+                eprintln!("error: {}", issue.message);
+            }
+        }
+        return Err("preflight has blocking errors; nothing was written or sent".to_string());
+    }
+    encode_protocol(protocol, &profile, &plan.job)
+        .map_err(|error| format!("could not encode: {error}"))
+}
+
+fn cmd_materials() {
+    for preset in MATERIAL_PRESETS {
+        println!(
+            "{:<18} {} gf, {} mm/s, {} pass(es), offset {} mm, overcut {} mm{}",
+            preset.id,
+            preset.force_gf,
+            preset.speed_mm_s,
+            preset.passes,
+            preset.blade_offset_mm,
+            preset.overcut_mm,
+            if preset.mirror_horizontal {
+                ", mirrored"
+            } else {
+                ""
+            }
+        );
+        println!("  {}", preset.note);
+    }
+}
+
+fn build_prepared_plan(
+    path: &Path,
+    production: ProductionSettings,
+) -> Result<
+    (
+        CanvasDoc,
+        CutPlan,
+        cutbear_core::ProductionReport,
+        CutLayout,
+        CutterProfile,
+    ),
+    String,
+> {
+    let doc = load_document(path)?;
+    let profile = CAMM1_CM24;
+    let settings = CutterSettings::new(profile.default_force_gf, profile.default_speed_mm_s);
+    // Start from the machine's usable media rather than the artwork bounds,
+    // so blade offset and a weeding margin have room to sit around the cut.
+    let mut layout = CutLayout::for_document(&doc, profile);
+    layout.media_width_mm = profile.max_media_width_mm;
+    layout.media_height_mm = profile.max_media_length_mm;
+    layout.origin_x_mm = 10.0;
+    layout.origin_y_mm = 10.0;
+    let selected: Vec<_> = cut_layers(&doc)
+        .into_iter()
+        .filter(|layer| layer.visible && layer.cuttable)
+        .map(|layer| layer.id)
+        .collect();
+    if selected.is_empty() {
+        return Err("the document has no visible vector or SVG layers to cut".to_string());
+    }
+    let mut plan = build_cut_plan(&doc, &selected, layout, settings)
+        .map_err(|error| format!("could not prepare the cut: {error}"))?;
+    let report = apply_production(&mut plan.job, production);
+    plan.path_count = plan.job.polylines.len();
+    plan.cut_length_mm = plan
+        .job
+        .polylines
+        .iter()
+        .map(cutbear_core::polyline_length)
+        .sum();
+    if let Some(bounds) = Bounds::from_polylines(&plan.job.polylines) {
+        plan.width_mm = bounds.width();
+        plan.height_mm = bounds.height();
+    }
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    Ok((doc, plan, report, layout, profile))
+}
+
+fn print_plan_summary(plan: &CutPlan, report: &cutbear_core::ProductionReport, layout: &CutLayout) {
+    println!(
+        "Prepared {} path(s), {:.1} x {:.1} mm, {:.1} mm travel, {} pass(es)",
+        plan.path_count, plan.width_mm, plan.height_mm, plan.cut_length_mm, report.passes
+    );
+    println!(
+        "Media: {:.1} x {:.1} mm, cleanup removed {} path(s) and {} point(s), {} closed",
+        layout.media_width_mm,
+        layout.media_height_mm,
+        report.cleanup.removed_paths,
+        report.cleanup.removed_points,
+        report.cleanup.closed_paths
+    );
+    if report.weeding.added_box
+        || report.weeding.added_horizontal_split
+        || report.weeding.added_vertical_split
+    {
+        println!(
+            "Weeding: box {}, horizontal split {}, vertical split {}",
+            report.weeding.added_box,
+            report.weeding.added_horizontal_split,
+            report.weeding.added_vertical_split
+        );
+    }
+}
+
+fn load_document(path: &Path) -> Result<CanvasDoc, String> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match extension.as_str() {
+        "rpsd" => load_rpsd_file(path),
+        "psd" => load_psd_file(path),
+        "svg" => open_svg_file(path),
+        "dxf" => load_dxf(path).map(|imported| {
+            for warning in &imported.warnings {
+                eprintln!("warning: {warning}");
+            }
+            imported.doc
+        }),
+        "pdf" => load_pdf(path).map(|imported| {
+            for warning in &imported.warnings {
+                eprintln!("warning: {warning}");
+            }
+            imported.doc
+        }),
+        _ => load_image_file(path),
+    }
+}
+
+fn severity_label(severity: cutbear_core::Severity) -> &'static str {
+    match severity {
+        cutbear_core::Severity::Error => "error",
+        cutbear_core::Severity::Warning => "warning",
+        cutbear_core::Severity::Info => "info",
+    }
+}
+
+fn parse_number(value: &str, flag: &str) -> Result<f32, String> {
+    value
+        .parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| format!("{flag} expects a finite number"))
+}
+
+fn parse_u8(value: &str, flag: &str) -> Result<u8, String> {
+    value
+        .parse::<u8>()
+        .map_err(|_| format!("{flag} expects a whole number"))
+}
+
+fn print_help() {
+    println!(
+        "CutBear CLI {}\n\
+         \n\
+         Usage:\n\
+           cutbear-cli inspect <file>\n\
+           cutbear-cli preflight <file> [--tiny mm]\n\
+           cutbear-cli encode <file> <output> [options]\n\
+           cutbear-cli send <file> (--serial port | --tcp host:port | --cups queue) [options]\n\
+           cutbear-cli materials\n\
+           cutbear-cli protocols\n\
+         \n\
+         Inputs: RPSD, PSD, SVG, PDF, DXF, PNG, JPEG, WebP, GIF, TIFF, BMP, TGA, ICO\n\
+         Encode options:\n\
+           --protocol hpgl|gpgl|dmpl   command dialect (default hpgl)\n\
+           --material <id>             starting force, speed, blade, and pass values\n\
+           --passes <1-10>             number of passes\n\
+           --offset <mm>               blade pivot offset\n\
+           --overcut <mm>              overcut past closed-path starts\n\
+           --weed-box                  add an outer weeding box\n\
+           --weed-margin <mm>          space around the artwork\n\
+           --weed-split-horizontal     add a horizontal easy-weed split\n\
+           --weed-split-vertical       add a vertical easy-weed split\n\
+           --no-order                  keep document order instead of inside-out\n\
+           --tcp <host:port>           send to a network plotter\n\
+           --serial <port>             send to a serial port\n\
+           --cups <queue>              send through a local CUPS raw queue\n\
+         \n\
+         The CLI is local-only. It never uploads files or contacts a cloud service.",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[allow(dead_code)]
+fn default_output_path(input: &Path, protocol: Protocol) -> PathBuf {
+    let mut output = input.to_path_buf();
+    let extension = match protocol {
+        Protocol::Hpgl => "plt",
+        Protocol::Gpgl => "gpgl",
+        Protocol::Dmpl => "dmpl",
+    };
+    output.set_extension(extension);
+    output
+}

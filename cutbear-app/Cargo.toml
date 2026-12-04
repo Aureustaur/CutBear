@@ -1,0 +1,18 @@
+[package]
+name = "cutbear-app"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cutbear"
+path = "src/main.rs"
+
+[dependencies]
+cutbear-ui = { path = "../cutbear-ui" }
+cutbear-core = { path = "../cutbear-core" }
+editor-core = { path = "../../crates/editor-core" }
+editor-plotter = { path = "../../crates/editor-plotter" }
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true

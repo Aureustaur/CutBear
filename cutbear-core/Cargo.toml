@@ -1,0 +1,11 @@
+[package]
+name = "cutbear-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+editor-core = { path = "../../crates/editor-core" }
+editor-plotter = { path = "../../crates/editor-plotter" }
+serde.workspace = true
+flate2.workspace = true

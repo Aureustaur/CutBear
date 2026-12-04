@@ -1,0 +1,12 @@
+[package]
+name = "cutbear-ui"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cutbear-core = { path = "../cutbear-core" }
+editor-core = { path = "../../crates/editor-core" }
+editor-plotter = { path = "../../crates/editor-plotter" }
+egui.workspace = true
+serde.workspace = true

@@ -1,0 +1,4211 @@
+//! CutBear: the cutter workspace for placing and sending cut jobs. This is
+//! shared by PhotoBear's right dock and the standalone CutBear application.
+
+mod theme;
+
+use std::collections::HashSet;
+use std::ops::RangeInclusive;
+use std::path::PathBuf;
+
+use cutbear_core::{
+    Bounds, MATERIAL_PRESETS, MaterialPreset, PreflightOptions, PreflightReport,
+    ProductionSettings, Severity, apply_production, inspect, material, polyline_length,
+};
+use editor_core::{CanvasDoc, ColorRgba8, Layer, LayerId};
+use editor_plotter::{
+    CUTTER_PROFILES, CustomCutter, CutJob, CutLayerInfo, CutLayout, CutPlan, CutterProfile,
+    CutterSelection, CutterSettings, JobEvent, JobHandle, JobProgress, Point, Polyline,
+    RasterTraceMode, RasterTraceSettings, SerialFlowControl, SerialParity, TiledCutPlan,
+    available_ports, build_cut_plan, build_raster_cut_plan, build_selection_cut_plan, cut_layers,
+    cutter_profile, tile_cut_plan,
+};
+use egui::{Color32, CornerRadius, RichText, Sense, Stroke, vec2};
+use serde::{Deserialize, Serialize};
+
+use crate::theme::{CS6_BORDER, CS6_TEXT, CS6_TEXT_MUTED, CS6_WELL_BG};
+
+/// Display units for CutBear's linear size fields. Values are always stored
+/// internally in millimetres; this only changes how they are shown and parsed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CutUnits {
+    /// Millimetres.
+    #[default]
+    Millimeters,
+    /// Inches.
+    Inches,
+}
+
+impl CutUnits {
+    /// Millimetres in one inch.
+    pub const MM_PER_INCH: f32 = 25.4;
+
+    /// Stable key used in the settings file.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Millimeters => "millimeters",
+            Self::Inches => "inches",
+        }
+    }
+
+    /// Short label for the unit selector.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Millimeters => "mm",
+            Self::Inches => "in",
+        }
+    }
+
+    /// Unit suffix shown after a value.
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Millimeters => "mm",
+            Self::Inches => "in",
+        }
+    }
+
+    /// Reads a saved or typed unit key.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "mm" | "millimeter" | "millimeters" | "metric" => Some(Self::Millimeters),
+            "in" | "inch" | "inches" | "imperial" => Some(Self::Inches),
+            _ => None,
+        }
+    }
+
+    /// Converts a displayed value into millimetres.
+    pub fn to_mm(self, value: f32) -> f32 {
+        match self {
+            Self::Millimeters => value,
+            Self::Inches => value * Self::MM_PER_INCH,
+        }
+    }
+
+    /// Converts millimetres into the displayed value.
+    pub fn from_mm(self, millimetres: f32) -> f32 {
+        match self {
+            Self::Millimeters => millimetres,
+            Self::Inches => millimetres / Self::MM_PER_INCH,
+        }
+    }
+}
+
+/// Largest physical vinyl width accepted by the CutBear controls, in millimetres.
+pub const MAX_VINYL_WIDTH_MM: f32 = 2_000.0;
+/// Largest physical vinyl length accepted by the CutBear controls, in millimetres.
+pub const MAX_VINYL_LENGTH_MM: f32 = 200_000.0;
+const MAX_SAVED_JOBS: usize = 32;
+
+/// A named CutBear setup saved for repeat cuts. It stores placement, the
+/// physical vinyl size, the machine, and the force/speed pair, but no
+/// document-specific layer selection or geometry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CutJobPreset {
+    /// Operator-visible name, unique in the saved list.
+    pub name: String,
+    /// Stable cutter profile id.
+    pub profile_id: String,
+    /// Placement, tiling, copy, and cut-area settings.
+    pub layout: CutLayout,
+    /// Force and speed used by the job.
+    pub settings: CutterSettings,
+    /// Physical vinyl width, in millimetres.
+    pub vinyl_width_mm: f32,
+    /// Physical vinyl length, in millimetres.
+    pub vinyl_length_mm: f32,
+    /// Whether width and length were locked together when the job was saved.
+    pub lock_cut_ratio: bool,
+    /// Blade, pass, cleanup, and weeding settings for the job.
+    #[serde(default)]
+    pub production: ProductionSettings,
+    /// Last selected material preset, or empty for a custom setup.
+    #[serde(default)]
+    pub material_id: String,
+}
+
+impl CutJobPreset {
+    /// Trims the name and clamps every numeric field to a usable range.
+    fn sanitized(mut self) -> Option<Self> {
+        self.name = self.name.trim().to_string();
+        if self.name.is_empty() {
+            return None;
+        }
+        let fallback = CutLayout::default();
+        self.layout.media_width_mm =
+            finite_dimension(self.layout.media_width_mm, fallback.media_width_mm)
+                .clamp(1.0, MAX_VINYL_WIDTH_MM);
+        self.layout.media_height_mm =
+            finite_dimension(self.layout.media_height_mm, fallback.media_height_mm)
+                .clamp(1.0, MAX_VINYL_LENGTH_MM);
+        self.layout.origin_x_mm = finite_dimension(self.layout.origin_x_mm, 0.0).max(0.0);
+        self.layout.origin_y_mm = finite_dimension(self.layout.origin_y_mm, 0.0).max(0.0);
+        self.layout.scale_percent =
+            finite_dimension(self.layout.scale_percent, 100.0).clamp(1.0, 1_000.0);
+        self.layout.copies_x = self.layout.copies_x.clamp(1, 20);
+        self.layout.copies_y = self.layout.copies_y.clamp(1, 20);
+        self.layout.gap_mm =
+            finite_dimension(self.layout.gap_mm, fallback.gap_mm).clamp(0.0, 100.0);
+        self.layout.tile_overlap_mm =
+            finite_dimension(self.layout.tile_overlap_mm, fallback.tile_overlap_mm)
+                .clamp(0.0, 100.0);
+        self.vinyl_width_mm =
+            finite_dimension(self.vinyl_width_mm, 584.0).clamp(1.0, MAX_VINYL_WIDTH_MM);
+        self.vinyl_length_mm =
+            finite_dimension(self.vinyl_length_mm, 24_998.0).clamp(1.0, MAX_VINYL_LENGTH_MM);
+        self.settings.normalize_speed(2_000);
+        self.production.sanitize();
+        Some(self)
+    }
+}
+
+/// One command produced by the CutBear panel.
+pub enum CutBearAction {
+    /// Nothing was requested.
+    None,
+    /// Open the cutter port and start sending this job.
+    Send {
+        /// Native serial port path.
+        port: PathBuf,
+        /// Cutter model and its serial settings.
+        profile: CutterProfile,
+        /// Validated job in millimetres.
+        job: CutJob,
+    },
+    /// Stop after the path currently being written.
+    Cancel,
+    /// Cancel every remaining sheet in the active batch.
+    CancelBatch,
+    /// Put the canvas into rectangular selection mode for choosing a cut area.
+    SelectArea,
+    /// Put the canvas into click-selection mode for choosing artwork regions.
+    SelectArtwork,
+    /// Remove the current selection so the trace covers the whole active layer.
+    ClearSelection,
+    /// Leave CutBear and return to the Essentials panels.
+    ShowEssentials,
+    /// Save a handoff copy of the current project and open it in the standalone
+    /// CutBear application.
+    OpenInCutBear,
+}
+
+/// What the panel is currently doing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CutStatus {
+    /// No job has been started in this session.
+    #[default]
+    Idle,
+    /// The job is being opened, encoded, or sent.
+    Working(String),
+    /// The cutter accepted every path.
+    Finished(String),
+    /// The job failed before or during sending.
+    Failed(String),
+    /// The operator cancelled the job.
+    Cancelled(String),
+}
+
+/// What CutBear turns into cutter geometry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CutSourceMode {
+    /// Click-selected artwork across all visible layers. With no selection,
+    /// falls back to the active traceable layer or every visible vector path.
+    #[default]
+    SelectedArtwork,
+    /// Visible editable vector path layers.
+    VectorLayers,
+    /// The active raster layer, traced at a luminance or opacity threshold.
+    RasterTrace,
+    /// The current selection boundary.
+    Selection,
+}
+
+impl CutSourceMode {
+    /// Label shown in the source picker.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SelectedArtwork => "Selected artwork",
+            Self::VectorLayers => "Vector layers",
+            Self::RasterTrace => "Active layer trace",
+            Self::Selection => "Selection outline",
+        }
+    }
+}
+
+impl CutStatus {
+    fn label(&self) -> &str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Working(label) | Self::Finished(label) | Self::Failed(label) => label,
+            Self::Cancelled(label) => label,
+        }
+    }
+
+    fn is_error(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+
+    fn is_finished(&self) -> bool {
+        matches!(self, Self::Finished(_))
+    }
+}
+
+/// Status of one sheet in an operator-confirmed batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BatchSheetStatus {
+    /// Waiting for the operator to load the next sheet and confirm.
+    #[default]
+    Pending,
+    /// The sheet is currently being written to the cutter.
+    Sending,
+    /// The cutter accepted the sheet.
+    Sent,
+    /// The sheet failed and can be retried without rebuilding the queue.
+    Failed,
+    /// The batch was cancelled before this sheet finished.
+    Cancelled,
+}
+
+impl BatchSheetStatus {
+    /// Short label shown in the per-sheet list.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "Waiting",
+            Self::Sending => "Sending",
+            Self::Sent => "Sent",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Sent | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// One captured sheet in a batch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchSheet {
+    /// One-based sheet number from the tiled layout.
+    pub index: u32,
+    /// One-based tile column.
+    pub column: u32,
+    /// One-based tile row.
+    pub row: u32,
+    /// Geometry captured when the batch started.
+    pub job: CutJob,
+    /// Current send status.
+    pub status: BatchSheetStatus,
+}
+
+/// A tiled job sent one sheet at a time, with an explicit confirmation
+/// between sheets so the operator can load fresh media.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutBatch {
+    /// Sheets in layout order, with geometry fixed when the batch started.
+    pub sheets: Vec<BatchSheet>,
+    /// Position of the sheet currently sending or awaiting a result.
+    pub current: Option<usize>,
+    /// Whether the operator cancelled the rest of the queue.
+    pub cancelled: bool,
+    /// Machine and serial settings captured when the batch started.
+    pub profile: CutterProfile,
+    /// Serial port captured when the batch started.
+    pub port: Option<PathBuf>,
+}
+
+impl CutBatch {
+    /// Number of sheets the cutter accepted.
+    pub fn sent_count(&self) -> usize {
+        self.sheets
+            .iter()
+            .filter(|sheet| sheet.status == BatchSheetStatus::Sent)
+            .count()
+    }
+
+    /// Position of the next sheet that still needs sending.
+    pub fn next_pending(&self) -> Option<usize> {
+        if self.cancelled {
+            return None;
+        }
+        self.sheets
+            .iter()
+            .position(|sheet| sheet.status == BatchSheetStatus::Pending)
+    }
+
+    /// Whether every sheet reached a terminal status.
+    pub fn is_finished(&self) -> bool {
+        self.sheets.iter().all(|sheet| sheet.status.is_terminal())
+    }
+}
+
+/// How the active batch sheet ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchOutcome {
+    Finished,
+    Failed,
+    Cancelled,
+}
+
+/// Persistent cutter setup, layer selection, preview, and active job state.
+pub struct CutBearState {
+    /// Ports reported by the operating system.
+    pub ports: Vec<PathBuf>,
+    /// Last port-enumeration error, if any.
+    pub ports_error: Option<String>,
+    /// Port chosen from the list.
+    pub selected_port: Option<PathBuf>,
+    /// Manual device path used when the list is empty or the cutter is unusual.
+    pub manual_port: String,
+    /// Whether `manual_port` should be used instead of `selected_port`.
+    pub manual_port_enabled: bool,
+    /// Active machine and the custom settings that back it.
+    selection: CutterSelection,
+    /// Force and speed for the next job.
+    pub settings: CutterSettings,
+    /// Media and placement for the next job.
+    pub layout: CutLayout,
+    /// Physical vinyl width, which bounds the usable cut area.
+    pub vinyl_width_mm: f32,
+    /// Physical vinyl length, which bounds the usable cut length.
+    pub vinyl_length_mm: f32,
+    /// Units used by the linear controls and readouts.
+    pub units: CutUnits,
+    /// Blade, pass, cleanup, and weeding settings for the next job.
+    pub production: ProductionSettings,
+    /// Selected material preset id, or empty for a custom setup.
+    pub material_id: String,
+    /// Preflight findings for the currently selected job.
+    pub preflight: Option<PreflightReport>,
+    /// Sheet index the current preflight report describes.
+    preflight_sheet: usize,
+    /// Whether this panel is hosted inside PhotoBear and can offer the
+    /// Essentials workspace and the standalone CutBear handoff.
+    pub host_is_photobear: bool,
+    /// Named layouts saved for repeat cuts.
+    saved_jobs: Vec<CutJobPreset>,
+    /// Name typed for the next saved job.
+    job_name: String,
+    /// Highlighted entry in the saved-job picker.
+    selected_saved_job: Option<usize>,
+    /// Keep the cut width and length proportional when either one changes.
+    pub lock_cut_ratio: bool,
+    /// Which document content becomes cutter geometry.
+    pub source: CutSourceMode,
+    /// Threshold used when `source` is `RasterTrace`.
+    pub trace: RasterTraceSettings,
+    /// Whether a raster trace is clipped to the current selection.
+    pub trace_inside_selection: bool,
+    /// Layers the operator unchecked. Empty means every visible editable path.
+    excluded_layers: HashSet<LayerId>,
+    /// Current preview, rebuilt when the document or settings change.
+    pub preview: Option<CutPlan>,
+    /// Tiled sheets when the artwork is larger than the media.
+    pub tiling: Option<TiledCutPlan>,
+    /// Zero-based index of the selected tiled sheet.
+    pub sheet_index: usize,
+    /// Why the current preview could not be built.
+    pub preview_error: Option<String>,
+    /// Set when an input changed and the preview needs rebuilding.
+    preview_dirty: bool,
+    /// Last document and edit signature used to invalidate the preview.
+    last_signature: Option<(usize, usize, u64, u64, u32, u32, u32)>,
+    /// Last tab the panel was shown for; changing tabs resets layer selection.
+    last_doc: Option<u64>,
+    /// Whether a port scan has run.
+    ports_scanned: bool,
+    /// Operator-confirmed sheet queue, when one is running or being reviewed.
+    pub batch: Option<CutBatch>,
+    /// Whether the batch confirmation is showing.
+    pub batch_confirm: bool,
+    /// Last status shown to the operator.
+    pub status: CutStatus,
+    /// Latest worker progress.
+    pub progress: Option<JobProgress>,
+    /// The active worker, if a job is running.
+    job: Option<JobHandle>,
+}
+
+impl Default for CutBearState {
+    fn default() -> Self {
+        let selection = CutterSelection::default();
+        Self {
+            ports: Vec::new(),
+            ports_error: None,
+            selected_port: None,
+            manual_port: String::new(),
+            manual_port_enabled: false,
+            selection,
+            settings: selection.profile().default_settings(),
+            layout: CutLayout::default(),
+            vinyl_width_mm: selection.profile().max_media_width_mm,
+            vinyl_length_mm: 24_998.0,
+            units: CutUnits::Millimeters,
+            production: ProductionSettings::default(),
+            material_id: String::new(),
+            preflight: None,
+            preflight_sheet: 0,
+            host_is_photobear: true,
+            saved_jobs: Vec::new(),
+            job_name: String::new(),
+            selected_saved_job: None,
+            lock_cut_ratio: false,
+            source: CutSourceMode::SelectedArtwork,
+            trace: RasterTraceSettings::default(),
+            trace_inside_selection: true,
+            excluded_layers: HashSet::new(),
+            preview: None,
+            tiling: None,
+            sheet_index: 0,
+            preview_error: None,
+            preview_dirty: true,
+            last_signature: None,
+            last_doc: None,
+            ports_scanned: false,
+            batch: None,
+            batch_confirm: false,
+            status: CutStatus::Idle,
+            progress: None,
+            job: None,
+        }
+    }
+}
+
+impl CutBearState {
+    /// The active cutter profile, derived from the current selection.
+    pub fn profile(&self) -> CutterProfile {
+        self.selection.profile()
+    }
+
+    /// Editable custom cutter settings.
+    pub fn custom(&self) -> &CustomCutter {
+        self.selection.custom()
+    }
+
+    /// Editable custom cutter settings.
+    pub fn custom_mut(&mut self) -> &mut CustomCutter {
+        self.selection.custom_mut()
+    }
+
+    /// Whether the custom cutter is selected.
+    pub fn is_custom(&self) -> bool {
+        self.selection.is_custom()
+    }
+
+    /// Saved repeat-job layouts, newest first.
+    pub fn saved_jobs(&self) -> &[CutJobPreset] {
+        &self.saved_jobs
+    }
+
+    /// Restores the saved-job list loaded from preferences.
+    pub fn set_saved_jobs(&mut self, jobs: Vec<CutJobPreset>) {
+        self.saved_jobs = jobs
+            .into_iter()
+            .filter_map(CutJobPreset::sanitized)
+            .take(MAX_SAVED_JOBS)
+            .collect();
+        self.selected_saved_job = self
+            .selected_saved_job
+            .filter(|index| *index < self.saved_jobs.len());
+    }
+
+    /// Sets the display units used by the linear controls.
+    pub fn set_units(&mut self, units: CutUnits) {
+        self.units = units;
+    }
+
+    /// Stores the current layout under the typed name, replacing a matching
+    /// name so a re-save updates the existing job instead of duplicating it.
+    pub fn save_current_job(&mut self) -> bool {
+        let name = self.job_name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let preset = CutJobPreset {
+            name: name.to_string(),
+            profile_id: self.profile().id.to_string(),
+            layout: self.layout,
+            settings: self.settings,
+            vinyl_width_mm: self.vinyl_width_mm,
+            vinyl_length_mm: self.vinyl_length_mm,
+            lock_cut_ratio: self.lock_cut_ratio,
+            production: self.production,
+            material_id: self.material_id.clone(),
+        };
+        let position = self
+            .saved_jobs
+            .iter()
+            .position(|job| job.name.eq_ignore_ascii_case(name));
+        if let Some(position) = position {
+            self.saved_jobs[position] = preset;
+        } else {
+            self.saved_jobs.insert(0, preset);
+            self.saved_jobs.truncate(MAX_SAVED_JOBS);
+        }
+        self.selected_saved_job = self
+            .saved_jobs
+            .iter()
+            .position(|job| job.name.eq_ignore_ascii_case(name));
+        self.job_name.clear();
+        true
+    }
+
+    /// Removes one saved job and keeps the selection inside the list.
+    pub fn delete_saved_job(&mut self, index: usize) {
+        if index >= self.saved_jobs.len() {
+            return;
+        }
+        self.saved_jobs.remove(index);
+        self.selected_saved_job = if self.saved_jobs.is_empty() {
+            None
+        } else {
+            Some(index.min(self.saved_jobs.len() - 1))
+        };
+    }
+
+    /// Applies a saved job, including its machine, vinyl size, placement, and
+    /// force/speed pair. The layout is clamped to the selected machine.
+    pub fn apply_saved_job(&mut self, index: usize) -> bool {
+        let Some(preset) = self.saved_jobs.get(index).cloned() else {
+            return false;
+        };
+        if preset.profile_id == editor_plotter::CUSTOM_CUTTER_ID {
+            if !self.is_custom() {
+                self.select_custom();
+            }
+        } else if let Some(profile) = cutter_profile(&preset.profile_id)
+            && self.selection.id() != profile.id
+        {
+            self.select_profile(*profile);
+        }
+        self.layout = preset.layout;
+        self.settings = preset.settings;
+        self.vinyl_width_mm = preset.vinyl_width_mm;
+        self.vinyl_length_mm = preset.vinyl_length_mm;
+        self.lock_cut_ratio = preset.lock_cut_ratio;
+        self.production = preset.production;
+        self.production.sanitize();
+        self.material_id = preset.material_id;
+        self.job_name = preset.name.clone();
+        let profile = self.profile();
+        self.settings.force_gf = self
+            .settings
+            .force_gf
+            .clamp(profile.min_force_gf, profile.max_force_gf);
+        self.settings.normalize_speed(profile.max_speed_mm_s);
+        self.clamp_layout_to_profile();
+        self.preview_dirty = true;
+        true
+    }
+
+    /// Whether a cut is currently being sent.
+    pub fn is_running(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Applies a material preset's starting force, speed, blade, pass, and
+    /// mirror values without changing the operator's weeding or layout choices.
+    pub fn apply_material(&mut self, preset: &MaterialPreset) {
+        self.material_id = preset.id.to_string();
+        self.settings = preset.settings();
+        self.production.passes = preset.passes;
+        self.production.blade_offset_mm = preset.blade_offset_mm;
+        self.production.overcut_mm = preset.overcut_mm;
+        self.layout.mirror_horizontal = preset.mirror_horizontal;
+        let profile = self.profile();
+        self.settings.force_gf = self
+            .settings
+            .force_gf
+            .clamp(profile.min_force_gf, profile.max_force_gf);
+        self.settings.normalize_speed(profile.max_speed_mm_s);
+        self.preview_dirty = true;
+    }
+
+    /// Whether the running cut belongs to a batch sheet rather than a test or
+    /// single-sheet job.
+    fn is_batch_sheet_running(&self) -> bool {
+        self.batch
+            .as_ref()
+            .is_some_and(|batch| batch.current.is_some())
+    }
+
+    /// Selects a cutter and brings the layout and settings within its limits.
+    ///
+    /// The machine limits are authoritative: switching from a wide cutter to a
+    /// narrow one clamps the media and origin instead of producing a preview
+    /// that the selected machine cannot cut.
+    pub fn select_profile(&mut self, profile: CutterProfile) {
+        if self.selection.id() == profile.id {
+            return;
+        }
+        self.selection.select_built_in(profile);
+        self.settings = self.profile().default_settings();
+        self.clamp_layout_to_profile();
+        self.preview_dirty = true;
+    }
+
+    /// Selects the editable custom cutter and applies its defaults.
+    pub fn select_custom(&mut self) {
+        self.selection.select_custom();
+        self.settings = self.profile().default_settings();
+        self.clamp_layout_to_profile();
+        self.preview_dirty = true;
+    }
+
+    /// Restores saved custom settings, clamping the job if it is active.
+    pub fn set_custom(&mut self, custom: CustomCutter) {
+        self.selection.set_custom(custom);
+        if self.selection.is_custom() {
+            self.clamp_job_to_profile();
+            self.preview_dirty = true;
+        }
+    }
+
+    /// Applies edits from the custom controls without replacing the current job force or speed.
+    pub fn apply_custom_edits(&mut self) {
+        self.selection.sanitize_custom();
+        if self.selection.is_custom() {
+            self.clamp_job_to_profile();
+            self.preview_dirty = true;
+        }
+    }
+
+    fn clamp_job_to_profile(&mut self) {
+        let profile = self.profile();
+        self.settings.force_gf = self
+            .settings
+            .force_gf
+            .clamp(profile.min_force_gf, profile.max_force_gf);
+        self.settings.normalize_speed(profile.max_speed_mm_s);
+        self.clamp_layout_to_profile();
+    }
+
+    fn clamp_layout_to_profile(&mut self) {
+        let profile = self.profile();
+        self.vinyl_width_mm = finite_dimension(self.vinyl_width_mm, profile.max_media_width_mm)
+            .clamp(1.0, MAX_VINYL_WIDTH_MM);
+        self.vinyl_length_mm = finite_dimension(self.vinyl_length_mm, profile.max_media_length_mm)
+            .clamp(1.0, MAX_VINYL_LENGTH_MM);
+        let max_cut_width = profile.max_media_width_mm.min(self.vinyl_width_mm);
+        let max_cut_length = profile.max_media_length_mm.min(self.vinyl_length_mm);
+        self.layout.media_width_mm = self
+            .layout
+            .media_width_mm
+            .clamp(1.0, max_cut_width.max(1.0));
+        self.layout.media_height_mm = self
+            .layout
+            .media_height_mm
+            .clamp(1.0, max_cut_length.max(1.0));
+        self.layout.origin_x_mm = self.layout.origin_x_mm.clamp(0.0, max_cut_width.max(0.0));
+        self.layout.origin_y_mm = self.layout.origin_y_mm.clamp(0.0, max_cut_length.max(0.0));
+    }
+
+    /// The device path that will be opened for the next job.
+    pub fn effective_port(&self) -> Option<PathBuf> {
+        if self.manual_port_enabled {
+            let manual = self.manual_port.trim();
+            return (!manual.is_empty()).then(|| PathBuf::from(manual));
+        }
+        self.selected_port
+            .clone()
+            .or_else(|| self.ports.first().cloned())
+    }
+
+    /// Records a started worker and resets progress.
+    pub fn set_job(&mut self, job: JobHandle) {
+        self.progress = Some(JobProgress::default());
+        let sheet_label = self.batch.as_ref().and_then(|batch| {
+            batch
+                .current
+                .map(|position| format!("Sending sheet {} of {}", position + 1, batch.sheets.len()))
+        });
+        self.status =
+            CutStatus::Working(sheet_label.unwrap_or_else(|| "Sending cut job".to_string()));
+        self.job = Some(job);
+    }
+
+    /// Reports a failure that happened before a worker could start.
+    pub fn set_error(&mut self, message: impl Into<String>) {
+        self.status = CutStatus::Failed(message.into());
+        if let Some(batch) = self.batch.as_mut()
+            && let Some(position) = batch.current.take()
+            && let Some(sheet) = batch.sheets.get_mut(position)
+        {
+            sheet.status = BatchSheetStatus::Failed;
+        }
+    }
+
+    /// Requests cancellation without dropping the worker before its last path.
+    pub fn cancel(&mut self) {
+        if let Some(job) = &self.job {
+            job.cancel();
+            self.status = CutStatus::Working("Cancelling after current path".to_string());
+        }
+    }
+
+    /// Starts an operator-confirmed batch from the tiled sheets and returns
+    /// the first job to send. Geometry is captured now, so later preview edits
+    /// cannot change sheets that were already confirmed.
+    pub fn start_batch(&mut self) -> Option<CutJob> {
+        if self.is_running() {
+            return None;
+        }
+        let tiling = self.tiling.as_ref()?;
+        if tiling.sheets.len() < 2 {
+            return None;
+        }
+        let sheets = tiling
+            .sheets
+            .iter()
+            .map(|sheet| BatchSheet {
+                index: sheet.index,
+                column: sheet.column,
+                row: sheet.row,
+                job: sheet.job.clone(),
+                status: BatchSheetStatus::Pending,
+            })
+            .collect();
+        self.batch = Some(CutBatch {
+            sheets,
+            current: None,
+            cancelled: false,
+            profile: self.profile(),
+            port: self.effective_port(),
+        });
+        self.batch_confirm = false;
+        self.send_batch_sheet(0)
+    }
+
+    /// Sends the next pending sheet after the operator loads its media.
+    pub fn continue_batch(&mut self) -> Option<CutJob> {
+        if self.is_running() {
+            return None;
+        }
+        let position = self.batch.as_ref()?.next_pending()?;
+        self.send_batch_sheet(position)
+    }
+
+    /// Re-sends a sheet that failed.
+    pub fn retry_batch_sheet(&mut self, position: usize) -> Option<CutJob> {
+        if self.is_running() {
+            return None;
+        }
+        let batch = self.batch.as_mut()?;
+        if batch.cancelled || batch.current.is_some() {
+            return None;
+        }
+        let sheet = batch.sheets.get_mut(position)?;
+        if sheet.status != BatchSheetStatus::Failed {
+            return None;
+        }
+        sheet.status = BatchSheetStatus::Pending;
+        self.send_batch_sheet(position)
+    }
+
+    /// Stops the running sheet and cancels every sheet still in the queue.
+    pub fn cancel_batch(&mut self) {
+        let Some(batch) = self.batch.as_mut() else {
+            return;
+        };
+        if batch.cancelled {
+            return;
+        }
+        batch.cancelled = true;
+        let cancelling_sheet = batch.current.is_some();
+        for sheet in &mut batch.sheets {
+            if !sheet.status.is_terminal() {
+                sheet.status = BatchSheetStatus::Cancelled;
+            }
+        }
+        batch.current = None;
+        if cancelling_sheet && self.is_running() {
+            self.cancel();
+            self.status = CutStatus::Working("Cancelling batch after current path".to_string());
+        } else {
+            // A Test Cut can run while the queue is open; cancelling the queue
+            // must not stop that unrelated job.
+            self.status = CutStatus::Cancelled("Batch cancelled".to_string());
+        }
+    }
+
+    fn send_batch_sheet(&mut self, position: usize) -> Option<CutJob> {
+        let batch = self.batch.as_mut()?;
+        if batch.cancelled || batch.current.is_some() {
+            return None;
+        }
+        let total = batch.sheets.len();
+        let sheet = batch.sheets.get_mut(position)?;
+        if sheet.status != BatchSheetStatus::Pending {
+            return None;
+        }
+        sheet.status = BatchSheetStatus::Sending;
+        batch.current = Some(position);
+        let job = sheet.job.clone();
+        self.status = CutStatus::Working(format!("Sending sheet {} of {total}", position + 1));
+        Some(job)
+    }
+
+    /// Records the result of the sheet that just finished. The next sheet is
+    /// left pending so the operator can load media and confirm it.
+    fn finish_batch_sheet(&mut self, outcome: BatchOutcome) {
+        let Some(batch) = self.batch.as_mut() else {
+            return;
+        };
+        let Some(position) = batch.current.take() else {
+            return;
+        };
+        let cancelled = batch.cancelled;
+        if let Some(sheet) = batch.sheets.get_mut(position) {
+            sheet.status = match outcome {
+                BatchOutcome::Finished => BatchSheetStatus::Sent,
+                BatchOutcome::Failed => BatchSheetStatus::Failed,
+                BatchOutcome::Cancelled => BatchSheetStatus::Cancelled,
+            };
+        }
+        let total = batch.sheets.len();
+        let sent = batch.sent_count();
+        let failed = batch
+            .sheets
+            .iter()
+            .filter(|sheet| sheet.status == BatchSheetStatus::Failed)
+            .count();
+        let next = batch.next_pending();
+        match outcome {
+            BatchOutcome::Finished if cancelled => {
+                self.status =
+                    CutStatus::Cancelled(format!("Batch cancelled after {sent} of {total} sheets"));
+            }
+            BatchOutcome::Finished if next.is_some() => {
+                self.status = CutStatus::Finished(format!(
+                    "Sheet {} of {total} finished; load the next sheet",
+                    position + 1
+                ));
+            }
+            BatchOutcome::Finished if failed > 0 => {
+                self.status = CutStatus::Failed(format!(
+                    "Batch finished: {sent} sent, {failed} failed; retry the failed sheet"
+                ));
+            }
+            BatchOutcome::Finished => {
+                self.status =
+                    CutStatus::Finished(format!("Batch complete: {sent} of {total} sheets cut"));
+            }
+            BatchOutcome::Cancelled => {
+                self.status = CutStatus::Cancelled(format!("Sheet {} cancelled", position + 1));
+            }
+            BatchOutcome::Failed => {}
+        }
+    }
+
+    /// Drains worker events. Called once per frame by the application shell.
+    pub fn poll(&mut self) {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(job) = &self.job {
+            loop {
+                match job.try_recv() {
+                    Ok(event) => {
+                        let terminal = event.is_terminal();
+                        events.push(event);
+                        if terminal {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut terminal = false;
+        let mut outcome = None;
+        for event in events {
+            terminal |= event.is_terminal();
+            match event {
+                JobEvent::Progress(progress) => {
+                    self.progress = Some(progress);
+                    self.status = CutStatus::Working(format!(
+                        "Cutting path {} of {}",
+                        progress.completed_paths, progress.total_paths
+                    ));
+                }
+                JobEvent::Finished(progress) => {
+                    self.progress = Some(progress);
+                    self.status = CutStatus::Finished(format!(
+                        "Cut finished: {} paths",
+                        progress.completed_paths
+                    ));
+                    outcome = Some(BatchOutcome::Finished);
+                }
+                JobEvent::Cancelled(progress) => {
+                    self.progress = Some(progress);
+                    self.status = CutStatus::Cancelled(format!(
+                        "Cancelled after {} of {} paths",
+                        progress.completed_paths, progress.total_paths
+                    ));
+                    outcome = Some(BatchOutcome::Cancelled);
+                }
+                JobEvent::Failed { message, progress } => {
+                    self.progress = Some(progress);
+                    self.status = CutStatus::Failed(message);
+                    outcome = Some(BatchOutcome::Failed);
+                }
+            }
+        }
+        if disconnected && !terminal {
+            self.status = CutStatus::Failed("cut worker stopped without a result".to_string());
+            outcome = Some(BatchOutcome::Failed);
+            terminal = true;
+        }
+        if let Some(outcome) = outcome {
+            self.finish_batch_sheet(outcome);
+        }
+        if terminal && self.batch.as_ref().is_some_and(|batch| batch.cancelled) {
+            self.status = CutStatus::Cancelled("Batch cancelled".to_string());
+        }
+        if terminal {
+            self.job = None;
+        }
+    }
+
+    fn refresh_ports(&mut self) {
+        self.ports_scanned = true;
+        match available_ports() {
+            Ok(mut ports) => {
+                ports.sort();
+                ports.dedup();
+                self.ports = ports;
+                self.ports_error = None;
+                if self
+                    .selected_port
+                    .as_ref()
+                    .is_none_or(|port| !self.ports.contains(port))
+                {
+                    self.selected_port = self.ports.first().cloned();
+                }
+            }
+            Err(error) => {
+                self.ports_error = Some(format!("Could not list serial ports: {error}"));
+            }
+        }
+    }
+
+    fn ensure_current(&mut self, doc: &CanvasDoc, tab_id: u64) {
+        if !self.ports_scanned {
+            self.refresh_ports();
+        }
+        if self.last_doc != Some(tab_id) {
+            self.last_doc = Some(tab_id);
+            self.excluded_layers.clear();
+            let profile = self.profile();
+            self.layout = CutLayout::for_document(doc, profile);
+            let doc_width_mm = doc.width as f32 * 25.4 / doc.dpi.max(0.001);
+            let doc_height_mm = doc.height as f32 * 25.4 / doc.dpi.max(0.001);
+            if doc_width_mm <= profile.max_media_width_mm
+                && doc_height_mm <= profile.max_media_length_mm
+            {
+                // Leave a small production margin for blade offset and a
+                // weeding box when the artwork fits on one sheet.
+                self.layout.media_width_mm =
+                    (self.layout.media_width_mm + 10.0).min(profile.max_media_width_mm);
+                self.layout.media_height_mm =
+                    (self.layout.media_height_mm + 10.0).min(profile.max_media_length_mm);
+                self.layout.origin_x_mm = 5.0;
+                self.layout.origin_y_mm = 5.0;
+            }
+            self.vinyl_width_mm = profile.max_media_width_mm;
+            self.vinyl_length_mm = self.layout.media_height_mm.max(1_000.0);
+            self.source = CutSourceMode::SelectedArtwork;
+            // Captured batch jobs are self-contained, so keep the queue when the
+            // operator switches tabs. Only the start confirmation is tied to the
+            // tiling shown for this document.
+            self.batch_confirm = false;
+            self.preview_dirty = true;
+        }
+        let signature = (
+            doc.history.current_index(),
+            doc.layers.len(),
+            doc.active_layer_id.0,
+            if matches!(
+                self.source,
+                CutSourceMode::SelectedArtwork | CutSourceMode::Selection
+            ) || (self.source == CutSourceMode::RasterTrace && self.trace_inside_selection)
+            {
+                doc.selection.revision()
+            } else {
+                0
+            },
+            doc.width,
+            doc.height,
+            doc.dpi.to_bits(),
+        );
+        if self.last_signature != Some(signature) {
+            self.last_signature = Some(signature);
+            self.preview_dirty = true;
+        }
+    }
+
+    fn selected_ids(&self, doc: &CanvasDoc) -> Vec<LayerId> {
+        cut_layers(doc)
+            .into_iter()
+            .filter(|layer| {
+                layer.visible && layer.cuttable && !self.excluded_layers.contains(&layer.id)
+            })
+            .map(|layer| layer.id)
+            .collect()
+    }
+
+    fn refresh_preview(&mut self, doc: &CanvasDoc) {
+        let result = self.build_for_layout(doc, self.layout);
+        match result {
+            Ok(mut plan) => {
+                self.apply_production_to_plan(&mut plan);
+                self.preview = Some(plan);
+                self.tiling = None;
+                self.sheet_index = 0;
+                self.preview_error = None;
+            }
+            Err(error)
+                if matches!(&error, editor_plotter::PlotterError::DoesNotFitMedia { .. })
+                    && self.layout.tile_oversized =>
+            {
+                match self.build_tiled_for_layout(doc) {
+                    Ok(mut tiled) if tiled.sheets.len() > 1 => {
+                        self.apply_production_to_tiled(&mut tiled);
+                        self.preview = None;
+                        self.sheet_index =
+                            self.sheet_index.min(tiled.sheets.len().saturating_sub(1));
+                        self.tiling = Some(tiled);
+                        self.preview_error = None;
+                    }
+                    // A one-sheet result usually means only the origin pushed a job
+                    // that fits off the sheet. Keep the placement error instead of
+                    // silently moving the cut to zero.
+                    Ok(_) => {
+                        self.preview = None;
+                        self.tiling = None;
+                        self.preview_error = Some(error.to_string());
+                    }
+                    Err(tile_error) => {
+                        self.preview = None;
+                        self.tiling = None;
+                        self.preview_error = Some(tile_error.to_string());
+                    }
+                }
+            }
+            Err(error) => {
+                self.preview = None;
+                self.tiling = None;
+                self.preview_error = Some(error.to_string());
+            }
+        }
+        self.preview_dirty = false;
+        self.refresh_preflight();
+    }
+
+    fn apply_production_to_plan(&self, plan: &mut CutPlan) {
+        let report = apply_production(&mut plan.job, self.production);
+        plan.warnings.extend(report.warnings);
+        plan.path_count = plan.job.polylines.len();
+        plan.cut_length_mm = plan.job.polylines.iter().map(polyline_length).sum();
+        if let Some(bounds) = Bounds::from_polylines(&plan.job.polylines) {
+            plan.width_mm = bounds.width();
+            plan.height_mm = bounds.height();
+        }
+    }
+
+    fn apply_production_to_tiled(&self, tiled: &mut TiledCutPlan) {
+        let mut warnings = Vec::new();
+        for sheet in &mut tiled.sheets {
+            let report = apply_production(&mut sheet.job, self.production);
+            warnings.extend(report.warnings);
+            sheet.path_count = sheet.job.polylines.len();
+            sheet.cut_length_mm = sheet.job.polylines.iter().map(polyline_length).sum();
+        }
+        tiled.warnings.extend(warnings);
+    }
+
+    fn refresh_preflight(&mut self) {
+        let options = PreflightOptions {
+            media: Some(Bounds {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: self.layout.media_width_mm,
+                max_y: self.layout.media_height_mm,
+            }),
+            ..PreflightOptions::default()
+        };
+        let job = self.selected_job().cloned();
+        self.preflight = job.map(|job| inspect(&job, options));
+        self.preflight_sheet = self.sheet_index;
+    }
+
+    /// Recomputes the selected sheet's preflight when the operator changes
+    /// sheets or when no report exists yet.
+    pub fn ensure_preflight(&mut self) {
+        if self.preflight.is_none() || self.preflight_sheet != self.sheet_index {
+            self.refresh_preflight();
+        }
+    }
+
+    fn build_tiled_for_layout(
+        &self,
+        doc: &CanvasDoc,
+    ) -> Result<TiledCutPlan, editor_plotter::PlotterError> {
+        let mut probe = self.layout;
+        probe.origin_x_mm = 0.0;
+        probe.origin_y_mm = 0.0;
+        probe.media_width_mm = 1_000_000.0;
+        probe.media_height_mm = 1_000_000.0;
+        let full = self.build_for_layout(doc, probe)?;
+        let mut tiled = tile_cut_plan(
+            &full.job.polylines,
+            full.width_mm,
+            full.height_mm,
+            full.preview_polylines,
+            full.layer_count,
+            self.layout,
+            self.settings,
+        )?;
+        tiled.warnings = full.warnings;
+        Ok(tiled)
+    }
+
+    /// The job for the selected sheet, or the single-sheet preview job.
+    pub fn selected_job(&self) -> Option<&CutJob> {
+        if let Some(tiling) = &self.tiling {
+            return tiling.sheets.get(self.sheet_index).map(|sheet| &sheet.job);
+        }
+        self.preview.as_ref().map(|plan| &plan.job)
+    }
+
+    fn build_for_layout(
+        &self,
+        doc: &CanvasDoc,
+        layout: CutLayout,
+    ) -> Result<CutPlan, editor_plotter::PlotterError> {
+        match self.source {
+            CutSourceMode::SelectedArtwork => {
+                if !doc.selection.is_empty() {
+                    return build_selection_cut_plan(doc, layout, self.settings);
+                }
+                if doc.active_layer().is_some_and(layer_is_traceable) {
+                    return build_raster_cut_plan(
+                        doc,
+                        doc.active_layer_id,
+                        self.trace,
+                        false,
+                        layout,
+                        self.settings,
+                    );
+                }
+                let selected = self.selected_ids(doc);
+                build_cut_plan(doc, &selected, layout, self.settings)
+            }
+            CutSourceMode::VectorLayers => {
+                let selected = self.selected_ids(doc);
+                build_cut_plan(doc, &selected, layout, self.settings)
+            }
+            CutSourceMode::RasterTrace => build_raster_cut_plan(
+                doc,
+                doc.active_layer_id,
+                self.trace,
+                self.trace_inside_selection && !doc.selection.is_empty(),
+                layout,
+                self.settings,
+            ),
+            CutSourceMode::Selection => build_selection_cut_plan(doc, layout, self.settings),
+        }
+    }
+
+    fn fit_to_media(&mut self, doc: &CanvasDoc) {
+        let mut probe = self.layout;
+        probe.origin_x_mm = 0.0;
+        probe.origin_y_mm = 0.0;
+        probe.media_width_mm = 1_000_000.0;
+        probe.media_height_mm = 1_000_000.0;
+        let Ok(plan) = self.build_for_layout(doc, probe) else {
+            return;
+        };
+        if plan.width_mm <= 0.0 || plan.height_mm <= 0.0 {
+            return;
+        }
+        let available_width = (self.layout.media_width_mm - self.layout.origin_x_mm).max(1.0);
+        let available_height = (self.layout.media_height_mm - self.layout.origin_y_mm).max(1.0);
+        let fit = (available_width / plan.width_mm).min(available_height / plan.height_mm);
+        if fit.is_finite() && fit > 0.0 {
+            let scaled = (self.layout.scale_percent * fit).clamp(1.0, 1_000.0);
+            self.layout.scale_percent = (scaled * 10.0).floor() / 10.0;
+            self.preview_dirty = true;
+        }
+    }
+
+    fn ensure_preview(&mut self, doc: &CanvasDoc) {
+        if self.preview_dirty
+            || self.preview.is_none() && self.tiling.is_none() && self.preview_error.is_none()
+        {
+            self.refresh_preview(doc);
+        }
+    }
+
+    fn toggle_layer(&mut self, id: LayerId) {
+        if !self.excluded_layers.remove(&id) {
+            self.excluded_layers.insert(id);
+        }
+        self.preview_dirty = true;
+    }
+
+    fn select_all(&mut self) {
+        self.excluded_layers.clear();
+        self.preview_dirty = true;
+    }
+
+    fn select_none(&mut self, doc: &CanvasDoc) {
+        self.excluded_layers = cut_layers(doc)
+            .into_iter()
+            .filter(|layer| layer.cuttable)
+            .map(|layer| layer.id)
+            .collect();
+        self.preview_dirty = true;
+    }
+}
+
+/// Shows the complete CutBear workspace. The caller owns serial I/O so the UI
+/// only produces a validated job or a cancel request.
+pub fn show_cutbear_panel(
+    ui: &mut egui::Ui,
+    doc: &CanvasDoc,
+    tab_id: u64,
+    state: &mut CutBearState,
+) -> CutBearAction {
+    state.ensure_current(doc, tab_id);
+    state.ensure_preview(doc);
+    let mut action = CutBearAction::None;
+
+    egui::ScrollArea::vertical()
+        .id_salt("cutbear_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("CutBear").heading().color(CS6_TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if state.host_is_photobear && ui.small_button("Essentials").clicked() {
+                        action = CutBearAction::ShowEssentials;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(state.selection.display_name())
+                    .small()
+                    .color(CS6_TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+
+            section(ui, "Cutter Setup");
+            if show_setup(ui, state) {
+                state.preview_dirty = true;
+            }
+            ui.add_space(4.0);
+
+            section(ui, "Production");
+            if show_production(ui, state) {
+                state.preview_dirty = true;
+            }
+            ui.add_space(4.0);
+
+            section(ui, "Saved Jobs");
+            if show_saved_jobs(ui, state) {
+                state.preview_dirty = true;
+            }
+            ui.add_space(4.0);
+
+            section(ui, "Cut Source");
+            if show_source(ui, doc, state) {
+                state.preview_dirty = true;
+            }
+            if state.host_is_photobear {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Click select").clicked() {
+                        action = CutBearAction::SelectArtwork;
+                    }
+                    if ui.button("Select area").clicked() {
+                        action = CutBearAction::SelectArea;
+                    }
+                    if !doc.selection.is_empty() && ui.small_button("Clear selection").clicked() {
+                        action = CutBearAction::ClearSelection;
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Click artwork to select it; Shift-click adds and Ctrl-click subtracts. Select area drags a rectangle. Move or Free Transform can position and size the artwork.",
+                    )
+                    .small()
+                    .color(CS6_TEXT_MUTED),
+                );
+                ui.label(
+                    RichText::new(
+                        "Turn off Contiguous in the options bar to select every matching piece of artwork in one click.",
+                    )
+                    .small()
+                    .color(CS6_TEXT_MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Standalone CutBear cuts the visible vector layers. To limit a cut to selected artwork, select it in PhotoBear and use File > Open in CutBear.",
+                    )
+                    .small()
+                    .color(CS6_TEXT_MUTED),
+                );
+            }
+            if state.host_is_photobear {
+                ui.label(
+                    RichText::new(
+                        "Orange lines on the canvas are the cutter path; when tiling, they show the full artwork and the sheet preview shows the selected cut.",
+                    )
+                        .small()
+                        .color(CS6_TEXT_MUTED),
+                );
+                ui.label(
+                    RichText::new(
+                        "Selected artwork is cut across all visible layers by default; clear the selection to cut the whole source.",
+                    )
+                    .small()
+                    .color(CS6_TEXT_MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new(
+                        "The large preview shows the cutter path on the vinyl sheet; tiled jobs preview one sheet at a time.",
+                    )
+                    .small()
+                    .color(CS6_TEXT_MUTED),
+                );
+            }
+            match state.source {
+                CutSourceMode::SelectedArtwork => {
+                    if !doc.selection.is_empty() {
+                        ui.add_space(4.0);
+                        section(ui, "Selected Artwork");
+                        show_selection_source(ui, doc);
+                    } else if doc.active_layer().is_some_and(layer_is_traceable) {
+                        ui.add_space(4.0);
+                        section(ui, "Artwork Trace");
+                        if show_raster_trace(ui, doc, state) {
+                            state.preview_dirty = true;
+                        }
+                    } else {
+                        ui.add_space(4.0);
+                        section(ui, "Cut Layers");
+                        if show_layers(ui, doc, state) {
+                            state.preview_dirty = true;
+                        }
+                        ui.add_space(4.0);
+                        section(ui, "Colors");
+                        show_colors(ui, doc);
+                    }
+                }
+                CutSourceMode::VectorLayers => {
+                    ui.add_space(4.0);
+                    section(ui, "Cut Layers");
+                    if show_layers(ui, doc, state) {
+                        state.preview_dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    section(ui, "Colors");
+                    show_colors(ui, doc);
+                }
+                CutSourceMode::RasterTrace => {
+                    ui.add_space(4.0);
+                    section(ui, "Artwork Trace");
+                    if show_raster_trace(ui, doc, state) {
+                        state.preview_dirty = true;
+                    }
+                }
+                CutSourceMode::Selection => {
+                    ui.add_space(4.0);
+                    section(ui, "Selection");
+                    show_selection_source(ui, doc);
+                }
+            }
+            ui.add_space(4.0);
+
+            section(ui, "Placement");
+            if show_placement(ui, doc, state) {
+                state.preview_dirty = true;
+            }
+            ui.add_space(4.0);
+
+            state.ensure_preview(doc);
+            section(ui, "Vinyl Layout");
+            show_media_layout(ui, state);
+            ui.add_space(4.0);
+
+            state.ensure_preflight();
+            show_preflight(ui, state);
+            ui.add_space(4.0);
+
+            section(ui, "Job");
+            show_job(ui, doc, state, &mut action);
+        });
+
+    action
+}
+
+fn section(ui: &mut egui::Ui, label: &str) {
+    ui.add_space(5.0);
+    ui.label(RichText::new(label).strong().color(CS6_TEXT));
+    ui.separator();
+}
+
+fn layer_is_traceable(layer: &Layer) -> bool {
+    layer.as_raster().is_some() || layer.is_text() || layer.is_smart_object()
+}
+
+fn show_source(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_id_salt("cutbear_source")
+        .width(210.0)
+        .selected_text(state.source.label())
+        .show_ui(ui, |ui| {
+            let mut sources = vec![
+                CutSourceMode::SelectedArtwork,
+                CutSourceMode::VectorLayers,
+                CutSourceMode::RasterTrace,
+            ];
+            if state.host_is_photobear {
+                sources.push(CutSourceMode::Selection);
+            }
+            for source in sources {
+                if ui
+                    .selectable_value(&mut state.source, source, source.label())
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+        });
+
+    match state.source {
+        CutSourceMode::SelectedArtwork => {
+            if doc.selection.is_empty() {
+                if let Some(layer) = doc.active_layer().filter(|layer| layer_is_traceable(layer)) {
+                    ui.label(
+                        RichText::new(format!(
+                            "No click selection. Tracing active layer: {}",
+                            layer.name
+                        ))
+                        .small()
+                        .color(CS6_TEXT_MUTED),
+                    );
+                } else {
+                    let count = cut_layers(doc)
+                        .iter()
+                        .filter(|layer| layer.visible && layer.cuttable)
+                        .count();
+                    ui.label(
+                        RichText::new(if count == 0 {
+                            "No click selection and no visible vector paths; click artwork to select it."
+                                .to_string()
+                        } else {
+                            format!(
+                                "No click selection. Cutting {count} visible path layer(s); click artwork to limit the cut."
+                            )
+                        })
+                        .small()
+                        .color(CS6_TEXT_MUTED),
+                    );
+                }
+            } else {
+                let bounds = doc.selection.bounds();
+                ui.label(
+                    RichText::new(format!(
+                        "Selected artwork: {} x {} px across all visible layers",
+                        bounds.w, bounds.h
+                    ))
+                    .small()
+                    .color(CS6_TEXT_MUTED),
+                );
+            }
+        }
+        CutSourceMode::VectorLayers => {
+            let count = cut_layers(doc)
+                .iter()
+                .filter(|layer| layer.visible && layer.cuttable)
+                .count();
+            ui.label(
+                RichText::new(if count == 0 {
+                    "No visible editable vector paths.".to_string()
+                } else {
+                    format!("{count} path layer(s) available")
+                })
+                .small()
+                .color(CS6_TEXT_MUTED),
+            );
+        }
+        CutSourceMode::RasterTrace => {
+            let name = doc
+                .active_layer()
+                .filter(|layer| layer_is_traceable(layer))
+                .map(|layer| layer.name.clone());
+            ui.label(
+                RichText::new(match name {
+                    Some(name) => format!("Active layer: {name}"),
+                    None => {
+                        "Select a raster, text, smart-object, or imported SVG layer in the Layers pane."
+                            .to_string()
+                    }
+                })
+                .small()
+                .color(CS6_TEXT_MUTED),
+            );
+        }
+        CutSourceMode::Selection => {
+            let message = if doc.selection.is_empty() {
+                "No active selection. Use a marquee or lasso to select artwork.".to_string()
+            } else {
+                let bounds = doc.selection.bounds();
+                format!("Selection: {} x {} px", bounds.w, bounds.h)
+            };
+            ui.label(RichText::new(message).small().color(CS6_TEXT_MUTED));
+        }
+    }
+    changed
+}
+
+fn show_raster_trace(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label("Trace");
+        egui::ComboBox::from_id_salt("cutbear_trace_mode")
+            .width(130.0)
+            .selected_text(state.trace.mode.label())
+            .show_ui(ui, |ui| {
+                for mode in RasterTraceMode::ALL {
+                    if ui
+                        .selectable_value(&mut state.trace.mode, mode, mode.label())
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+    });
+    if ui
+        .add(egui::Slider::new(&mut state.trace.threshold, 0..=255).text("Threshold"))
+        .changed()
+    {
+        changed = true;
+    }
+    let selection_available = !doc.selection.is_empty();
+    let mut inside_selection = state.trace_inside_selection;
+    let selection_checkbox = ui.add_enabled(
+        selection_available,
+        egui::Checkbox::new(&mut inside_selection, "Only inside selection"),
+    );
+    if selection_checkbox.changed() {
+        state.trace_inside_selection = inside_selection;
+        changed = true;
+    }
+    if selection_available {
+        ui.label(
+            RichText::new("Select an area to cut only the artwork inside it.")
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+    } else {
+        ui.label(
+            RichText::new("No active selection; the whole active layer will be traced.")
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+    }
+    ui.label(
+        RichText::new(match state.trace.mode {
+            RasterTraceMode::Dark => {
+                "Cuts pixels darker than the threshold; use this for dark artwork on white."
+            }
+            RasterTraceMode::Light => {
+                "Cuts pixels lighter than the threshold; use this for light artwork on dark."
+            }
+            RasterTraceMode::Alpha => {
+                "Cuts pixels with more opacity than the threshold; use this for transparent PNGs."
+            }
+        })
+        .small()
+        .color(CS6_TEXT_MUTED),
+    );
+    if !doc.active_layer().is_some_and(layer_is_traceable) {
+        ui.label(
+            RichText::new("The active layer has no pixel content to trace.")
+                .small()
+                .color(Color32::from_rgb(225, 120, 120)),
+        );
+    }
+    ui.label(
+        RichText::new(
+            "Tracing samples the active layer at document resolution; everything else is ignored.",
+        )
+        .small()
+        .color(CS6_TEXT_MUTED),
+    );
+    changed
+}
+
+fn show_selection_source(ui: &mut egui::Ui, doc: &CanvasDoc) {
+    if doc.selection.is_empty() {
+        ui.label(
+            RichText::new("Make a selection with a marquee or lasso to cut its boundary.")
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+        return;
+    }
+    let bounds = doc.selection.bounds();
+    ui.label(format!("Selected area: {} x {} px", bounds.w, bounds.h));
+    ui.label(
+        RichText::new("The cutter follows the selection edge, including holes.")
+            .small()
+            .color(CS6_TEXT_MUTED),
+    );
+}
+
+fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
+    let mut changed = false;
+
+    ui.horizontal(|ui| {
+        ui.label("Machine");
+        let mut selected = state.profile();
+        let mut selected_custom = false;
+        egui::ComboBox::from_id_salt("cutbear_machine")
+            .width(210.0)
+            .selected_text(state.selection.display_name())
+            .show_ui(ui, |ui| {
+                for profile in CUTTER_PROFILES {
+                    if ui
+                        .selectable_label(state.selection.id() == profile.id, profile.display_name)
+                        .clicked()
+                    {
+                        selected = *profile;
+                    }
+                }
+                ui.separator();
+                if ui
+                    .selectable_label(state.is_custom(), "Custom cutter")
+                    .clicked()
+                {
+                    selected_custom = true;
+                }
+            });
+        if selected_custom {
+            if !state.is_custom() {
+                state.select_custom();
+                changed = true;
+            }
+        } else if selected.id != state.selection.id() {
+            state.select_profile(selected);
+            changed = true;
+        }
+    });
+    let profile = state.profile();
+    ui.label(
+        RichText::new(format!(
+            "{} units/mm, cut area up to {} x {}, {} baud serial",
+            profile.units_per_mm,
+            format_dimension(profile.max_media_width_mm, state.units),
+            format_dimension(profile.max_media_length_mm, state.units),
+            profile.serial.baud_rate
+        ))
+        .small()
+        .color(CS6_TEXT_MUTED),
+    );
+    if !profile.setup_note.is_empty() {
+        ui.label(
+            RichText::new(profile.setup_note)
+                .small()
+                .color(Color32::from_rgb(225, 160, 80)),
+        );
+    }
+    if state.is_running() {
+        ui.label(
+            RichText::new(
+                "Changes apply to the next cut; the running job keeps its captured settings.",
+            )
+            .small()
+            .color(CS6_TEXT_MUTED),
+        );
+    }
+    if state.is_custom() && show_custom_cutter(ui, state) {
+        changed = true;
+    }
+
+    ui.horizontal(|ui| {
+        ui.label("Port");
+        let selected = state
+            .selected_port
+            .as_ref()
+            .map(|port| port.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Select port".to_string());
+        egui::ComboBox::from_id_salt("cutbear_port")
+            .width(170.0)
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.selected_port, None, "Select port");
+                for port in &state.ports {
+                    ui.selectable_value(
+                        &mut state.selected_port,
+                        Some(port.clone()),
+                        port.to_string_lossy(),
+                    );
+                }
+            });
+        if ui.small_button("Refresh").clicked() {
+            state.refresh_ports();
+        }
+    });
+    if let Some(error) = &state.ports_error {
+        ui.label(
+            RichText::new(error)
+                .small()
+                .color(Color32::from_rgb(225, 120, 120)),
+        );
+    }
+    if ui
+        .checkbox(&mut state.manual_port_enabled, "Manual port")
+        .changed()
+    {
+        changed = true;
+    }
+    if state.manual_port_enabled {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.manual_port)
+                .hint_text("/dev/ttyUSB0")
+                .desired_width(f32::INFINITY),
+        );
+    }
+
+    let active = state.profile();
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Force");
+        if ui
+            .add(
+                egui::DragValue::new(&mut state.settings.force_gf)
+                    .range(active.min_force_gf..=active.max_force_gf)
+                    .speed(1.0)
+                    .update_while_editing(false)
+                    .suffix(" gf"),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        ui.label("Speed");
+        let speed = ui.add(
+            egui::DragValue::new(&mut state.settings.speed_mm_s)
+                .range(10..=active.max_speed_mm_s)
+                .speed(10.0)
+                .update_while_editing(false)
+                .suffix(" mm/s"),
+        );
+        if speed.changed() {
+            state.settings.normalize_speed(active.max_speed_mm_s);
+            changed = true;
+        }
+    });
+    ui.label(
+        RichText::new("Speed is sent in whole centimetres per second; use multiples of 10 mm/s.")
+            .small()
+            .color(CS6_TEXT_MUTED),
+    );
+    changed
+}
+
+fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
+    let mut changed = false;
+    ui.add_space(4.0);
+    section(ui, "Custom Cutter");
+    ui.label(
+        RichText::new("Editable limits for a machine that accepts the current CAMM-GL output.")
+            .small()
+            .color(CS6_TEXT_MUTED),
+    );
+
+    {
+        let limits = state.profile();
+        let custom = state.custom_mut();
+        let min_force = limits.min_force_gf;
+        let max_force = limits.max_force_gf;
+        let max_speed = limits.max_speed_mm_s;
+        egui::Grid::new("cutbear_custom_cutter")
+            .num_columns(2)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Cut width");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut custom.max_media_width_mm)
+                            .range(CustomCutter::MIN_MEDIA_MM..=CustomCutter::MAX_MEDIA_MM)
+                            .speed(1.0)
+                            .update_while_editing(false)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Cut length");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut custom.max_media_length_mm)
+                            .range(CustomCutter::MIN_MEDIA_MM..=CustomCutter::MAX_MEDIA_MM)
+                            .speed(10.0)
+                            .update_while_editing(false)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Units");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut custom.units_per_mm)
+                            .range(CustomCutter::MIN_UNITS_PER_MM..=CustomCutter::MAX_UNITS_PER_MM)
+                            .speed(1.0)
+                            .update_while_editing(false)
+                            .suffix(" units/mm"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Min force");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut custom.min_force_gf)
+                            .range(CustomCutter::MIN_FORCE_GF..=max_force)
+                            .speed(1.0)
+                            .update_while_editing(false)
+                            .suffix(" gf"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Max force");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut custom.max_force_gf)
+                            .range(min_force..=CustomCutter::MAX_FORCE_GF)
+                            .speed(1.0)
+                            .update_while_editing(false)
+                            .suffix(" gf"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Default force");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut custom.default_force_gf)
+                            .range(min_force..=max_force)
+                            .speed(1.0)
+                            .update_while_editing(false)
+                            .suffix(" gf"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Max speed");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut custom.max_speed_mm_s)
+                            .range(CustomCutter::MIN_SPEED_MM_S..=CustomCutter::MAX_SPEED_MM_S)
+                            .speed(10.0)
+                            .update_while_editing(false)
+                            .suffix(" mm/s"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Default speed");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut custom.default_speed_mm_s)
+                            .range(CustomCutter::MIN_SPEED_MM_S..=max_speed)
+                            .speed(10.0)
+                            .update_while_editing(false)
+                            .suffix(" mm/s"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Baud");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut custom.serial.baud_rate)
+                            .range(CustomCutter::MIN_BAUD_RATE..=CustomCutter::MAX_BAUD_RATE)
+                            .speed(100.0)
+                            .update_while_editing(false)
+                            .suffix(" baud"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Parity");
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .selectable_value(&mut custom.serial.parity, SerialParity::None, "None")
+                        .changed();
+                    changed |= ui
+                        .selectable_value(&mut custom.serial.parity, SerialParity::Even, "Even")
+                        .changed();
+                    changed |= ui
+                        .selectable_value(&mut custom.serial.parity, SerialParity::Odd, "Odd")
+                        .changed();
+                });
+                ui.end_row();
+
+                ui.label("Stop bits");
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .selectable_value(&mut custom.serial.stop_bits, 1, "1")
+                        .changed();
+                    changed |= ui
+                        .selectable_value(&mut custom.serial.stop_bits, 2, "2")
+                        .changed();
+                });
+                ui.end_row();
+
+                ui.label("Flow");
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .selectable_value(
+                            &mut custom.serial.flow_control,
+                            SerialFlowControl::None,
+                            "None",
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut custom.serial.flow_control,
+                            SerialFlowControl::XonXoff,
+                            "XON/XOFF",
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut custom.serial.flow_control,
+                            SerialFlowControl::RtsCts,
+                            "RTS/CTS",
+                        )
+                        .changed();
+                });
+                ui.end_row();
+            });
+    }
+
+    ui.label(
+        RichText::new(
+            "Serial always uses 8 data bits; parity, stop bits, and flow control are configurable.",
+        )
+        .small()
+        .color(CS6_TEXT_MUTED),
+    );
+    if changed {
+        state.apply_custom_edits();
+    }
+    changed
+}
+
+fn show_layers(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> bool {
+    let layers = cut_layers(doc);
+    if layers.is_empty() {
+        ui.label(
+            RichText::new(
+                "No vector path layers. Import an SVG or choose Active layer trace for raster artwork.",
+            )
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+        if doc.active_layer().is_some_and(layer_is_traceable)
+            && ui.button("Trace active layer").clicked()
+        {
+            state.source = CutSourceMode::RasterTrace;
+            state.preview_dirty = true;
+            return true;
+        }
+        return false;
+    }
+
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        if ui.small_button("All").clicked() {
+            state.select_all();
+            changed = true;
+        }
+        if ui.small_button("None").clicked() {
+            state.select_none(doc);
+            changed = true;
+        }
+        let selected = state.selected_ids(doc).len();
+        ui.label(
+            RichText::new(format!("{selected} selected"))
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+    });
+    ui.label(
+        RichText::new("Cut order follows bottom-to-top layer order.")
+            .small()
+            .color(CS6_TEXT_MUTED),
+    );
+    ui.add_space(2.0);
+
+    for (index, layer) in layers.iter().enumerate() {
+        show_layer_row(ui, layer, index + 1, state, &mut changed);
+    }
+    changed
+}
+
+fn show_layer_row(
+    ui: &mut egui::Ui,
+    layer: &CutLayerInfo,
+    order: usize,
+    state: &mut CutBearState,
+    changed: &mut bool,
+) {
+    ui.horizontal(|ui| {
+        ui.add_space(layer.depth as f32 * 10.0);
+        ui.label(
+            RichText::new(format!("{order:02}"))
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+        let mut selected = layer.visible && !state.excluded_layers.contains(&layer.id);
+        let checkbox = ui.add_enabled(
+            layer.visible && layer.cuttable,
+            egui::Checkbox::new(&mut selected, ""),
+        );
+        if checkbox.changed() {
+            state.toggle_layer(layer.id);
+            *changed = true;
+        }
+        draw_swatch(ui, layer.color);
+        ui.label(RichText::new(&layer.name).color(if layer.visible {
+            CS6_TEXT
+        } else {
+            CS6_TEXT_MUTED
+        }));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !layer.cuttable {
+                ui.label(RichText::new("unsupported").small().color(CS6_TEXT_MUTED));
+            } else if !layer.visible {
+                ui.label(RichText::new("hidden").small().color(CS6_TEXT_MUTED));
+            } else if layer.is_svg {
+                ui.label(RichText::new("SVG").small().color(CS6_TEXT_MUTED));
+            } else {
+                ui.label(
+                    RichText::new(format!("{} paths", layer.path_count))
+                        .small()
+                        .color(CS6_TEXT_MUTED),
+                );
+            }
+        });
+    });
+    if layer.is_svg {
+        ui.label(
+            RichText::new(
+                "Imported SVG paths cut directly; text, clips, masks, filters, and images are reported as warnings.",
+            )
+            .small()
+            .color(CS6_TEXT_MUTED),
+        );
+    } else if !layer.cuttable {
+        ui.label(
+            RichText::new("This layer cannot be cut directly.")
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+    }
+}
+
+fn draw_swatch(ui: &mut egui::Ui, color: Option<ColorRgba8>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(2), CS6_WELL_BG);
+    if let Some(color) = color {
+        ui.painter().rect_filled(
+            rect.shrink(2.0),
+            CornerRadius::same(1),
+            Color32::from_rgb(color.r, color.g, color.b),
+        );
+    }
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0, CS6_BORDER),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn show_colors(ui: &mut egui::Ui, doc: &CanvasDoc) {
+    let mut groups: Vec<((u8, u8, u8), usize)> = Vec::new();
+    for layer in cut_layers(doc) {
+        if !layer.cuttable || !layer.visible {
+            continue;
+        }
+        if let Some(color) = layer.color {
+            let key = (color.r, color.g, color.b);
+            if let Some((_, count)) = groups.iter_mut().find(|(existing, _)| *existing == key) {
+                *count += 1;
+            } else {
+                groups.push((key, 1));
+            }
+        }
+    }
+    if groups.is_empty() {
+        ui.label(
+            RichText::new("Cut paths have no fill or stroke colour.")
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+        return;
+    }
+    for ((r, g, b), count) in groups {
+        ui.horizontal(|ui| {
+            draw_swatch(ui, Some(ColorRgba8::from_rgba(r, g, b, 255)));
+            ui.label(format!("#{r:02X}{g:02X}{b:02X}"));
+            ui.label(
+                RichText::new(format!("{count} layer(s)"))
+                    .small()
+                    .color(CS6_TEXT_MUTED),
+            );
+        });
+    }
+    ui.label(
+        RichText::new("The cutter uses one blade; colours group layers for checking and ordering.")
+            .small()
+            .color(CS6_TEXT_MUTED),
+    );
+}
+
+fn finite_dimension(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+/// Formats a number in the selected display units, without the unit suffix.
+fn format_dimension_value(millimetres: f32, units: CutUnits) -> String {
+    let value = units.from_mm(millimetres);
+    let decimals = match units {
+        CutUnits::Millimeters => 2,
+        CutUnits::Inches => 3,
+    };
+    let mut text = format!("{value:.decimals$}");
+    if text.contains('.') {
+        text = text.trim_end_matches('0').trim_end_matches('.').to_string();
+    }
+    text
+}
+
+/// Formats a millimetre value with the selected unit suffix.
+pub fn format_dimension(millimetres: f32, units: CutUnits) -> String {
+    format!(
+        "{} {}",
+        format_dimension_value(millimetres, units),
+        units.suffix()
+    )
+}
+
+/// Parses a typed value in the selected units and returns millimetres.
+fn parse_dimension(text: &str, units: CutUnits) -> Option<f32> {
+    let text = text
+        .trim()
+        .trim_end_matches("mm")
+        .trim_end_matches("in")
+        .trim();
+    let value = text.parse::<f32>().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some(units.to_mm(value))
+}
+
+/// A millimetre-backed drag field that displays and accepts the selected units.
+fn dimension_drag(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    speed_mm: f32,
+    units: CutUnits,
+) -> egui::Response {
+    let formatter_units = units;
+    let parser_units = units;
+    ui.add(
+        egui::DragValue::new(value)
+            .range(range)
+            .speed(if units == CutUnits::Inches {
+                (speed_mm / CutUnits::MM_PER_INCH).max(0.01)
+            } else {
+                speed_mm
+            })
+            .update_while_editing(false)
+            .custom_formatter(move |value, _| format_dimension_value(value as f32, formatter_units))
+            .custom_parser(move |text| parse_dimension(text, parser_units).map(f64::from))
+            .suffix(units.suffix()),
+    )
+}
+
+/// Blade, pass, cleanup, and weeding controls. Returns whether the preview
+/// needs rebuilding.
+fn show_production(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
+    let mut changed = false;
+    let selected_name = material(&state.material_id).map_or("Custom", |preset| preset.name);
+    let mut selected = state.material_id.clone();
+    ui.horizontal(|ui| {
+        ui.label("Material");
+        egui::ComboBox::from_id_salt("cutbear_material")
+            .width(210.0)
+            .selected_text(selected_name)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut selected, String::new(), "Custom");
+                for preset in MATERIAL_PRESETS {
+                    ui.selectable_value(&mut selected, preset.id.to_string(), preset.name);
+                }
+            });
+    });
+    if selected != state.material_id {
+        if let Some(preset) = material(&selected) {
+            state.apply_material(preset);
+        } else {
+            state.material_id.clear();
+        }
+        changed = true;
+    }
+    if let Some(preset) = material(&state.material_id) {
+        ui.label(RichText::new(preset.note).small().color(CS6_TEXT_MUTED));
+    }
+
+    let units = state.units;
+    egui::Grid::new("cutbear_production")
+        .num_columns(2)
+        .spacing([6.0, 3.0])
+        .show(ui, |ui| {
+            ui.label("Passes");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut state.production.passes)
+                        .range(1..=10)
+                        .speed(1.0),
+                )
+                .changed();
+            ui.end_row();
+
+            ui.label("Blade offset");
+            changed |= dimension_drag(
+                ui,
+                &mut state.production.blade_offset_mm,
+                0.0..=2.0,
+                0.01,
+                units,
+            )
+            .changed();
+            ui.end_row();
+
+            ui.label("Overcut");
+            changed |= dimension_drag(ui, &mut state.production.overcut_mm, 0.0..=5.0, 0.01, units)
+                .changed();
+            ui.end_row();
+        });
+    ui.label(
+        RichText::new("Blade offset compensates for the pivot-to-tip distance; overcut releases closed paths cleanly.")
+            .small()
+            .color(CS6_TEXT_MUTED),
+    );
+
+    changed |= ui
+        .checkbox(&mut state.production.optimize_order, "Inside-out cut order")
+        .on_hover_text(
+            "Cut small and contained details before outer borders and start each path nearby",
+        )
+        .changed();
+    changed |= ui
+        .checkbox(&mut state.production.weed_box, "Weeding box")
+        .changed();
+    changed |= ui
+        .checkbox(
+            &mut state.production.weed_split_horizontal,
+            "Horizontal weed split",
+        )
+        .changed();
+    changed |= ui
+        .checkbox(
+            &mut state.production.weed_split_vertical,
+            "Vertical weed split",
+        )
+        .changed();
+    if state.production.weed_box
+        || state.production.weed_split_horizontal
+        || state.production.weed_split_vertical
+    {
+        ui.horizontal(|ui| {
+            ui.label("Weed margin");
+            changed |= dimension_drag(
+                ui,
+                &mut state.production.weed_margin_mm,
+                0.0..=50.0,
+                1.0,
+                units,
+            )
+            .changed();
+        });
+    }
+
+    ui.collapsing("Cleanup", |ui| {
+        changed |= ui
+            .checkbox(
+                &mut state.production.cleanup.remove_degenerate,
+                "Remove zero-length paths",
+            )
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut state.production.cleanup.remove_duplicate_paths,
+                "Remove duplicate paths",
+            )
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut state.production.cleanup.remove_duplicate_points,
+                "Remove duplicate points",
+            )
+            .changed();
+        ui.horizontal(|ui| {
+            ui.label("Simplify");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut state.production.cleanup.simplify_tolerance_mm)
+                        .range(0.0..=2.0)
+                        .speed(0.01)
+                        .suffix(" mm"),
+                )
+                .on_hover_text(
+                    "Zero keeps every flattened point; a small value removes redundant nodes",
+                )
+                .changed();
+        });
+    });
+
+    if changed {
+        state.production.sanitize();
+    }
+    changed
+}
+
+fn show_preflight(ui: &mut egui::Ui, state: &CutBearState) {
+    section(ui, "Preflight");
+    let Some(report) = &state.preflight else {
+        ui.label(
+            RichText::new("No prepared job to inspect.")
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+        return;
+    };
+    ui.label(
+        RichText::new(format!(
+            "{} path(s), {} open, {} closed, {} pass(es), {:.0} s at {} mm/s",
+            report.path_count,
+            report.open_paths,
+            report.closed_paths,
+            report.passes,
+            report.estimated_seconds(),
+            report.speed_mm_s
+        ))
+        .small()
+        .color(CS6_TEXT_MUTED),
+    );
+    if report.issues.is_empty() {
+        ui.label(
+            RichText::new("No preflight findings. Check the preview before sending.")
+                .small()
+                .color(Color32::from_rgb(130, 205, 135)),
+        );
+        return;
+    }
+    for issue in report.issues.iter().take(8) {
+        let color = match issue.severity {
+            Severity::Error => Color32::from_rgb(225, 120, 120),
+            Severity::Warning => Color32::from_rgb(225, 160, 80),
+            Severity::Info => CS6_TEXT_MUTED,
+        };
+        ui.label(RichText::new(&issue.message).small().color(color));
+    }
+    if report.issues.len() > 8 {
+        ui.label(
+            RichText::new(format!(
+                "...and {} more finding(s)",
+                report.issues.len() - 8
+            ))
+            .small()
+            .color(CS6_TEXT_MUTED),
+        );
+    }
+}
+
+/// Save, load, and delete named CutBear repeat jobs. Returns whether a job was
+/// loaded, which requires a preview rebuild.
+fn show_saved_jobs(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
+    let mut loaded = false;
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.job_name)
+                .hint_text("Job name")
+                .desired_width(150.0),
+        );
+        let can_save = !state.job_name.trim().is_empty();
+        if ui
+            .add_enabled(can_save, egui::Button::new("Save job"))
+            .on_hover_text("Save the current machine, vinyl size, placement, force, and speed")
+            .clicked()
+        {
+            state.save_current_job();
+        }
+    });
+    if state.saved_jobs.is_empty() {
+        ui.label(
+            RichText::new(
+                "Save a layout to reuse it for repeat cuts without re-entering the setup.",
+            )
+            .small()
+            .color(CS6_TEXT_MUTED),
+        );
+        return false;
+    }
+
+    let selected_name = state
+        .selected_saved_job
+        .and_then(|index| state.saved_jobs.get(index))
+        .map(|job| job.name.clone())
+        .unwrap_or_else(|| "Select saved job".to_string());
+    let mut selected = state.selected_saved_job;
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("cutbear_saved_jobs")
+            .width(150.0)
+            .selected_text(selected_name)
+            .show_ui(ui, |ui| {
+                for (index, job) in state.saved_jobs.iter().enumerate() {
+                    if ui
+                        .selectable_label(state.selected_saved_job == Some(index), &job.name)
+                        .clicked()
+                    {
+                        selected = Some(index);
+                    }
+                }
+            });
+        if ui
+            .add_enabled(selected.is_some(), egui::Button::new("Load"))
+            .clicked()
+            && let Some(index) = selected
+        {
+            loaded = state.apply_saved_job(index);
+        }
+        if ui
+            .add_enabled(selected.is_some(), egui::Button::new("Delete"))
+            .clicked()
+            && let Some(index) = selected
+        {
+            state.delete_saved_job(index);
+            selected = state.selected_saved_job;
+        }
+    });
+    state.selected_saved_job = selected;
+    ui.label(
+        RichText::new("Saved jobs store the layout, vinyl size, cutter, force, and speed.")
+            .small()
+            .color(CS6_TEXT_MUTED),
+    );
+    loaded
+}
+
+fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> bool {
+    let mut changed = false;
+    let profile = state.profile();
+    let units = state.units;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Units");
+        ui.selectable_value(&mut state.units, CutUnits::Millimeters, "mm");
+        ui.selectable_value(&mut state.units, CutUnits::Inches, "in");
+        ui.label(
+            RichText::new("Applies to vinyl, placement, and gaps.")
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+    });
+
+    let previous_vinyl_width = state.vinyl_width_mm;
+    let previous_vinyl_length = state.vinyl_length_mm;
+    egui::Grid::new("cutbear_vinyl")
+        .num_columns(2)
+        .spacing([6.0, 3.0])
+        .show(ui, |ui| {
+            ui.label("Vinyl width");
+            if dimension_drag(
+                ui,
+                &mut state.vinyl_width_mm,
+                1.0..=MAX_VINYL_WIDTH_MM,
+                1.0,
+                units,
+            )
+            .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Vinyl length");
+            if dimension_drag(
+                ui,
+                &mut state.vinyl_length_mm,
+                1.0..=MAX_VINYL_LENGTH_MM,
+                10.0,
+                units,
+            )
+            .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
+        });
+    if state.vinyl_width_mm != previous_vinyl_width
+        || state.vinyl_length_mm != previous_vinyl_length
+    {
+        state.vinyl_width_mm = finite_dimension(state.vinyl_width_mm, profile.max_media_width_mm)
+            .clamp(1.0, MAX_VINYL_WIDTH_MM);
+        state.vinyl_length_mm =
+            finite_dimension(state.vinyl_length_mm, profile.max_media_length_mm)
+                .clamp(1.0, MAX_VINYL_LENGTH_MM);
+        state.layout.media_width_mm = state.vinyl_width_mm.min(profile.max_media_width_mm);
+        state.layout.media_height_mm = state.vinyl_length_mm.min(profile.max_media_length_mm);
+        changed = true;
+    }
+    let max_cut_width = profile
+        .max_media_width_mm
+        .min(state.vinyl_width_mm)
+        .max(1.0);
+    let max_cut_length = profile
+        .max_media_length_mm
+        .min(state.vinyl_length_mm)
+        .max(1.0);
+    ui.label(
+        RichText::new(format!(
+            "Cut area {} x {}",
+            format_dimension(state.layout.media_width_mm, units),
+            format_dimension(state.layout.media_height_mm, units)
+        ))
+        .small()
+        .color(CS6_TEXT_MUTED),
+    );
+    if state.vinyl_width_mm > profile.max_media_width_mm + 0.05 {
+        ui.label(
+            RichText::new(format!(
+                "The cutter can cut up to {} across; the outer vinyl margin is not used.",
+                format_dimension(profile.max_media_width_mm, units)
+            ))
+            .small()
+            .color(Color32::from_rgb(225, 160, 80)),
+        );
+    }
+    let previous_width_mm = state.layout.media_width_mm;
+    let previous_length_mm = state.layout.media_height_mm;
+    let mut width_changed = false;
+    let mut length_changed = false;
+    egui::Grid::new("cutbear_placement")
+        .num_columns(2)
+        .spacing([6.0, 3.0])
+        .show(ui, |ui| {
+            ui.label("Cut width");
+            width_changed = dimension_drag(
+                ui,
+                &mut state.layout.media_width_mm,
+                1.0..=max_cut_width,
+                1.0,
+                units,
+            )
+            .changed();
+            changed |= width_changed;
+            ui.end_row();
+
+            ui.label("Cut length");
+            length_changed = dimension_drag(
+                ui,
+                &mut state.layout.media_height_mm,
+                1.0..=max_cut_length,
+                10.0,
+                units,
+            )
+            .changed();
+            changed |= length_changed;
+            ui.end_row();
+
+            ui.label("Origin X");
+            if dimension_drag(
+                ui,
+                &mut state.layout.origin_x_mm,
+                0.0..=max_cut_width,
+                1.0,
+                units,
+            )
+            .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Origin Y");
+            if dimension_drag(
+                ui,
+                &mut state.layout.origin_y_mm,
+                0.0..=max_cut_length,
+                1.0,
+                units,
+            )
+            .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Scale");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut state.layout.scale_percent)
+                        .range(1.0..=1_000.0)
+                        .speed(1.0)
+                        .update_while_editing(false)
+                        .suffix(" %"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Copies across");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut state.layout.copies_x)
+                        .range(1..=20)
+                        .speed(1.0)
+                        .update_while_editing(false),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Copies along length");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut state.layout.copies_y)
+                        .range(1..=20)
+                        .speed(1.0)
+                        .update_while_editing(false),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Copy gap");
+            if dimension_drag(ui, &mut state.layout.gap_mm, 0.0..=100.0, 0.5, units).changed() {
+                changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Sheet overlap");
+            if dimension_drag(
+                ui,
+                &mut state.layout.tile_overlap_mm,
+                0.0..=100.0,
+                0.5,
+                units,
+            )
+            .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
+        });
+    if state.lock_cut_ratio {
+        if width_changed && !length_changed {
+            let (width, length) = linked_cut_size(
+                state.layout.media_width_mm,
+                state.layout.media_height_mm,
+                previous_width_mm,
+                previous_length_mm,
+                LinkedDimension::Width,
+                max_cut_width,
+                max_cut_length,
+            );
+            state.layout.media_width_mm = width;
+            state.layout.media_height_mm = length;
+        } else if length_changed && !width_changed {
+            let (width, length) = linked_cut_size(
+                state.layout.media_width_mm,
+                state.layout.media_height_mm,
+                previous_width_mm,
+                previous_length_mm,
+                LinkedDimension::Length,
+                max_cut_width,
+                max_cut_length,
+            );
+            state.layout.media_width_mm = width;
+            state.layout.media_height_mm = length;
+        }
+    }
+    ui.checkbox(&mut state.lock_cut_ratio, "Lock ratio")
+        .on_hover_text(
+            "Keep the cut length proportional when the cut width changes, and the reverse",
+        );
+    if ui
+        .checkbox(
+            &mut state.layout.tile_oversized,
+            "Tile artwork larger than the sheet",
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    if ui
+        .checkbox(
+            &mut state.layout.registration_marks,
+            "Registration crosses on tiled sheets",
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    if ui
+        .checkbox(&mut state.layout.mirror_horizontal, "Mirror horizontally")
+        .changed()
+    {
+        changed = true;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("Fit media")
+            .on_hover_text("Scale the cut up or down so it fills the configured media")
+            .clicked()
+        {
+            state.fit_to_media(doc);
+            changed = true;
+        }
+        if ui
+            .button("Actual size")
+            .on_hover_text("Set the cut back to 100 percent")
+            .clicked()
+        {
+            state.layout.scale_percent = 100.0;
+            changed = true;
+        }
+    });
+    if state.layout.copies_x > 1 || state.layout.copies_y > 1 {
+        if ui.small_button("Single copy").clicked() {
+            state.layout.copies_x = 1;
+            state.layout.copies_y = 1;
+            changed = true;
+        }
+        ui.label(
+            RichText::new("Copies repeat the whole cut job across the sheet.")
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+        ui.label(
+            RichText::new("Canvas shows one copy; the vinyl layout shows the repeat.")
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+    }
+    if state.preview.is_none()
+        && state
+            .preview_error
+            .as_deref()
+            .is_some_and(|error| error.contains("does not fit"))
+    {
+        ui.label(
+            RichText::new(
+                "Cut does not fit this sheet: check the origin, use Fit media, or enable tiling for oversized artwork.",
+            )
+            .small()
+            .color(Color32::from_rgb(225, 160, 80)),
+        );
+    }
+    changed
+}
+
+/// Which side of a locked width/length pair the operator changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkedDimension {
+    Width,
+    Length,
+}
+
+/// Rescales the linked dimension so a locked cut width/length pair keeps the
+/// ratio it had before the edit. Returns `(width_mm, length_mm)`.
+fn linked_cut_size(
+    width_mm: f32,
+    length_mm: f32,
+    previous_width_mm: f32,
+    previous_length_mm: f32,
+    changed: LinkedDimension,
+    max_width_mm: f32,
+    max_length_mm: f32,
+) -> (f32, f32) {
+    if previous_width_mm <= 0.0 || previous_length_mm <= 0.0 {
+        return (width_mm, length_mm);
+    }
+    let round_tenth = |value: f32| (value * 10.0).round() / 10.0;
+    match changed {
+        LinkedDimension::Width => (
+            width_mm,
+            round_tenth(
+                (width_mm * previous_length_mm / previous_width_mm).clamp(1.0, max_length_mm),
+            ),
+        ),
+        LinkedDimension::Length => (
+            round_tenth(
+                (length_mm * previous_width_mm / previous_length_mm).clamp(1.0, max_width_mm),
+            ),
+            length_mm,
+        ),
+    }
+}
+
+fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
+    let sheet_count = state
+        .tiling
+        .as_ref()
+        .map_or(0, |tiling| tiling.sheets.len());
+    let mut selected = state.sheet_index.min(sheet_count.saturating_sub(1));
+    if sheet_count > 1 {
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("Previous sheet").clicked() {
+                selected = selected.saturating_sub(1);
+            }
+            ui.label(format!("Sheet {} of {}", selected + 1, sheet_count));
+            if ui.small_button("Next sheet").clicked() {
+                selected = (selected + 1).min(sheet_count - 1);
+            }
+        });
+    }
+    state.sheet_index = selected;
+
+    let tiled = state.tiling.as_ref();
+    let selected_sheet = tiled.and_then(|tiling| tiling.sheets.get(selected));
+    let sheet_width = selected_sheet
+        .map_or(state.layout.media_width_mm, |sheet| sheet.width_mm)
+        .max(1.0);
+    let sheet_height = selected_sheet
+        .map_or(state.layout.media_height_mm, |sheet| sheet.height_mm)
+        .max(1.0);
+    let max_width = ui.available_width().clamp(120.0, 230.0);
+    let max_height = 170.0;
+    let scale = (max_width / sheet_width).min(max_height / sheet_height);
+    let width = sheet_width * scale;
+    let height = sheet_height * scale;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, Color32::from_rgb(215, 214, 208));
+    painter.rect_stroke(
+        rect,
+        2.0,
+        Stroke::new(1.0, Color32::from_rgb(80, 80, 76)),
+        egui::StrokeKind::Inside,
+    );
+
+    let map = |point: &Point| {
+        egui::pos2(
+            rect.min.x + (point.x / sheet_width) * rect.width(),
+            rect.max.y - (point.y / sheet_height) * rect.height(),
+        )
+    };
+    let paths = selected_sheet
+        .map(|sheet| sheet.job.polylines.as_slice())
+        .or_else(|| {
+            state
+                .preview
+                .as_ref()
+                .map(|plan| plan.job.polylines.as_slice())
+        });
+    if let Some(polylines) = paths {
+        let stroke = Stroke::new(1.2, Color32::from_rgb(30, 30, 28));
+        let mut drawn = 0usize;
+        for polyline in polylines {
+            let mut previous = None;
+            for point in &polyline.points {
+                let next = map(point);
+                if let Some(previous) = previous {
+                    painter.line_segment([previous, next], stroke);
+                }
+                previous = Some(next);
+                drawn += 1;
+                if drawn >= 6_000 {
+                    break;
+                }
+            }
+            if drawn < 6_000
+                && polyline.closed
+                && let (Some(first), Some(last)) = (polyline.points.first(), polyline.points.last())
+            {
+                painter.line_segment([map(last), map(first)], stroke);
+            }
+            if drawn >= 6_000 {
+                break;
+            }
+        }
+    } else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "No cut preview",
+            egui::FontId::proportional(11.0),
+            Color32::from_rgb(80, 80, 76),
+        );
+    }
+
+    // Lower-left media origin, the point the cutter treats as zero.
+    painter.circle_filled(
+        rect.left_bottom() + vec2(5.0, -5.0),
+        2.5,
+        Color32::from_rgb(25, 90, 150),
+    );
+    painter.text(
+        rect.left_bottom() + vec2(9.0, -7.0),
+        egui::Align2::LEFT_BOTTOM,
+        "origin",
+        egui::FontId::proportional(9.0),
+        Color32::from_rgb(25, 90, 150),
+    );
+
+    ui.label(
+        RichText::new(format!("Sheet {:.0} x {:.0} mm", sheet_width, sheet_height))
+            .small()
+            .color(CS6_TEXT_MUTED),
+    );
+    ui.label(
+        RichText::new("Origin is lower-left; length grows up the sheet.")
+            .small()
+            .color(CS6_TEXT_MUTED),
+    );
+    if let Some(tiling) = tiled {
+        ui.label(
+            RichText::new(format!(
+                "Tiled layout: {} x {} grid, {} sheet(s), {:.1} mm overlap",
+                tiling.columns,
+                tiling.rows,
+                tiling.sheets.len(),
+                tiling.overlap_mm
+            ))
+            .small()
+            .color(CS6_TEXT_MUTED),
+        );
+        if let Some(sheet) = selected_sheet {
+            ui.label(
+                RichText::new(format!(
+                    "Sheet {} of {} (column {}, row {})",
+                    sheet.index,
+                    tiling.sheets.len(),
+                    sheet.column,
+                    sheet.row
+                ))
+                .small()
+                .color(CS6_TEXT),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "{} x {} artwork, {} path(s), {} travel",
+                    format_dimension(tiling.artwork_width_mm, state.units),
+                    format_dimension(tiling.artwork_height_mm, state.units),
+                    sheet.path_count,
+                    format_dimension(sheet.cut_length_mm, state.units)
+                ))
+                .small()
+                .color(CS6_TEXT_MUTED),
+            );
+        }
+        ui.label(
+            RichText::new("Registration crosses are inset from the four sheet corners.")
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+        ui.label(
+            RichText::new("Canvas shows the full artwork; this preview shows the selected sheet.")
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+    } else if let Some(plan) = &state.preview {
+        ui.label(
+            RichText::new(format!(
+                "Layout {} x {}, {} path(s)",
+                format_dimension(plan.width_mm, state.units),
+                format_dimension(plan.height_mm, state.units),
+                plan.path_count
+            ))
+            .small()
+            .color(CS6_TEXT_MUTED),
+        );
+        if plan.width_mm > sheet_width || plan.height_mm > sheet_height {
+            ui.label(
+                RichText::new("Layout is larger than the sheet; use Fit media or fewer copies.")
+                    .small()
+                    .color(Color32::from_rgb(225, 160, 80)),
+            );
+        }
+    }
+}
+
+fn show_job(
+    ui: &mut egui::Ui,
+    doc: &CanvasDoc,
+    state: &mut CutBearState,
+    action: &mut CutBearAction,
+) {
+    let tiled = state.tiling.as_ref();
+    let selected_sheet = tiled.and_then(|tiling| tiling.sheets.get(state.sheet_index));
+    if let Some(sheet) = selected_sheet {
+        let sheet_count = tiled.map_or(1, |tiling| tiling.sheets.len());
+        ui.label(
+            RichText::new(format!("Sheet {} of {}", sheet.index, sheet_count)).color(CS6_TEXT),
+        );
+        ui.label(
+            RichText::new(format!(
+                "{} x {} media, {} path(s), {} travel",
+                format_dimension(sheet.width_mm, state.units),
+                format_dimension(sheet.height_mm, state.units),
+                sheet.path_count,
+                format_dimension(sheet.cut_length_mm, state.units)
+            ))
+            .small()
+            .color(CS6_TEXT_MUTED),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Est. {:.0} s at {} mm/s",
+                sheet.estimated_seconds(),
+                state.settings.speed_mm_s
+            ))
+            .small()
+            .color(CS6_TEXT_MUTED),
+        );
+        if let Some(tiling) = tiled {
+            ui.label(
+                RichText::new(format!(
+                    "Tiled from {} x {} artwork, {} overlap",
+                    format_dimension(tiling.artwork_width_mm, state.units),
+                    format_dimension(tiling.artwork_height_mm, state.units),
+                    format_dimension(tiling.overlap_mm, state.units)
+                ))
+                .small()
+                .color(CS6_TEXT_MUTED),
+            );
+        }
+    } else if let Some(plan) = &state.preview {
+        ui.label(
+            RichText::new(format!(
+                "{} layer(s), {} path(s)",
+                plan.layer_count, plan.path_count
+            ))
+            .color(CS6_TEXT),
+        );
+        ui.label(
+            RichText::new(format!(
+                "{} x {}, {} travel",
+                format_dimension(plan.width_mm, state.units),
+                format_dimension(plan.height_mm, state.units),
+                format_dimension(plan.cut_length_mm, state.units)
+            ))
+            .small()
+            .color(CS6_TEXT_MUTED),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Est. {:.0} s at {} mm/s",
+                plan.estimated_seconds(),
+                state.settings.speed_mm_s
+            ))
+            .small()
+            .color(CS6_TEXT_MUTED),
+        );
+    } else if let Some(error) = &state.preview_error {
+        ui.label(RichText::new(error).color(Color32::from_rgb(225, 120, 120)));
+        if error.contains("does not fit") && ui.button("Fit layout to media").clicked() {
+            state.fit_to_media(doc);
+            state.refresh_preview(doc);
+        }
+    }
+
+    let warnings: &[String] = state
+        .tiling
+        .as_ref()
+        .map(|tiling| tiling.warnings.as_slice())
+        .or_else(|| state.preview.as_ref().map(|plan| plan.warnings.as_slice()))
+        .unwrap_or(&[]);
+    if !warnings.is_empty() {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Cut warnings")
+                .strong()
+                .small()
+                .color(Color32::from_rgb(225, 160, 80)),
+        );
+        for warning in warnings.iter().take(8) {
+            ui.label(
+                RichText::new(warning)
+                    .small()
+                    .color(Color32::from_rgb(225, 160, 80)),
+            );
+        }
+        if warnings.len() > 8 {
+            ui.label(
+                RichText::new(format!("...and {} more", warnings.len() - 8))
+                    .small()
+                    .color(Color32::from_rgb(225, 160, 80)),
+            );
+        }
+    }
+
+    let copies = state.layout.copies_x * state.layout.copies_y;
+    if copies > 1 {
+        ui.label(
+            RichText::new(format!(
+                "{} copies with {} gap",
+                copies,
+                format_dimension(state.layout.gap_mm, state.units)
+            ))
+            .small()
+            .color(CS6_TEXT_MUTED),
+        );
+    }
+
+    if state.is_running()
+        && let Some(progress) = state.progress
+    {
+        ui.add(
+            egui::ProgressBar::new(progress.path_fraction()).text(format!(
+                "{} / {} paths",
+                progress.completed_paths, progress.total_paths
+            )),
+        );
+    }
+
+    let status_color = if state.status.is_error() {
+        Color32::from_rgb(225, 120, 120)
+    } else if state.status.is_finished() {
+        Color32::from_rgb(130, 205, 135)
+    } else {
+        CS6_TEXT_MUTED
+    };
+    ui.label(
+        RichText::new(state.status.label())
+            .small()
+            .color(status_color),
+    );
+
+    if state.tiling.is_some() || state.batch.is_some() {
+        ui.add_space(4.0);
+        show_batch(ui, state, action);
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        let port = state.effective_port();
+        let can_send = state.batch.is_none()
+            && !state.is_running()
+            && port.is_some()
+            && state.selected_job().is_some()
+            && !state
+                .preflight
+                .as_ref()
+                .is_some_and(PreflightReport::has_errors);
+        let send_label = if let Some(tiling) = &state.tiling {
+            format!(
+                "Send sheet {} of {}",
+                state.sheet_index.min(tiling.sheets.len().saturating_sub(1)) + 1,
+                tiling.sheets.len()
+            )
+        } else {
+            "Send Cut".to_string()
+        };
+        if state.host_is_photobear
+            && ui
+                .button("Open in CutBear")
+                .on_hover_text(
+                    "Save a handoff copy of this project and open it in the standalone CutBear app",
+                )
+                .clicked()
+        {
+            *action = CutBearAction::OpenInCutBear;
+        }
+        if ui
+            .add_enabled(can_send, egui::Button::new(send_label))
+            .clicked()
+        {
+            state.refresh_preview(doc);
+            if let (Some(port), Some(job)) = (port, state.selected_job().cloned()) {
+                *action = CutBearAction::Send {
+                    port,
+                    profile: state.profile(),
+                    job,
+                };
+            }
+        }
+        if ui
+            .add_enabled(
+                !state.is_running() && state.effective_port().is_some(),
+                egui::Button::new("Test Cut"),
+            )
+            .on_hover_text(format!(
+                "Cut a {} square to check force, blade depth, and alignment",
+                format_dimension(10.0, state.units)
+            ))
+            .clicked()
+            && let Some(port) = state.effective_port()
+        {
+            *action = CutBearAction::Send {
+                port,
+                profile: state.profile(),
+                job: test_job(state.settings),
+            };
+        }
+        if ui
+            .add_enabled(state.is_running(), egui::Button::new("Cancel"))
+            .clicked()
+        {
+            *action = if state.is_batch_sheet_running() {
+                CutBearAction::CancelBatch
+            } else {
+                CutBearAction::Cancel
+            };
+        }
+        if ui.small_button("Refresh preview").clicked() {
+            state.preview_dirty = true;
+            state.ensure_preview(doc);
+        }
+    });
+    if state.effective_port().is_none() {
+        ui.label(
+            RichText::new("Select a port or enter a manual device path to send.")
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+    }
+    ui.label(
+        RichText::new("Hardware output is unverified until tested on the selected cutter.")
+            .small()
+            .color(CS6_TEXT_MUTED),
+    );
+}
+
+/// Small copy of the batch used while its widgets mutate the queue.
+struct BatchSnapshot {
+    total: usize,
+    sent: usize,
+    cancelled: bool,
+    finished: bool,
+    profile: CutterProfile,
+    port: Option<PathBuf>,
+    next_pending: Option<usize>,
+    first_failed: Option<usize>,
+    rows: Vec<(u32, u32, u32, BatchSheetStatus)>,
+}
+
+fn batch_status_color(status: BatchSheetStatus) -> Color32 {
+    match status {
+        BatchSheetStatus::Sent => Color32::from_rgb(130, 205, 135),
+        BatchSheetStatus::Failed => Color32::from_rgb(225, 120, 120),
+        BatchSheetStatus::Sending => Color32::from_rgb(225, 160, 80),
+        BatchSheetStatus::Pending | BatchSheetStatus::Cancelled => CS6_TEXT_MUTED,
+    }
+}
+
+/// Operator-confirmed queue for tiled sheets: one sheet is sent at a time,
+/// every following sheet waits for a click, and a failed sheet can be retried.
+fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearAction) {
+    let snapshot = state.batch.as_ref().map(|batch| BatchSnapshot {
+        total: batch.sheets.len(),
+        sent: batch.sent_count(),
+        cancelled: batch.cancelled,
+        finished: batch.is_finished(),
+        profile: batch.profile,
+        port: batch.port.clone(),
+        next_pending: batch.next_pending(),
+        first_failed: batch
+            .sheets
+            .iter()
+            .position(|sheet| sheet.status == BatchSheetStatus::Failed),
+        rows: batch
+            .sheets
+            .iter()
+            .map(|sheet| (sheet.index, sheet.column, sheet.row, sheet.status))
+            .collect(),
+    });
+
+    let Some(batch) = snapshot else {
+        let sheet_count = state
+            .tiling
+            .as_ref()
+            .map_or(0, |tiling| tiling.sheets.len());
+        if sheet_count < 2 {
+            return;
+        }
+        section(ui, "Batch");
+        let port = state.effective_port();
+        if state.batch_confirm {
+            ui.label(
+                RichText::new(format!(
+                    "Cut {sheet_count} sheets one at a time. Load each sheet and confirm before it is sent."
+                ))
+                .small()
+                .color(CS6_TEXT_MUTED),
+            );
+            ui.horizontal_wrapped(|ui| {
+                let can_start = !state.is_running() && port.is_some();
+                if ui
+                    .add_enabled(
+                        can_start,
+                        egui::Button::new(format!("Start {sheet_count}-sheet batch")),
+                    )
+                    .clicked()
+                    && let Some(job) = state.start_batch()
+                    && let Some(port) = port.clone()
+                {
+                    *action = CutBearAction::Send {
+                        port,
+                        profile: state.profile(),
+                        job,
+                    };
+                }
+                if ui.button("Cancel").clicked() {
+                    state.batch_confirm = false;
+                }
+            });
+        } else {
+            ui.label(
+                RichText::new(
+                    "Send every tiled sheet from one list, confirming each sheet after loading media.",
+                )
+                .small()
+                .color(CS6_TEXT_MUTED),
+            );
+            if ui
+                .add_enabled(
+                    !state.is_running() && port.is_some(),
+                    egui::Button::new("Send all sheets..."),
+                )
+                .clicked()
+            {
+                state.batch_confirm = true;
+            }
+        }
+        return;
+    };
+
+    section(ui, "Batch");
+    ui.label(
+        RichText::new(format!("{} of {} sheets sent", batch.sent, batch.total)).color(CS6_TEXT),
+    );
+    if batch.cancelled {
+        ui.label(
+            RichText::new("Queue cancelled; no further sheets will be sent.")
+                .small()
+                .color(Color32::from_rgb(225, 120, 120)),
+        );
+    }
+
+    egui::Grid::new("cutbear_batch_sheets")
+        .num_columns(4)
+        .spacing([8.0, 2.0])
+        .show(ui, |ui| {
+            for (position, (index, column, row, status)) in batch.rows.iter().enumerate() {
+                ui.label(
+                    RichText::new(format!("Sheet {index}"))
+                        .small()
+                        .color(CS6_TEXT),
+                );
+                ui.label(
+                    RichText::new(format!("col {column}, row {row}"))
+                        .small()
+                        .color(CS6_TEXT_MUTED),
+                );
+                ui.label(
+                    RichText::new(status.label())
+                        .small()
+                        .color(batch_status_color(*status)),
+                );
+                if *status == BatchSheetStatus::Failed
+                    && !batch.cancelled
+                    && !state.is_running()
+                    && let Some(port) = batch.port.clone()
+                    && ui.small_button("Retry").clicked()
+                    && let Some(job) = state.retry_batch_sheet(position)
+                {
+                    *action = CutBearAction::Send {
+                        port,
+                        profile: batch.profile,
+                        job,
+                    };
+                }
+                ui.end_row();
+            }
+        });
+
+    ui.add_space(4.0);
+    if batch.cancelled {
+        if ui.button("Close batch").clicked() {
+            state.batch = None;
+        }
+        return;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        let port = batch.port.clone();
+        let can_send = !state.is_running() && port.is_some();
+        if let Some(next) = batch.next_pending {
+            let label = format!("Send sheet {} of {}", next + 1, batch.total);
+            if ui
+                .add_enabled(can_send, egui::Button::new(label))
+                .on_hover_text("Load the next sheet and send it")
+                .clicked()
+                && let Some(port) = port.clone()
+                && let Some(job) = state.continue_batch()
+            {
+                *action = CutBearAction::Send {
+                    port,
+                    profile: batch.profile,
+                    job,
+                };
+            }
+        }
+        if let Some(failed) = batch.first_failed
+            && ui
+                .add_enabled(
+                    can_send,
+                    egui::Button::new(format!("Retry sheet {}", failed + 1)),
+                )
+                .clicked()
+            && let Some(port) = port.clone()
+            && let Some(job) = state.retry_batch_sheet(failed)
+        {
+            *action = CutBearAction::Send {
+                port,
+                profile: batch.profile,
+                job,
+            };
+        }
+        if ui
+            .add_enabled(
+                state.is_running() || !batch.finished,
+                egui::Button::new("Cancel batch"),
+            )
+            .clicked()
+        {
+            *action = CutBearAction::CancelBatch;
+        }
+        if !state.is_running()
+            && ui
+                .small_button("Close batch")
+                .on_hover_text("Dismiss this queue; no remaining sheets are sent")
+                .clicked()
+        {
+            state.batch = None;
+        }
+    });
+    ui.label(
+        RichText::new(
+            "Each sheet waits for confirmation. The queue keeps the sheets, machine, port, and cut settings captured when it started; start a new batch to pick up changes.",
+        )
+        .small()
+        .color(CS6_TEXT_MUTED),
+    );
+}
+
+fn test_job(settings: CutterSettings) -> CutJob {
+    CutJob::new(
+        vec![Polyline {
+            points: vec![
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(10.0, 10.0),
+                Point::new(0.0, 10.0),
+            ],
+            closed: true,
+        }],
+        settings,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use editor_core::{
+        Affine2D, MarqueeMode, PixelRect, SelectionOp, VectorContent, VectorFill, VectorPath,
+    };
+    use editor_plotter::{CAMM1_CM12, CAMM1_CM24, CUSTOM_CUTTER_ID, CutSheet, SerialParity};
+
+    fn tiled_state() -> CutBearState {
+        let job = || {
+            CutJob::new(
+                vec![Polyline {
+                    points: vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0)],
+                    closed: false,
+                }],
+                CutterSettings::new(80, 100),
+            )
+        };
+        CutBearState {
+            tiling: Some(TiledCutPlan {
+                columns: 2,
+                rows: 1,
+                overlap_mm: 2.0,
+                artwork_width_mm: 18.0,
+                artwork_height_mm: 10.0,
+                layer_count: 1,
+                sheets: vec![
+                    CutSheet {
+                        index: 1,
+                        column: 1,
+                        row: 1,
+                        job: job(),
+                        width_mm: 10.0,
+                        height_mm: 10.0,
+                        path_count: 1,
+                        cut_length_mm: 10.0,
+                    },
+                    CutSheet {
+                        index: 2,
+                        column: 2,
+                        row: 1,
+                        job: job(),
+                        width_mm: 10.0,
+                        height_mm: 10.0,
+                        path_count: 1,
+                        cut_length_mm: 10.0,
+                    },
+                ],
+                preview_polylines: Vec::new(),
+                warnings: Vec::new(),
+            }),
+            ..CutBearState::default()
+        }
+    }
+
+    fn batch_statuses(state: &CutBearState) -> Vec<BatchSheetStatus> {
+        state
+            .batch
+            .as_ref()
+            .expect("batch")
+            .sheets
+            .iter()
+            .map(|sheet| sheet.status)
+            .collect()
+    }
+
+    #[test]
+    fn batch_sends_one_sheet_at_a_time_and_tracks_status() {
+        let mut state = tiled_state();
+        assert!(state.start_batch().is_some());
+        assert_eq!(
+            batch_statuses(&state),
+            vec![BatchSheetStatus::Sending, BatchSheetStatus::Pending]
+        );
+        assert!(
+            state.continue_batch().is_none(),
+            "a sheet is already sending"
+        );
+
+        state.finish_batch_sheet(BatchOutcome::Finished);
+
+        assert_eq!(
+            batch_statuses(&state),
+            vec![BatchSheetStatus::Sent, BatchSheetStatus::Pending]
+        );
+        assert!(state.continue_batch().is_some());
+        state.finish_batch_sheet(BatchOutcome::Finished);
+        assert!(state.batch.as_ref().is_some_and(CutBatch::is_finished));
+        assert!(state.status.is_finished());
+        assert!(state.continue_batch().is_none());
+    }
+
+    #[test]
+    fn failed_batch_sheet_can_be_retried_without_rebuilding_the_queue() {
+        let mut state = tiled_state();
+        assert!(state.start_batch().is_some());
+        state.set_error("port is busy");
+
+        assert_eq!(batch_statuses(&state)[0], BatchSheetStatus::Failed);
+        assert!(state.retry_batch_sheet(0).is_some());
+        assert_eq!(batch_statuses(&state)[0], BatchSheetStatus::Sending);
+        state.finish_batch_sheet(BatchOutcome::Finished);
+        assert_eq!(
+            batch_statuses(&state),
+            vec![BatchSheetStatus::Sent, BatchSheetStatus::Pending]
+        );
+    }
+
+    #[test]
+    fn cancelling_a_batch_stops_every_remaining_sheet() {
+        let mut state = tiled_state();
+        assert!(state.start_batch().is_some());
+
+        state.cancel_batch();
+
+        let batch = state.batch.as_ref().expect("batch");
+        assert!(batch.cancelled);
+        assert!(batch.is_finished());
+        assert!(
+            batch
+                .sheets
+                .iter()
+                .all(|sheet| sheet.status == BatchSheetStatus::Cancelled)
+        );
+        assert!(state.continue_batch().is_none());
+        assert!(state.retry_batch_sheet(0).is_none());
+        assert!(
+            matches!(state.status, CutStatus::Cancelled(message) if message == "Batch cancelled")
+        );
+    }
+
+    #[test]
+    fn a_batch_keeps_the_machine_it_started_with() {
+        let mut state = tiled_state();
+        state.select_profile(CAMM1_CM12);
+        assert!(state.start_batch().is_some());
+
+        state.select_profile(CAMM1_CM24);
+
+        assert_eq!(
+            state.batch.as_ref().expect("batch").profile.id,
+            CAMM1_CM12.id
+        );
+    }
+
+    #[test]
+    fn a_batch_keeps_the_port_it_started_with() {
+        let mut state = tiled_state();
+        state.selected_port = Some(PathBuf::from("/dev/ttyUSB0"));
+        assert!(state.start_batch().is_some());
+
+        state.selected_port = Some(PathBuf::from("/dev/ttyUSB1"));
+
+        assert_eq!(
+            state.batch.as_ref().expect("batch").port,
+            Some(PathBuf::from("/dev/ttyUSB0"))
+        );
+    }
+
+    #[test]
+    fn switching_tabs_keeps_a_captured_batch() {
+        let mut state = tiled_state();
+        state.last_doc = Some(1);
+        assert!(state.start_batch().is_some());
+        state.batch_confirm = true;
+
+        let doc = CanvasDoc::new_blank("Other", 20, 20, None);
+        state.ensure_current(&doc, 2);
+
+        assert!(state.batch.is_some());
+        assert!(!state.batch_confirm);
+    }
+
+    #[test]
+    fn only_a_batch_sheet_routes_cancel_to_the_batch() {
+        let mut state = tiled_state();
+        assert!(state.start_batch().is_some());
+        assert!(state.is_batch_sheet_running());
+
+        state.finish_batch_sheet(BatchOutcome::Finished);
+
+        assert!(!state.is_batch_sheet_running());
+        assert!(state.batch.is_some());
+    }
+
+    #[test]
+    fn a_batch_requires_more_than_one_tiled_sheet() {
+        let mut state = CutBearState::default();
+        assert!(state.start_batch().is_none());
+
+        let mut state = tiled_state();
+        state.tiling.as_mut().expect("tiling").sheets.truncate(1);
+        assert!(state.start_batch().is_none());
+    }
+
+    #[test]
+    fn custom_cutter_uses_edited_limits_and_serial_defaults() {
+        let mut state = CutBearState::default();
+        state.custom_mut().max_media_width_mm = 300.0;
+        state.custom_mut().max_media_length_mm = 1_200.0;
+        state.custom_mut().units_per_mm = 20;
+        state.custom_mut().min_force_gf = 40;
+        state.custom_mut().max_force_gf = 160;
+        state.custom_mut().max_speed_mm_s = 300;
+        state.custom_mut().default_force_gf = 90;
+        state.custom_mut().default_speed_mm_s = 50;
+        state.custom_mut().serial.baud_rate = 19_200;
+        state.custom_mut().serial.parity = SerialParity::Even;
+
+        state.select_custom();
+
+        assert_eq!(state.profile().id, CUSTOM_CUTTER_ID);
+        assert_eq!(state.profile().units_per_mm, 20);
+        assert_eq!(state.profile().max_media_width_mm, 300.0);
+        assert_eq!(state.profile().max_media_length_mm, 1_200.0);
+        assert_eq!(state.settings, CutterSettings::new(90, 50));
+        assert_eq!(state.profile().serial.baud_rate, 19_200);
+        assert_eq!(state.profile().serial.parity, SerialParity::Even);
+    }
+
+    #[test]
+    fn custom_limit_edits_reach_the_derived_profile_without_a_sync_step() {
+        let mut state = CutBearState::default();
+        state.select_custom();
+
+        state.custom_mut().max_media_width_mm = 250.0;
+        state.custom_mut().max_speed_mm_s = 305;
+
+        let profile = state.profile();
+        assert_eq!(profile.max_media_width_mm, 250.0);
+        assert_eq!(profile.max_speed_mm_s, 300);
+    }
+
+    #[test]
+    fn editing_custom_limits_clamps_the_current_job_and_layout() {
+        let mut state = CutBearState::default();
+        state.select_custom();
+        state.layout.media_width_mm = 500.0;
+        state.settings = CutterSettings::new(180, 300);
+        state.custom_mut().min_force_gf = 20;
+        state.custom_mut().max_force_gf = 100;
+        state.custom_mut().max_speed_mm_s = 200;
+        state.custom_mut().max_media_width_mm = 250.0;
+
+        state.apply_custom_edits();
+
+        assert_eq!(state.profile().max_media_width_mm, 250.0);
+        assert_eq!(state.layout.media_width_mm, 250.0);
+        assert_eq!(state.settings, CutterSettings::new(100, 200));
+        assert!(state.preview_dirty);
+    }
+
+    #[test]
+    fn switching_cutters_clamps_the_layout_and_resets_the_tool() {
+        let mut state = CutBearState::default();
+        state.layout.media_width_mm = 584.0;
+        state.layout.media_height_mm = 3_000.0;
+        state.layout.origin_x_mm = 500.0;
+        state.layout.origin_y_mm = 100.0;
+        state.settings.force_gf = 200;
+        state.settings.speed_mm_s = 400;
+        state.preview_dirty = false;
+
+        state.select_profile(CAMM1_CM12);
+
+        assert_eq!(state.profile().id, CAMM1_CM12.id);
+        assert_eq!(state.layout.media_width_mm, 280.0);
+        assert_eq!(state.layout.media_height_mm, 3_000.0);
+        assert_eq!(state.layout.origin_x_mm, 280.0);
+        assert_eq!(state.layout.origin_y_mm, 100.0);
+        assert_eq!(state.settings, CAMM1_CM12.default_settings());
+        assert!(state.preview_dirty);
+    }
+
+    #[test]
+    fn manual_port_overrides_the_detected_list() {
+        let state = CutBearState {
+            selected_port: Some(PathBuf::from("/dev/ttyUSB0")),
+            manual_port_enabled: true,
+            manual_port: " /dev/ttyACM0 ".to_string(),
+            ..CutBearState::default()
+        };
+
+        assert_eq!(state.effective_port(), Some(PathBuf::from("/dev/ttyACM0")));
+    }
+
+    #[test]
+    fn hidden_layers_are_not_selected() {
+        let mut doc = CanvasDoc::new_blank("Cut", 20, 20, None);
+        let id = doc.add_vector_layer(
+            "Hidden",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        doc.layer_mut(id).expect("layer").visible = false;
+        let state = CutBearState::default();
+
+        assert!(state.selected_ids(&doc).is_empty());
+    }
+
+    #[test]
+    fn test_job_is_a_closed_ten_millimetre_square() {
+        let job = test_job(CutterSettings::new(80, 100));
+
+        assert_eq!(job.polylines.len(), 1);
+        assert!(job.polylines[0].closed);
+        assert_eq!(job.polylines[0].points[2], Point::new(10.0, 10.0));
+    }
+
+    #[test]
+    fn preview_errors_are_kept_separate_from_the_plan() {
+        let doc = CanvasDoc::new_blank("Empty", 20, 20, None);
+        let mut state = CutBearState::default();
+        state.refresh_preview(&doc);
+
+        assert!(state.preview.is_none());
+        assert!(state.preview_error.is_some());
+    }
+
+    #[test]
+    fn selected_artwork_without_a_selection_traces_the_active_layer() {
+        let mut doc = CanvasDoc::new_blank("Raster", 20, 20, None);
+        doc.dpi = 25.4;
+        let id = doc.add_raster_layer("Artwork");
+        let raster = doc
+            .layer_mut(id)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("raster layer");
+        for y in 4..8 {
+            for x in 4..8 {
+                raster.tiles.set_pixel(x, y, ColorRgba8::BLACK);
+            }
+        }
+        let mut state = CutBearState::default();
+
+        assert_eq!(state.source, CutSourceMode::SelectedArtwork);
+        state.refresh_preview(&doc);
+
+        assert!(state.preview.is_some(), "{:?}", state.preview_error);
+        assert_eq!(state.preview.expect("preview").path_count, 1);
+    }
+
+    #[test]
+    fn selected_artwork_without_a_selection_cuts_visible_vector_layers() {
+        let mut doc = CanvasDoc::new_blank("Vector", 20, 20, None);
+        doc.add_vector_layer(
+            "Path",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState::default();
+
+        state.refresh_preview(&doc);
+
+        assert!(state.preview.is_some(), "{:?}", state.preview_error);
+        assert_eq!(state.preview.expect("preview").layer_count, 1);
+    }
+
+    #[test]
+    fn magic_wand_shift_adds_pieces_from_two_layers_to_the_default_cut() {
+        let mut doc = CanvasDoc::new_blank("Cut", 60, 20, None);
+        doc.dpi = 25.4;
+        for (name, x) in [("Lower", 0.0), ("Upper", 30.0)] {
+            doc.add_vector_layer(
+                name,
+                VectorContent::Path {
+                    path: VectorPath::rectangle(x, 0.0, 10.0, 10.0, 0.0),
+                    fill: VectorFill::Solid(ColorRgba8::BLACK),
+                    stroke: None,
+                },
+                Affine2D::IDENTITY,
+            );
+        }
+        let mut state = CutBearState::default();
+        state.ensure_current(&doc, 1);
+
+        doc.apply_magic_wand(5, 5, 16, true, SelectionOp::Replace);
+        state.ensure_current(&doc, 1);
+        state.ensure_preview(&doc);
+        let plan = state.preview.as_ref().expect("first piece");
+        assert!((plan.width_mm - 10.0).abs() < 1.5);
+
+        doc.apply_magic_wand(35, 5, 16, true, SelectionOp::Add);
+        state.ensure_current(&doc, 1);
+        state.ensure_preview(&doc);
+        let plan = state.preview.as_ref().expect("both pieces");
+        assert!((plan.width_mm - 40.0).abs() < 1.5);
+        assert_eq!(plan.path_count, 2);
+    }
+
+    #[test]
+    fn click_selection_limits_the_default_cut_across_visible_layers() {
+        let mut doc = CanvasDoc::new_blank("Cut", 100, 20, None);
+        doc.dpi = 25.4;
+        for x in [0.0, 30.0, 60.0] {
+            doc.add_vector_layer(
+                "Piece",
+                VectorContent::Path {
+                    path: VectorPath::rectangle(x, 0.0, 10.0, 10.0, 0.0),
+                    fill: VectorFill::Solid(ColorRgba8::BLACK),
+                    stroke: None,
+                },
+                Affine2D::IDENTITY,
+            );
+        }
+        let mut state = CutBearState::default();
+        state.ensure_current(&doc, 1);
+        state.ensure_preview(&doc);
+        let plan = state.preview.as_ref().expect("all visible layers");
+        assert!((plan.width_mm - 70.0).abs() < 0.1);
+
+        doc.apply_marquee(
+            MarqueeMode::Rectangular,
+            PixelRect::new(0, 0, 10, 10),
+            SelectionOp::Replace,
+        );
+        doc.apply_marquee(
+            MarqueeMode::Rectangular,
+            PixelRect::new(30, 0, 10, 10),
+            SelectionOp::Add,
+        );
+        state.ensure_current(&doc, 1);
+        state.ensure_preview(&doc);
+        let plan = state.preview.as_ref().expect("selected artwork");
+        assert!((plan.width_mm - 40.0).abs() < 0.1);
+        assert_eq!(plan.path_count, 2);
+
+        doc.deselect();
+        state.ensure_current(&doc, 1);
+        state.ensure_preview(&doc);
+        let plan = state.preview.as_ref().expect("cleared selection");
+        assert!((plan.width_mm - 70.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn raster_preview_is_clipped_to_the_selection() {
+        let mut doc = CanvasDoc::new_blank("Raster", 40, 20, None);
+        doc.dpi = 25.4;
+        let id = doc.add_raster_layer("Artwork");
+        let raster = doc
+            .layer_mut(id)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("raster layer");
+        for y in 4..8 {
+            for x in 4..8 {
+                raster.tiles.set_pixel(x, y, ColorRgba8::BLACK);
+            }
+        }
+        for y in 4..8 {
+            for x in 16..20 {
+                raster.tiles.set_pixel(x, y, ColorRgba8::BLACK);
+            }
+        }
+        doc.apply_marquee(
+            editor_core::MarqueeMode::Rectangular,
+            editor_core::PixelRect::new(0, 0, 12, 20),
+            editor_core::SelectionOp::Replace,
+        );
+        let mut state = CutBearState {
+            source: CutSourceMode::RasterTrace,
+            trace_inside_selection: true,
+            ..CutBearState::default()
+        };
+
+        state.refresh_preview(&doc);
+
+        assert!(state.preview.is_some(), "{:?}", state.preview_error);
+        let plan = state.preview.expect("preview");
+        assert!((plan.width_mm - 4.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn raster_trace_builds_a_preview() {
+        let mut doc = CanvasDoc::new_blank("Raster", 20, 20, None);
+        let id = doc.add_raster_layer("Artwork");
+        let raster = doc
+            .layer_mut(id)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("raster layer");
+        for y in 4..8 {
+            for x in 4..8 {
+                raster.tiles.set_pixel(x, y, ColorRgba8::BLACK);
+            }
+        }
+        let mut state = CutBearState {
+            source: CutSourceMode::RasterTrace,
+            ..CutBearState::default()
+        };
+
+        state.refresh_preview(&doc);
+
+        assert!(state.preview.is_some(), "{:?}", state.preview_error);
+        assert_eq!(state.preview.expect("preview").path_count, 1);
+    }
+
+    #[test]
+    fn fit_media_scales_a_job_down_to_the_configured_media() {
+        let mut doc = CanvasDoc::new_blank("Raster", 100, 50, None);
+        doc.dpi = 25.4;
+        let id = doc.add_raster_layer("Artwork");
+        let raster = doc
+            .layer_mut(id)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("raster layer");
+        for y in 0..50 {
+            for x in 0..100 {
+                raster.tiles.set_pixel(x, y, ColorRgba8::BLACK);
+            }
+        }
+        let mut state = CutBearState {
+            source: CutSourceMode::RasterTrace,
+            layout: CutLayout {
+                media_width_mm: 20.0,
+                media_height_mm: 20.0,
+                ..CutLayout::default()
+            },
+            ..CutBearState::default()
+        };
+
+        state.fit_to_media(&doc);
+        state.refresh_preview(&doc);
+
+        assert!(state.preview.is_some(), "{:?}", state.preview_error);
+        let plan = state.preview.expect("preview");
+        assert!((plan.width_mm - 20.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn origin_only_overflow_is_not_tiled() {
+        let mut doc = CanvasDoc::new_blank("Fit", 100, 100, None);
+        doc.dpi = 25.4;
+        doc.add_vector_layer(
+            "Square",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState {
+            layout: CutLayout {
+                media_width_mm: 50.0,
+                media_height_mm: 50.0,
+                origin_x_mm: 45.0,
+                ..CutLayout::default()
+            },
+            ..CutBearState::default()
+        };
+
+        state.refresh_preview(&doc);
+
+        assert!(state.preview.is_none());
+        assert!(state.tiling.is_none(), "origin overflow should not tile");
+        assert!(
+            state
+                .preview_error
+                .as_deref()
+                .is_some_and(|error| error.contains("does not fit")),
+            "unexpected error: {:?}",
+            state.preview_error
+        );
+    }
+
+    #[test]
+    fn fit_media_scales_into_the_area_after_the_origin() {
+        let mut doc = CanvasDoc::new_blank("Fit", 20, 20, None);
+        doc.dpi = 25.4;
+        doc.add_vector_layer(
+            "Square",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState {
+            layout: CutLayout {
+                media_width_mm: 20.0,
+                media_height_mm: 20.0,
+                origin_x_mm: 15.0,
+                ..CutLayout::default()
+            },
+            ..CutBearState::default()
+        };
+
+        state.fit_to_media(&doc);
+        state.refresh_preview(&doc);
+
+        assert!(state.preview.is_some(), "{:?}", state.preview_error);
+        assert!((state.preview.expect("preview").width_mm - 5.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn opening_an_oversized_document_builds_tiled_sheets() {
+        let mut doc = CanvasDoc::new_blank("Large", 2000, 500, None);
+        doc.dpi = 25.4;
+        doc.add_vector_layer(
+            "Large path",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 2000.0, 500.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState::default();
+
+        state.ensure_current(&doc, 7);
+        state.ensure_preview(&doc);
+
+        assert!(state.preview.is_none());
+        let tiled = state.tiling.as_ref().expect("tiled layout");
+        assert!(tiled.columns >= 2);
+        assert!(tiled.sheets.len() >= 2);
+        assert_eq!(tiled.sheets[0].index, 1);
+        assert!(tiled.sheets[0].path_count > 1);
+        assert!(state.selected_job().is_some());
+        let first_sheet = state.selected_job().expect("first sheet").polylines.clone();
+        state.sheet_index = 1;
+        let second_sheet = state
+            .selected_job()
+            .expect("second sheet")
+            .polylines
+            .clone();
+        assert_ne!(first_sheet, second_sheet);
+    }
+
+    #[test]
+    fn locked_cut_ratio_rescales_the_linked_dimension() {
+        let (width, length) = linked_cut_size(
+            200.0,
+            100.0,
+            100.0,
+            100.0,
+            LinkedDimension::Width,
+            584.0,
+            24_998.0,
+        );
+        assert!((width - 200.0).abs() < f32::EPSILON);
+        assert!((length - 200.0).abs() < 0.05);
+
+        let (width, length) = linked_cut_size(
+            200.0,
+            50.0,
+            200.0,
+            100.0,
+            LinkedDimension::Length,
+            584.0,
+            24_998.0,
+        );
+        assert!((width - 100.0).abs() < 0.05);
+        assert!((length - 50.0).abs() < f32::EPSILON);
+    }
+}

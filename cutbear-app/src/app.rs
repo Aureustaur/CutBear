@@ -1,0 +1,848 @@
+//! Standalone CutBear shell: project loading, the shared cutter panel, a large
+//! vinyl preview, and serial cut jobs.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use cutbear_core::{Protocol, encode_protocol, load_dxf, load_pdf};
+use cutbear_ui::{
+    CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, format_dimension, show_cutbear_panel,
+};
+use editor_core::{
+    Affine2D, CanvasDoc, LayerKind, load_image_file, load_psd_file, load_rpsd_file, open_svg_file,
+    place_image_layer_from_file,
+};
+use editor_plotter::{CutJob, CutterProfile, Point, SerialTransport, cut_layers, spawn_job};
+use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, pos2, vec2};
+
+const BAR_BG: Color32 = Color32::from_rgb(56, 56, 56);
+const CANVAS_BG: Color32 = Color32::from_rgb(40, 40, 40);
+const BORDER: Color32 = Color32::from_rgb(80, 80, 80);
+const TEXT: Color32 = Color32::from_rgb(225, 225, 225);
+const TEXT_MUTED: Color32 = Color32::from_rgb(160, 160, 160);
+const ACCENT: Color32 = Color32::from_rgb(232, 146, 74);
+const ERROR: Color32 = Color32::from_rgb(225, 120, 120);
+const MAX_NEW_PROJECT_MM: f32 = 10_000.0;
+
+#[derive(Clone)]
+struct NewProjectDialog {
+    open: bool,
+    name: String,
+    width: f32,
+    height: f32,
+    units: CutUnits,
+    error: Option<String>,
+}
+
+impl Default for NewProjectDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            name: "Untitled".to_string(),
+            width: 300.0,
+            height: 500.0,
+            units: CutUnits::Millimeters,
+            error: None,
+        }
+    }
+}
+
+pub struct CutBearApp {
+    doc: Option<CanvasDoc>,
+    doc_path: Option<PathBuf>,
+    doc_sequence: u64,
+    cut: CutBearState,
+    status: Option<String>,
+    new_project: NewProjectDialog,
+}
+
+impl CutBearApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_files: Vec<PathBuf>) -> Self {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = BAR_BG;
+        visuals.window_fill = BAR_BG;
+        visuals.extreme_bg_color = Color32::from_rgb(44, 44, 44);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+        cc.egui_ctx.set_visuals(visuals);
+        cc.egui_ctx.style_mut_of(egui::Theme::Dark, |style| {
+            style.spacing.item_spacing = vec2(6.0, 4.0);
+            style.spacing.button_padding = vec2(8.0, 4.0);
+        });
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
+
+        let mut cut = CutBearState::default();
+        cut.host_is_photobear = false;
+        let mut app = Self {
+            doc: None,
+            doc_path: None,
+            doc_sequence: 0,
+            cut,
+            status: Some(
+                "Create a new project, open a PhotoBear project, or drop in SVG, PDF, DXF, or image artwork."
+                    .to_string(),
+            ),
+            new_project: NewProjectDialog::default(),
+        };
+        if let Some(path) = initial_files.first() {
+            app.open_path(path);
+        }
+        app
+    }
+
+    fn open_project_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Projects, vector & images",
+                &[
+                    "rpsd", "psd", "svg", "pdf", "dxf", "png", "jpg", "jpeg", "webp", "gif", "tif",
+                    "tiff", "bmp", "tga", "ico",
+                ],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        self.open_path(&path);
+    }
+
+    fn add_artwork_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Vector & images",
+                &[
+                    "svg", "pdf", "dxf", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "bmp",
+                    "tga", "ico",
+                ],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        let Some(doc) = self.doc.as_mut() else {
+            self.status = Some("Create or open a project before adding artwork".to_string());
+            return;
+        };
+        match add_artwork_to_doc(doc, &path) {
+            Ok((count, warnings)) => {
+                self.status = Some(if warnings.is_empty() {
+                    format!("Added {count} artwork layer(s) from {}", path.display())
+                } else {
+                    format!(
+                        "Added {count} layer(s) with {} warning(s): {}",
+                        warnings.len(),
+                        warnings.join("; ")
+                    )
+                });
+            }
+            Err(error) => self.status = Some(format!("Add artwork failed: {error}")),
+        }
+    }
+
+    fn create_new_project(&mut self) {
+        let name = self.new_project.name.trim().to_string();
+        let width_mm = self.new_project.units.to_mm(self.new_project.width);
+        let height_mm = self.new_project.units.to_mm(self.new_project.height);
+        if name.is_empty() {
+            self.new_project.error = Some("Give the project a name".to_string());
+            return;
+        }
+        if !width_mm.is_finite()
+            || !height_mm.is_finite()
+            || !(1.0..=MAX_VINYL_WIDTH_MM.min(MAX_NEW_PROJECT_MM)).contains(&width_mm)
+            || !(1.0..=MAX_NEW_PROJECT_MM).contains(&height_mm)
+        {
+            self.new_project.error = Some(format!(
+                "Use a width from 1 to {:.0} mm and a height from 1 to {:.0} mm",
+                MAX_VINYL_WIDTH_MM.min(MAX_NEW_PROJECT_MM),
+                MAX_NEW_PROJECT_MM
+            ));
+            return;
+        }
+
+        let width = width_mm.round().clamp(1.0, 16_384.0) as u32;
+        let height = height_mm.round().clamp(1.0, 16_384.0) as u32;
+        let mut doc = CanvasDoc::new_blank(name.clone(), width, height, None);
+        doc.dpi = 25.4;
+        self.doc = Some(doc);
+        self.doc_path = None;
+        self.doc_sequence = self.doc_sequence.saturating_add(1);
+        self.cut = CutBearState::default();
+        self.cut.host_is_photobear = false;
+        self.new_project.open = false;
+        self.new_project.error = None;
+        self.status = Some(format!("Created {name}: {width_mm:.0} x {height_mm:.0} mm"));
+    }
+
+    fn show_new_project_dialog(&mut self, ctx: &egui::Context) {
+        if !self.new_project.open {
+            return;
+        }
+        let mut dialog = self.new_project.clone();
+        let mut window_open = dialog.open;
+        let old_units = dialog.units;
+        let mut create = false;
+        let mut cancel = false;
+        egui::Window::new("New Project")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .open(&mut window_open)
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                ui.label("Name");
+                ui.text_edit_singleline(&mut dialog.name);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Width");
+                    ui.add(
+                        egui::DragValue::new(&mut dialog.width)
+                            .range(1.0..=MAX_VINYL_WIDTH_MM)
+                            .speed(1.0)
+                            .suffix(dialog.units.suffix()),
+                    );
+                    ui.label("x");
+                    ui.add(
+                        egui::DragValue::new(&mut dialog.height)
+                            .range(1.0..=MAX_NEW_PROJECT_MM)
+                            .speed(1.0)
+                            .suffix(dialog.units.suffix()),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Units");
+                    egui::ComboBox::from_id_salt("cutbear_new_project_units")
+                        .selected_text(dialog.units.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut dialog.units,
+                                CutUnits::Millimeters,
+                                "Millimetres",
+                            );
+                            ui.selectable_value(
+                                &mut dialog.units,
+                                CutUnits::Inches,
+                                "Inches",
+                            );
+                        });
+                });
+                if let Some(error) = &dialog.error {
+                    ui.label(RichText::new(error).color(ERROR));
+                }
+                ui.label(
+                    RichText::new(
+                        "Creates a transparent, one-pixel-per-millimetre project. Add SVG, PDF, DXF, or image artwork from the header.",
+                    )
+                    .small()
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Create").clicked() {
+                        create = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            window_open = false;
+        }
+        if dialog.units != old_units {
+            let width_mm = old_units.to_mm(dialog.width);
+            let height_mm = old_units.to_mm(dialog.height);
+            dialog.width = dialog.units.from_mm(width_mm);
+            dialog.height = dialog.units.from_mm(height_mm);
+        }
+        dialog.open = window_open;
+        self.new_project = dialog;
+        if create {
+            self.create_new_project();
+        }
+    }
+
+    fn open_path(&mut self, path: &Path) {
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let mut import_warnings = Vec::new();
+        let result = match extension.as_str() {
+            "rpsd" => load_rpsd_file(path),
+            "psd" => load_psd_file(path),
+            "svg" => open_svg_file(path),
+            "dxf" => load_dxf(path).map(|imported| {
+                import_warnings = imported.warnings;
+                imported.doc
+            }),
+            "pdf" => load_pdf(path).map(|imported| {
+                import_warnings = imported.warnings;
+                imported.doc
+            }),
+            _ => load_image_file(path),
+        };
+        match result {
+            Ok(doc) => {
+                self.doc = Some(doc);
+                self.doc_path = Some(path.to_path_buf());
+                self.doc_sequence = self.doc_sequence.saturating_add(1);
+                self.cut = CutBearState::default();
+                self.cut.host_is_photobear = false;
+                self.status = Some(if import_warnings.is_empty() {
+                    format!("Opened {}", path.display())
+                } else {
+                    format!(
+                        "Opened {} with {} warning(s): {}",
+                        path.display(),
+                        import_warnings.len(),
+                        import_warnings.join("; ")
+                    )
+                });
+            }
+            Err(error) => {
+                self.status = Some(format!("Open failed: {error}"));
+            }
+        }
+    }
+
+    fn reload_document(&mut self) {
+        if let Some(path) = self.doc_path.clone() {
+            self.open_path(&path);
+        }
+    }
+
+    fn start_cut_job(&mut self, port: PathBuf, profile: CutterProfile, job: CutJob) {
+        if self.cut.is_running() {
+            self.status = Some("A cut is already running".to_string());
+            return;
+        }
+        let port_label = port.display().to_string();
+        let transport = match SerialTransport::open(&port, profile.serial) {
+            Ok(transport) => transport,
+            Err(error) => {
+                let message = format!("Could not open {port_label}: {error}");
+                self.cut.set_error(&message);
+                self.status = Some(message);
+                return;
+            }
+        };
+        match spawn_job(profile, job, transport) {
+            Ok(handle) => {
+                self.cut.set_job(handle);
+                self.status = Some(format!("Sending cut to {port_label}"));
+            }
+            Err(error) => {
+                let message = format!("Could not start cut: {error}");
+                self.cut.set_error(&message);
+                self.status = Some(message);
+            }
+        }
+    }
+
+    fn export_selected_job(&mut self) {
+        let Some(job) = self.cut.selected_job().cloned() else {
+            self.status = Some("There is no cut job to export".to_string());
+            return;
+        };
+        if self
+            .cut
+            .preflight
+            .as_ref()
+            .is_some_and(|report| report.has_errors())
+        {
+            self.status = Some("Resolve the preflight errors before exporting".to_string());
+            return;
+        }
+        let profile = self.cut.profile();
+        let encoded = match encode_protocol(Protocol::Hpgl, &profile, &job) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                self.status = Some(format!("Export failed: {error}"));
+                return;
+            }
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("HP-GL / CAMM-GL", &["plt", "hpgl"])
+            .set_file_name("cut.plt")
+            .save_file()
+        else {
+            return;
+        };
+        match fs::write(&path, encoded.as_bytes()) {
+            Ok(()) => self.status = Some(format!("Exported {}", path.display())),
+            Err(error) => self.status = Some(format!("Could not write export: {error}")),
+        }
+    }
+
+    fn handle_action(&mut self, action: CutBearAction) {
+        match action {
+            CutBearAction::None | CutBearAction::OpenInCutBear => {}
+            CutBearAction::Send { port, profile, job } => {
+                self.start_cut_job(port, profile, job);
+            }
+            CutBearAction::Cancel => self.cut.cancel(),
+            CutBearAction::CancelBatch => self.cut.cancel_batch(),
+            CutBearAction::SelectArea
+            | CutBearAction::SelectArtwork
+            | CutBearAction::ClearSelection => {
+                self.status = Some(
+                    "Selections are made in PhotoBear; open the project there, select the artwork, then use File > Open in CutBear."
+                        .to_string(),
+                );
+            }
+            CutBearAction::ShowEssentials => {}
+        }
+    }
+
+    fn show_header(&mut self, ui: &mut egui::Ui) -> (bool, bool, bool, bool, bool) {
+        let mut open_requested = false;
+        let mut new_requested = false;
+        let mut add_artwork_requested = false;
+        let mut reload_requested = false;
+        let mut export_requested = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("CutBear").size(22.0).strong().color(ACCENT));
+            ui.label(
+                RichText::new("standalone cutter workspace")
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+            ui.separator();
+            if ui.button("New Project...").clicked() {
+                new_requested = true;
+            }
+            if ui.button("Open Project...").clicked() {
+                open_requested = true;
+            }
+            if self.doc.is_some() && ui.button("Add Artwork...").clicked() {
+                add_artwork_requested = true;
+            }
+            if self.doc_path.is_some() && ui.button("Reload").clicked() {
+                reload_requested = true;
+            }
+            if self.cut.selected_job().is_some() && ui.button("Export HPGL...").clicked() {
+                export_requested = true;
+            }
+            if let Some(doc) = &self.doc {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("{}  {} x {} px", doc.name, doc.width, doc.height))
+                        .color(TEXT),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(status) = &self.status {
+                    ui.label(RichText::new(status).small().color(TEXT_MUTED));
+                }
+            });
+        });
+        (
+            open_requested,
+            new_requested,
+            add_artwork_requested,
+            reload_requested,
+            export_requested,
+        )
+    }
+
+    fn show_welcome(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
+        let mut open_requested = false;
+        let mut new_requested = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.18).clamp(20.0, 140.0));
+            ui.label(RichText::new("CutBear").size(46.0).strong().color(ACCENT));
+            ui.label(
+                RichText::new("Standalone vinyl cutting for PhotoBear projects")
+                    .size(15.0)
+                    .color(TEXT),
+            );
+            ui.add_space(18.0);
+            if ui
+                .add_sized(
+                    [230.0, 36.0],
+                    egui::Button::new(RichText::new("New Project...").size(14.0)),
+                )
+                .clicked()
+            {
+                new_requested = true;
+            }
+            ui.add_space(8.0);
+            if ui
+                .add_sized(
+                    [230.0, 30.0],
+                    egui::Button::new(RichText::new("Open Project...").size(14.0)),
+                )
+                .clicked()
+            {
+                open_requested = true;
+            }
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(
+                    "Drop a PhotoBear .rpsd, PSD, SVG, PDF, DXF, or image into this window.",
+                )
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(20.0);
+            ui.label(
+                RichText::new(
+                    "From PhotoBear, use File > Open in CutBear to hand off the current project in one click.",
+                )
+                .small()
+                .color(TEXT_MUTED),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "RPSD handoffs keep editable vector, text, and raster layers for tracing.",
+                )
+                .small()
+                .color(TEXT_MUTED),
+            );
+        });
+        (open_requested, new_requested)
+    }
+}
+
+impl eframe::App for CutBearApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.cut.poll();
+        if self.cut.is_running() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+
+        let dropped = ctx.input(|input| input.raw.dropped_files.clone());
+        if let Some(path) = dropped.first().map(|file| file.path()) {
+            self.open_path(path);
+        }
+
+        let mut open_requested = false;
+        let mut new_requested = false;
+        let mut add_artwork_requested = false;
+        let mut reload_requested = false;
+        let mut export_requested = false;
+        egui::Panel::top("cutbear_header")
+            .frame(
+                egui::Frame::NONE
+                    .fill(BAR_BG)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ui, |ui| {
+                let (open, new, add_artwork, reload, export) = self.show_header(ui);
+                open_requested |= open;
+                new_requested |= new;
+                add_artwork_requested |= add_artwork;
+                reload_requested |= reload;
+                export_requested |= export;
+            });
+        if new_requested {
+            self.new_project.open = true;
+            self.new_project.error = None;
+        }
+        if open_requested {
+            self.open_project_dialog();
+        }
+        if add_artwork_requested {
+            self.add_artwork_dialog();
+        }
+        if reload_requested {
+            self.reload_document();
+        }
+        if export_requested {
+            self.export_selected_job();
+        }
+
+        if self.doc.is_some() {
+            let doc_sequence = self.doc_sequence;
+            let mut action = CutBearAction::None;
+            {
+                let doc = self.doc.as_ref();
+                let cut = &mut self.cut;
+                egui::Panel::right("cutbear_panel")
+                    .default_size(390.0)
+                    .min_size(330.0)
+                    .resizable(true)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("cutbear_standalone_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if let Some(doc) = doc {
+                                    action = show_cutbear_panel(ui, doc, doc_sequence, cut);
+                                }
+                            });
+                    });
+            }
+            self.handle_action(action);
+        }
+
+        let mut welcome_open = false;
+        let mut welcome_new = false;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(CANVAS_BG))
+            .show(ui, |ui| {
+                if let Some(doc) = self.doc.as_ref() {
+                    paint_document(ui, doc, &self.cut);
+                } else {
+                    (welcome_open, welcome_new) = self.show_welcome(ui);
+                }
+            });
+        if welcome_open {
+            self.open_project_dialog();
+        }
+        if welcome_new {
+            self.new_project.open = true;
+            self.new_project.error = None;
+        }
+        self.show_new_project_dialog(&ctx);
+    }
+}
+
+/// Adds the visible vector layers of `path` to `target`, fitted and centred on the project.
+fn add_artwork_to_doc(target: &mut CanvasDoc, path: &Path) -> Result<(usize, Vec<String>), String> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "tif" | "tiff" | "bmp" | "tga" | "ico"
+    ) {
+        place_image_layer_from_file(target, path)?;
+        return Ok((1, Vec::new()));
+    }
+
+    let (source, warnings) = match extension.as_str() {
+        "svg" => (open_svg_file(path)?, Vec::new()),
+        "pdf" => {
+            let imported = load_pdf(path)?;
+            (imported.doc, imported.warnings)
+        }
+        "dxf" => {
+            let imported = load_dxf(path)?;
+            (imported.doc, imported.warnings)
+        }
+        "psd" => (load_psd_file(path)?, Vec::new()),
+        "rpsd" => (load_rpsd_file(path)?, Vec::new()),
+        other => {
+            return Err(format!(
+                "{other} is not a vector or image format; use Open Project for layered documents"
+            ));
+        }
+    };
+
+    let source_dpi = source.dpi.max(1.0);
+    let target_dpi = target.dpi.max(1.0);
+    let source_width_mm = source.width as f32 * 25.4 / source_dpi;
+    let source_height_mm = source.height as f32 * 25.4 / source_dpi;
+    let target_width_mm = target.width as f32 * 25.4 / target_dpi;
+    let target_height_mm = target.height as f32 * 25.4 / target_dpi;
+    if source_width_mm <= 0.0 || source_height_mm <= 0.0 {
+        return Err("the source artwork has no drawable area".to_string());
+    }
+    let fit = (target_width_mm / source_width_mm)
+        .min(target_height_mm / source_height_mm)
+        .max(0.01);
+    let scale = fit * target_dpi / source_dpi;
+    let offset_x = (target.width as f32 - source.width as f32 * scale) * 0.5;
+    let offset_y = (target.height as f32 - source.height as f32 * scale) * 0.5;
+    let base = Affine2D {
+        sx: scale,
+        ky: 0.0,
+        kx: 0.0,
+        sy: scale,
+        tx: offset_x,
+        ty: offset_y,
+    };
+
+    let mut count = 0usize;
+    for info in cut_layers(&source) {
+        if !info.visible {
+            continue;
+        }
+        let Some(layer) = source.layer(info.id) else {
+            continue;
+        };
+        let LayerKind::Vector(vector) = &layer.kind else {
+            continue;
+        };
+        let transform = compose_affine(vector.transform, base);
+        target.add_vector_layer(layer.name.clone(), vector.content.clone(), transform);
+        count += 1;
+    }
+    if count == 0 {
+        return Err(
+            "the file has no visible vector layers; use Open Project for a raster-only document"
+                .to_string(),
+        );
+    }
+    Ok((count, warnings))
+}
+
+fn compose_affine(first: Affine2D, second: Affine2D) -> Affine2D {
+    Affine2D {
+        sx: second.sx * first.sx + second.kx * first.ky,
+        ky: second.ky * first.sx + second.sy * first.ky,
+        kx: second.sx * first.kx + second.kx * first.sy,
+        sy: second.ky * first.kx + second.sy * first.sy,
+        tx: second.sx * first.tx + second.kx * first.ty + second.tx,
+        ty: second.ky * first.tx + second.sy * first.ty + second.ty,
+    }
+}
+
+/// Draws the document heading and a large vinyl preview of the selected cut.
+fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.heading(RichText::new(&doc.name).color(TEXT));
+        ui.label(
+            RichText::new(format!("{} x {} px", doc.width, doc.height))
+                .small()
+                .color(TEXT_MUTED),
+        );
+        if let Some(plan) = &cut.preview {
+            ui.label(
+                RichText::new(format!(
+                    "{} layer(s), {} path(s)",
+                    plan.layer_count, plan.path_count
+                ))
+                .small()
+                .color(TEXT_MUTED),
+            );
+        }
+    });
+    ui.add_space(4.0);
+
+    let (sheet_width, sheet_height, paths) = if let Some(tiling) = cut.tiling.as_ref() {
+        if let Some(sheet) = tiling.sheets.get(cut.sheet_index) {
+            (
+                sheet.width_mm,
+                sheet.height_mm,
+                Some(sheet.job.polylines.as_slice()),
+            )
+        } else {
+            (cut.layout.media_width_mm, cut.layout.media_height_mm, None)
+        }
+    } else {
+        (
+            cut.layout.media_width_mm,
+            cut.layout.media_height_mm,
+            cut.preview
+                .as_ref()
+                .map(|plan| plan.job.polylines.as_slice()),
+        )
+    };
+
+    if let Some(error) = &cut.preview_error {
+        ui.label(RichText::new(error).color(ERROR));
+    }
+
+    let available = ui.available_size();
+    let (outer, _) = ui.allocate_exact_size(available, Sense::hover());
+    let sheet_rect = fit_rect(
+        outer.shrink2(vec2(36.0, 24.0)),
+        sheet_width.max(1.0),
+        sheet_height.max(1.0),
+    );
+    let painter = ui.painter_at(sheet_rect.expand(12.0));
+    painter.rect_filled(
+        sheet_rect.expand(2.0),
+        CornerRadius::same(2),
+        Color32::from_rgb(215, 214, 208),
+    );
+    painter.rect_stroke(
+        sheet_rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0, Color32::from_rgb(80, 80, 76)),
+        egui::StrokeKind::Inside,
+    );
+
+    let step = if sheet_width.max(sheet_height) <= 700.0 {
+        10.0
+    } else {
+        50.0
+    };
+    let grid = Stroke::new(0.5, Color32::from_rgb(190, 189, 182));
+    let mut x = step;
+    while x < sheet_width {
+        let screen_x = sheet_rect.min.x + sheet_rect.width() * (x / sheet_width);
+        painter.line_segment(
+            [
+                pos2(screen_x, sheet_rect.min.y),
+                pos2(screen_x, sheet_rect.max.y),
+            ],
+            grid,
+        );
+        x += step;
+    }
+    let mut y = step;
+    while y < sheet_height {
+        let screen_y = sheet_rect.max.y - sheet_rect.height() * (y / sheet_height);
+        painter.line_segment(
+            [
+                pos2(sheet_rect.min.x, screen_y),
+                pos2(sheet_rect.max.x, screen_y),
+            ],
+            grid,
+        );
+        y += step;
+    }
+
+    if let Some(polylines) = paths {
+        let stroke = Stroke::new(1.6, Color32::from_rgb(30, 30, 28));
+        for polyline in polylines {
+            let points: Vec<egui::Pos2> = polyline
+                .points
+                .iter()
+                .map(|point: &Point| {
+                    pos2(
+                        sheet_rect.min.x + sheet_rect.width() * (point.x / sheet_width),
+                        sheet_rect.max.y - sheet_rect.height() * (point.y / sheet_height),
+                    )
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, stroke));
+        }
+    }
+
+    let units = cut.units;
+    let labels = ui.painter();
+    labels.text(
+        pos2(sheet_rect.min.x, sheet_rect.max.y + 6.0),
+        Align2::LEFT_TOP,
+        format!(
+            "Vinyl {} x {}  -  cut area {} x {}",
+            format_dimension(sheet_width, units),
+            format_dimension(sheet_height, units),
+            format_dimension(cut.layout.media_width_mm, units),
+            format_dimension(cut.layout.media_height_mm, units)
+        ),
+        FontId::proportional(12.0),
+        TEXT_MUTED,
+    );
+    if cut.tiling.is_some() {
+        labels.text(
+            pos2(sheet_rect.max.x, sheet_rect.max.y + 6.0),
+            Align2::RIGHT_TOP,
+            format!(
+                "Sheet {} of {}",
+                cut.sheet_index + 1,
+                cut.tiling.as_ref().map_or(0, |tiling| tiling.sheets.len())
+            ),
+            FontId::proportional(12.0),
+            TEXT_MUTED,
+        );
+    }
+}
+
+/// Fits `width_mm` by `height_mm` inside `available`, preserving the aspect.
+fn fit_rect(available: egui::Rect, width_mm: f32, height_mm: f32) -> egui::Rect {
+    let scale = (available.width() / width_mm).min(available.height() / height_mm);
+    let size = vec2(width_mm * scale, height_mm * scale);
+    egui::Rect::from_center_size(available.center(), size)
+}
