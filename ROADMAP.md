@@ -1,0 +1,312 @@
+# CutBear Roadmap
+
+Last updated: 2026-12-04
+
+This document covers CutBear and the cutter-facing plotter surface. It is a
+planning document, not a release commitment. "Shipped" means the feature is in
+the codebase and covered by automated tests; it does not mean it has been
+verified on a physical cutter.
+
+## Status Key
+
+- **Shipped:** implemented and covered by automated tests.
+- **Next:** highest-value work.
+- **Planned:** queued behind its prerequisites.
+- **Hardware-gated:** acceptance requires a physical cutter.
+- **Candidate:** recently discussed, not yet ranked.
+- **Later:** useful after the foundations above.
+
+## Already Shipped
+
+- CutBear cutter workspace with selected-artwork, vector-layer, raster-trace,
+  and selection-boundary sources; copies, mirroring, fit-to-media, preview,
+  test cut, and direct sending.
+- Automatic tiling for artwork larger than the media, with overlapping sheets,
+  registration crosses, sheet navigation, and selected-sheet sending.
+- An operator-confirmed batch queue for tiled sheets, with per-sheet status,
+  retry for a failed sheet, and cancellation of the whole queue.
+- Direct cutting of imported SVG layers, preserving curves, holes, multiple
+  subpaths, and layer and group transforms, with warnings for unsupported text,
+  clip paths, masks, filters, and embedded images.
+- Click-selection cuts across all visible layers by default, with fallback to
+  the active trace or visible vector layers when nothing is selected.
+- A machine menu with built-in Roland CAMM-1 CM-12, CM-24, and GX-24 profiles.
+- A custom CAMM-GL cutter profile with editable cut area, units, force and
+  speed limits and defaults, serial settings, and persistence in preferences.
+- CutBear settings persistence for the selected machine and custom profile.
+- A pure-Rust `cutbear-core` production layer with cleanup, blade offset and
+  overcut, inside-out ordering, weeding boxes and split lines, material
+  presets, preflight, passes, HP-GL/GP-GL/DMPL encoders, and TCP/CUPS/file
+  transports.
+- A standalone `cutbear-app` shell and a headless `cutbear-cli` with
+  inspection, preflight, protocol export, TCP send, and CUPS raw send.
+- New Project creation in the standalone app with physical size and units, and
+  Add Artwork import that fits vector or image files into the current project.
+- PDF and DXF vector import with unit conversion and explicit warnings for
+  text, images, forms, unsupported entities, and approximated geometry.
+
+## Current Constraints
+
+- No physical cutter is connected, so serial output, force, speed, registration,
+  and multi-machine behavior remain unverified.
+- HP-GL is the verified command set. GP-GL and DMPL encoders are experimental
+  until tested on hardware, and other brands are not supported merely by
+  importing their profile metadata.
+- Selected artwork uses the pixel selection boundary when a selection exists.
+- EPS and AI import, Boolean operations, true-shape nesting, native USB bulk
+  transfer, live carriage controls, and print-and-cut alignment are not
+  implemented yet. PDF import is path-only and does not outline text.
+
+## Phase 1 Remaining
+
+The standalone core and production pipeline are in place. The next Phase 1
+slice is:
+
+1. Boolean weld, subtract, intersect, and exclude for editable closed paths.
+2. EPS and AI import, then PDF text outlining.
+3. Native USB discovery and a send path beyond serial, TCP, and CUPS.
+4. Hardware verification of GP-GL and DMPL output on their target machines.
+
+## Ranked Roadmap
+
+### 1. Cutter calibration and serial diagnostics
+
+**Status:** Next; hardware-gated. **Effort:** Medium.
+
+**Gap:** The app assumes the profile's plotter units per millimetre and has no
+way to measure or correct scale, origin, or mirroring against a real cut. A
+correction stored globally would be wrong once more than one machine is in use.
+
+**Build:**
+- A calibration job that cuts a ruler, nested squares, and a cross.
+- Per-profile scale correction, origin offset, and mirror check.
+- A blade-depth and force-ramp test.
+- A serial TX/RX log with explicit raise-blade, home, and stop actions.
+
+**Done when:** A measured cut matches the preview across the full sheet and
+across tiled panels, and the correction is stored with the selected machine
+profile for later material work.
+
+### 2. Batch send across tiled sheets
+
+**Status:** Shipped. **Effort:** Small to medium.
+
+**Gap:** Multi-sheet tiling currently requires selecting a sheet, sending,
+waiting, selecting the next sheet, and repeating.
+
+**Build:**
+- Send-remaining-sheets queue with operator-confirmed advancement.
+- Load-sheet-N-of-M confirmation and per-sheet status.
+- Retry for a failed sheet and cancel for the whole queue.
+- A configurable pause, but not unattended advance by default.
+
+**Done when:** A complete tiled job can be sent without repeatedly re-entering
+the sheet controls, and a failed sheet can be retried without rebuilding the
+queue.
+
+**Shipped as:** "Send all sheets" captures the tiled sheets when the queue
+starts, shows Waiting, Sending, Sent, Failed, or Cancelled for each sheet, and
+waits for a per-sheet send click before advancing. A failed sheet is retried in
+place, and Cancel batch cancels the queue and marks the remaining sheets. There
+is no timed auto-advance.
+
+### 3. Direct SVG layer cutting
+
+**Status:** Shipped. **Effort:** Medium to large.
+
+**Gap:** Imported SVG layers are visible in CutBear but are not cuttable. The
+current fallback is raster tracing, which loses curve fidelity and adds edge
+noise.
+
+**Build:**
+- A core helper that extracts normalized path data from the existing `usvg`
+  tree and produces cut-ready geometry.
+- Layer and group transforms, holes, and multiple subpaths preserved.
+- Clear warnings for unsupported text, masks, and clips instead of silently
+  dropping geometry.
+- Keep extraction in `editor-core`; keep `cutbear-plotter` dependent only on
+  core document types.
+
+**Done when:** An imported SVG cuts its true flattened curves, preserves holes,
+and reports unsupported features before sending.
+
+**Shipped as:** SVG path elements are extracted from the parsed `usvg` tree in
+`editor-core` as Bezier subpaths with element and group transforms baked in.
+Filled open contours are closed, stroke-only contours stay open, and the
+plotter flattens the result with the same tolerance as editable paths. Clip
+paths, masks, filters, text, and embedded images are reported on the cut plan
+and shown in CutBear. There is no SVG text outlining yet.
+
+### 4. Object-aware Selected artwork
+
+**Status:** Planned. **Effort:** Medium.
+
+**Gap:** The selected-artwork default cuts the pixel selection boundary. For
+filled shapes that is acceptable, but vector strokes become double-line
+outlines and anti-aliased or feathered edges become jagged paths.
+
+**Build:**
+- When a selection covers whole vector subpaths or objects, cut their true
+  flattened geometry instead of the selection mask.
+- Cut stroke centerlines once rather than outlining both sides.
+- Fall back to the pixel mask for raster, text, SVG, and partially covered
+  shapes.
+
+**Done when:** Selecting completed vector objects preserves curves and stroke
+centerlines, while partial selections still use the mask.
+
+### 5. Preflight checks and richer cut preview
+
+**Status:** Partially shipped. **Effort:** Medium.
+
+**Gap:** The current validation catches empty jobs, invalid layout values, and
+media-fit failures, but does not identify geometry that is likely to ruin vinyl.
+
+**Build:**
+- Report open paths, zero-length or duplicate segments, overlapping cuts,
+  self-intersections, features smaller than the blade width, geometry outside
+  the media, and registration marks colliding with artwork.
+- Show path order, start points, direction, blade width, and cut length per
+  layer or color.
+- Offer simple fixes: close paths, remove duplicate points, and simplify.
+
+**Done when:** A cut can be reviewed path-by-path and obvious geometry defects
+are reported before the port is opened.
+
+**Shipped as:** `cutbear-core` reports duplicate paths, tiny features,
+zero-length paths, open contours, self-intersections, and geometry outside the
+media, with errors blocking Send in the desktop panel and CLI. Path order,
+start points, and direction are not drawn on the preview yet.
+
+### 6. Nesting and auto-arrange
+
+**Status:** Planned. **Effort:** Medium to large.
+
+**Gap:** Tiling splits oversized artwork on a rigid grid, and copies repeat on a
+fixed grid. Neither packs separate decals efficiently.
+
+**Build:**
+- Pack selected pieces or layers onto sheets with the configured gap.
+- Optional 90-degree rotation.
+- Preserve grouped artwork and report sheet utilization.
+- Combine with copies and the batch sheet queue.
+
+**Done when:** A multi-decal job uses materially less media than the fixed grid,
+and the resulting sheet order can be sent as a batch.
+
+### 7. Material recipes, passes, and per-layer cut type
+
+**Status:** Partially shipped; calibration remains. **Effort:** Medium.
+
+**Gap:** One global force and speed pair cannot cover vinyl, heat-transfer film,
+paper, and cardstock, and mixed jobs cannot separate score lines from through
+cuts.
+
+**Build:**
+- Named persistent recipes with force, speed, pass count, blade offset or
+  overcut, and material notes.
+- Per-layer or per-color roles: through cut, score, and ignore.
+- Start multi-pass as repeated jobs; defer per-layer force changes until the
+  hardware behavior is verified.
+
+**Done when:** A job can select a material recipe and assign different cut roles
+without editing global settings for each pass.
+
+**Shipped as:** Named material presets set force, speed, passes, blade offset,
+overcut, and mirror state; the UI and CLI expose them. Per-layer through, score,
+and ignore roles are still planned. Preset values require scrap testing and
+hardware calibration.
+
+### 8. HP-GL export and dry-run replay
+
+**Status:** Partially shipped. **Effort:** Small.
+
+**Gap:** There is no way to inspect or archive the encoded stream without
+opening a port, which makes hardware-free verification and interoperability
+harder.
+
+**Build:**
+- Export Job writes the encoded CAMM-GL stream to a file with the settings used.
+- Replay view shows path order, lift and travel moves, and estimated time.
+- Reuse the same encoder and validation path as a real send.
+
+**Done when:** A job can be exported, reopened, and replayed without a cutter,
+and the replay matches the encoded send stream.
+
+**Shipped as:** The standalone app exports the selected job as HP-GL, the CLI
+exports HP-GL, GP-GL, or DMPL, and both use the same encoder as a send. A
+dedicated replay view is still planned.
+
+### 9. Color-separated jobs
+
+**Status:** Planned; depends on batch sending and registration. **Effort:** Medium.
+
+**Gap:** The Colors section is informational only. Layered-vinyl work needs
+separate jobs or sheet sets per color.
+
+**Build:**
+- Split layers by fill or stroke color.
+- Per-color previews, quantities, and swap prompts.
+- Keep this as separate one-blade jobs, not inline multi-color cutting.
+
+**Done when:** A multi-color design produces an ordered set of per-color jobs
+with clear operator prompts for changing vinyl.
+
+### 10. Print-and-cut alignment
+
+**Status:** Later; hardware-gated. **Effort:** Large.
+
+**Gap:** The existing registration crosses help align tiled panels after
+cutting; they do not align a cut to pre-printed artwork.
+
+**Build:**
+- Adjustable registration-mark geometry and a printable calibration sheet.
+- Manual two-point alignment that corrects origin, scale, and rotation.
+- Keep the first version manual and offline; no camera or vision dependency.
+
+**Done when:** A printed sheet can be aligned with a manual two-point flow and
+the cut lands within the chosen tolerance.
+
+## Build Order While the Cutter Is Unavailable
+
+The value ranking above puts calibration first because every hardware result
+depends on it. Implementation order should still use the hardware-free work:
+
+1. Boolean operations for closed editable paths.
+2. Object-aware selected artwork and a preview overlay for cut order.
+3. EPS and AI import, then PDF text outlining.
+4. Calibration and serial diagnostics when the CM-24 is available.
+5. Native USB and live carriage controls after calibration.
+6. True-shape nesting and color separation after the queue and registration
+   foundations.
+7. Print-and-cut after manual registration is proven.
+
+## After the Foundations
+
+- Trace-mask overlay with minimum-area filtering, hole handling, and smoothing.
+- Travel-order optimization by color, layer, or nearest endpoint.
+- Recent job history with saved geometry and one-click resend.
+- Optional physical sheet numbers or assembly labels.
+- Port auto-reconnect and cutter-state querying.
+
+## Recently Discussed Candidates
+
+### FlexiSign CSM profile metadata import
+
+**Status:** Candidate. **Effort:** Small to medium.
+
+Use `.csm` sections to discover model names, serial settings, dimensions,
+resolution, and force or speed metadata. Prefill the custom cutter where those
+values map, and add a machine to the built-in catalog only after its command
+dialect is verified. Do not copy proprietary command templates into the
+repository or assume every profile uses the current CAMM-GL output.
+
+## Open Decisions
+
+- Whether material recipes or cutter profiles own the default force and speed.
+- Whether batch advancement should require a confirmation on every sheet or
+  allow an explicitly enabled timed pause.
+- Whether SVG extraction should return normalized path data or flattened
+  polylines to the plotter layer.
+- Whether print-and-cut alignment should use the tiling registration geometry
+  or a separate printed-mark standard.

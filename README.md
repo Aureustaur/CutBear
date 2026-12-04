@@ -166,7 +166,7 @@ Not yet implemented from the product proposal:
 - Print-and-cut optical registration, barcode recall, job costing, inventory,
   mockups, variable data, and watch folders.
 
-Those gaps are tracked in the
+Those gaps are tracked in the [roadmap](ROADMAP.md) and the
 [product proposal](Product%20Proposal_%20CutBear%20%E2%80%94%20Sign%20Vinyl%20Cutting%20Companion%20to%20PhotoBear.md).
 
 ## Verification
