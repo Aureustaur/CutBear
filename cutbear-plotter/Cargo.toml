@@ -1,0 +1,11 @@
+[package]
+name = "cutbear-plotter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cutbear-core = { path = "../cutbear-core" }
+editor-core.workspace = true
+serde.workspace = true
+serial2.workspace = true

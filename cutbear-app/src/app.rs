@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cutbear_core::{CutJob, CutterProfile, Point, Protocol, encode_protocol, load_dxf, load_pdf};
+use cutbear_plotter::{SerialTransport, cut_layers, spawn_job};
 use cutbear_ui::{
     CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, format_dimension, show_cutbear_panel,
 };
@@ -13,7 +14,6 @@ use editor_core::{
     Affine2D, CanvasDoc, LayerKind, load_image_file, load_psd_file, load_rpsd_file, open_svg_file,
     place_image_layer_from_file,
 };
-use editor_plotter::{SerialTransport, cut_layers, spawn_job};
 use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, pos2, vec2};
 
 const BAR_BG: Color32 = Color32::from_rgb(56, 56, 56);

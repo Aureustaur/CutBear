@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install windowing dependencies (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Quality gate
+        run: make gate
+
+  build:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: cutbear-linux-x86_64.tar.gz
+          - os: windows-latest
+            artifact: cutbear-windows-x86_64.zip
+          - os: macos-latest
+            artifact: cutbear-macos-aarch64.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install windowing dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Verify standalone binaries
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            ./target/release/cutbear.exe --help
+            ./target/release/cutbear-cli.exe --help
+          else
+            ./target/release/cutbear --help
+            ./target/release/cutbear-cli --help
+          fi
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist/cutbear/assets
+          cp target/release/cutbear target/release/cutbear-cli dist/cutbear/
+          cp README.md LICENSE dist/cutbear/
+          cp assets/cutbear-logo.jpg dist/cutbear/assets/
+          tar -C dist -czf "${{ matrix.artifact }}" cutbear
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist/cutbear/assets
+          cp target/release/cutbear.exe target/release/cutbear-cli.exe dist/cutbear/
+          cp README.md LICENSE dist/cutbear/
+          cp assets/cutbear-logo.jpg dist/cutbear/assets/
+          (cd dist && 7z a "../${{ matrix.artifact }}" cutbear)
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist/cutbear/assets
+          cp target/release/cutbear target/release/cutbear-cli dist/cutbear/
+          cp README.md LICENSE dist/cutbear/
+          cp assets/cutbear-logo.jpg dist/cutbear/assets/
+          (cd dist && zip -r "../${{ matrix.artifact }}" cutbear)
+
+      - name: Checksums
+        shell: bash
+        run: |
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${{ matrix.artifact }}" > "SHA256SUMS-${{ matrix.artifact }}.txt"
+          else
+            shasum -a 256 "${{ matrix.artifact }}" > "SHA256SUMS-${{ matrix.artifact }}.txt"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            ${{ matrix.artifact }}
+            SHA256SUMS-${{ matrix.artifact }}.txt
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate structured release notes
+        shell: bash
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: bash .github/scripts/release-notes.sh "${{ github.ref_name }}" artifacts release-notes.md
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: CutBear ${{ github.ref_name }}
+          body_path: release-notes.md
+          files: artifacts/*

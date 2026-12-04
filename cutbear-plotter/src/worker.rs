@@ -1,0 +1,445 @@
+//! Cancellable cut-job sending on a worker thread.
+//!
+//! The worker owns its [`Transport`], so a serial port can be moved off the UI
+//! thread. It writes the encoded header and then one polyline at a time. A
+//! cancellation request is checked before each polyline, so it never starts a
+//! new path, and progress events are sent after each completed path.
+
+use std::error::Error;
+use std::fmt;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::CutJob;
+use crate::encode::encode_job_chunks;
+use crate::error::PlotterError;
+use crate::profile::CutterProfile;
+use crate::transport::Transport;
+
+/// Byte and path progress for a cut job.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JobProgress {
+    /// Paths whose bytes have been written and flushed.
+    pub completed_paths: usize,
+    /// Total paths in the job.
+    pub total_paths: usize,
+    /// Bytes written so far, including the command header.
+    pub bytes_written: usize,
+    /// Total bytes in the encoded job.
+    pub total_bytes: usize,
+}
+
+impl JobProgress {
+    /// Returns completed paths as a fraction from 0.0 to 1.0.
+    pub fn path_fraction(self) -> f32 {
+        if self.total_paths == 0 {
+            1.0
+        } else {
+            self.completed_paths as f32 / self.total_paths as f32
+        }
+    }
+}
+
+/// One message from a cut worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobEvent {
+    /// A path was written and flushed.
+    Progress(JobProgress),
+    /// Every path was written and flushed.
+    Finished(JobProgress),
+    /// The worker stopped before the next path because cancellation was requested.
+    Cancelled(JobProgress),
+    /// The transport failed after the bytes counted in progress were accepted.
+    /// A flush failure may mean those bytes were not fully transmitted.
+    Failed {
+        /// Human-readable transport error.
+        message: String,
+        /// Progress at the point of failure.
+        progress: JobProgress,
+    },
+}
+
+impl JobEvent {
+    /// Whether this event ends the job.
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Progress(_))
+    }
+}
+
+/// Why a job could not be started.
+#[derive(Debug)]
+pub enum JobStartError {
+    /// The job could not be encoded or validated.
+    Encode(PlotterError),
+    /// The worker thread could not be created.
+    Spawn(io::Error),
+}
+
+impl fmt::Display for JobStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Encode(error) => write!(f, "could not encode cut job: {error}"),
+            Self::Spawn(error) => write!(f, "could not start cut worker: {error}"),
+        }
+    }
+}
+
+impl Error for JobStartError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Encode(error) => Some(error),
+            Self::Spawn(error) => Some(error),
+        }
+    }
+}
+
+/// A running cut job, its progress channel, and its cancellation flag.
+pub struct JobHandle {
+    rx: Receiver<JobEvent>,
+    cancel: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl JobHandle {
+    /// Requests cancellation. The worker checks this before each path. A path
+    /// that is already being written or flushed is allowed to finish.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Non-blocking progress poll for an immediate-mode UI.
+    pub fn try_recv(&self) -> Result<JobEvent, TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    /// Blocking progress poll with a deadline.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<JobEvent, RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+
+    /// Waits for the worker to exit without requesting cancellation.
+    pub fn join(mut self) -> thread::Result<()> {
+        match self.thread.take() {
+            Some(thread) => thread.join(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for JobHandle {
+    /// Cancels the job and waits for the worker, so dropping a handle does not
+    /// leave a hidden sender behind.
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Encodes `job` and sends it on a worker thread.
+///
+/// `transport` is moved into the worker. The returned handle can poll progress,
+/// cancel before the next path, and join the worker. Encoding and validation
+/// happen before the thread starts, so an invalid job is returned as
+/// [`JobStartError::Encode`] without creating a worker.
+pub fn spawn_job<T>(
+    profile: CutterProfile,
+    job: CutJob,
+    transport: T,
+) -> Result<JobHandle, JobStartError>
+where
+    T: Transport + Send + 'static,
+{
+    let chunks = encode_job_chunks(&profile, &job).map_err(JobStartError::Encode)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let (tx, rx) = mpsc::channel();
+    let thread = thread::Builder::new()
+        .name("photobear-cut".to_string())
+        .spawn(move || run_job(chunks, transport, worker_cancel, tx))
+        .map_err(JobStartError::Spawn)?;
+
+    Ok(JobHandle {
+        rx,
+        cancel,
+        thread: Some(thread),
+    })
+}
+
+fn run_job<T: Transport>(
+    chunks: Vec<String>,
+    mut transport: T,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<JobEvent>,
+) {
+    let total_bytes = chunks.iter().map(String::len).sum();
+    let total_paths = chunks.len().saturating_sub(1);
+    let mut progress = JobProgress {
+        completed_paths: 0,
+        total_paths,
+        bytes_written: 0,
+        total_bytes,
+    };
+
+    if cancel.load(Ordering::SeqCst) {
+        let _ = tx.send(JobEvent::Cancelled(progress));
+        return;
+    }
+
+    let mut chunks = chunks.into_iter();
+    let header = chunks.next().expect("encoded job includes a header");
+    if let Err(error) = transport.write_all(header.as_bytes()) {
+        send_failure(&tx, error, progress);
+        return;
+    }
+    progress.bytes_written += header.len();
+
+    for chunk in chunks {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = tx.send(JobEvent::Cancelled(progress));
+            return;
+        }
+        if let Err(error) = transport.write_all(chunk.as_bytes()) {
+            send_failure(&tx, error, progress);
+            return;
+        }
+        progress.bytes_written += chunk.len();
+        if let Err(error) = transport.flush() {
+            send_failure(&tx, error, progress);
+            return;
+        }
+        progress.completed_paths += 1;
+        if tx.send(JobEvent::Progress(progress)).is_err() {
+            return;
+        }
+    }
+
+    let _ = tx.send(JobEvent::Finished(progress));
+}
+
+fn send_failure<E: fmt::Display>(tx: &Sender<JobEvent>, error: E, progress: JobProgress) {
+    let _ = tx.send(JobEvent::Failed {
+        message: error.to_string(),
+        progress,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CAMM1_CM24, CutterSettings, PlotterError, Point, Polyline, encode_job, encode_job_chunks,
+    };
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    fn two_path_job() -> CutJob {
+        CutJob::new(
+            vec![
+                Polyline {
+                    points: vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0)],
+                    closed: false,
+                },
+                Polyline {
+                    points: vec![Point::new(10.0, 10.0), Point::new(20.0, 10.0)],
+                    closed: false,
+                },
+            ],
+            CutterSettings::new(80, 100),
+        )
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingTransport {
+        written: Arc<Mutex<Vec<u8>>>,
+        flush_count: Arc<AtomicUsize>,
+    }
+
+    impl Transport for RecordingTransport {
+        type Error = String;
+
+        fn write_all(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+            self.written
+                .lock()
+                .expect("recording lock poisoned")
+                .extend_from_slice(bytes);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.flush_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn collect_events(handle: &JobHandle) -> Vec<JobEvent> {
+        let mut events = Vec::new();
+        loop {
+            let event = handle
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker should report an event");
+            let terminal = event.is_terminal();
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn sends_every_path_and_reports_progress() {
+        let job = two_path_job();
+        let chunks = encode_job_chunks(&CAMM1_CM24, &job).expect("job should encode");
+        let expected = encode_job(&CAMM1_CM24, &job).expect("job should encode");
+        let first_bytes = chunks[0].len() + chunks[1].len();
+        let transport = RecordingTransport::default();
+        let written = Arc::clone(&transport.written);
+        let flush_count = Arc::clone(&transport.flush_count);
+
+        let handle = spawn_job(CAMM1_CM24, job, transport).expect("worker should start");
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        assert_eq!(
+            written.lock().expect("recording lock poisoned").as_slice(),
+            expected.as_bytes()
+        );
+        assert_eq!(flush_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            events,
+            vec![
+                JobEvent::Progress(JobProgress {
+                    completed_paths: 1,
+                    total_paths: 2,
+                    bytes_written: first_bytes,
+                    total_bytes: expected.len(),
+                }),
+                JobEvent::Progress(JobProgress {
+                    completed_paths: 2,
+                    total_paths: 2,
+                    bytes_written: expected.len(),
+                    total_bytes: expected.len(),
+                }),
+                JobEvent::Finished(JobProgress {
+                    completed_paths: 2,
+                    total_paths: 2,
+                    bytes_written: expected.len(),
+                    total_bytes: expected.len(),
+                }),
+            ]
+        );
+    }
+
+    struct GatedTransport {
+        written: Arc<Mutex<Vec<u8>>>,
+        writes: Arc<AtomicUsize>,
+        blocked: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl Transport for GatedTransport {
+        type Error = String;
+
+        fn write_all(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+            let write_index = self.writes.fetch_add(1, Ordering::SeqCst);
+            {
+                self.written
+                    .lock()
+                    .expect("recording lock poisoned")
+                    .extend_from_slice(bytes);
+            }
+            if write_index == 1 {
+                let _ = self.blocked.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(2));
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cancellation_stops_before_the_next_path() {
+        let job = two_path_job();
+        let chunks = encode_job_chunks(&CAMM1_CM24, &job).expect("job should encode");
+        let expected = format!("{}{}", chunks[0], chunks[1]);
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let transport = GatedTransport {
+            written: Arc::clone(&written),
+            writes: Arc::new(AtomicUsize::new(0)),
+            blocked: blocked_tx,
+            release: release_rx,
+        };
+
+        let handle = spawn_job(CAMM1_CM24, job, transport).expect("worker should start");
+        blocked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker should reach the first path");
+        handle.cancel();
+        release_tx.send(()).expect("release worker");
+
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        assert_eq!(
+            written.lock().expect("recording lock poisoned").as_slice(),
+            expected.as_bytes()
+        );
+        assert!(matches!(
+            events.last(),
+            Some(JobEvent::Cancelled(progress))
+                if progress.completed_paths == 1 && progress.total_paths == 2
+        ));
+    }
+
+    struct FailingTransport;
+
+    impl Transport for FailingTransport {
+        type Error = String;
+
+        fn write_all(&mut self, _bytes: &[u8]) -> Result<(), Self::Error> {
+            Err("serial write failed".to_string())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn transport_failure_is_reported() {
+        let handle =
+            spawn_job(CAMM1_CM24, two_path_job(), FailingTransport).expect("worker should start");
+
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        assert!(matches!(
+            events.last(),
+            Some(JobEvent::Failed { message, progress })
+                if message.contains("serial write failed") && progress.completed_paths == 0
+        ));
+    }
+
+    #[test]
+    fn invalid_job_fails_before_starting_a_worker() {
+        let job = CutJob::new(Vec::new(), CutterSettings::new(80, 100));
+
+        let result = spawn_job(CAMM1_CM24, job, RecordingTransport::default());
+
+        assert!(matches!(
+            result,
+            Err(JobStartError::Encode(PlotterError::EmptyJob))
+        ));
+    }
+}

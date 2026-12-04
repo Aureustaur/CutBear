@@ -13,12 +13,12 @@ use cutbear_core::{
     Polyline, PreflightOptions, PreflightReport, ProductionSettings, SerialFlowControl,
     SerialParity, Severity, apply_production, cutter_profile, inspect, material, polyline_length,
 };
-use editor_core::{CanvasDoc, ColorRgba8, Layer, LayerId};
-use editor_plotter::{
+use cutbear_plotter::{
     CutLayerInfo, CutLayout, CutPlan, JobEvent, JobHandle, JobProgress, RasterTraceMode,
     RasterTraceSettings, TiledCutPlan, available_ports, build_cut_plan, build_raster_cut_plan,
     build_selection_cut_plan, cut_layers, tile_cut_plan,
 };
+use editor_core::{CanvasDoc, ColorRgba8, Layer, LayerId};
 use egui::{Color32, CornerRadius, RichText, Sense, Stroke, vec2};
 use serde::{Deserialize, Serialize};
 
@@ -3546,10 +3546,10 @@ fn test_job(settings: CutterSettings) -> CutJob {
 mod tests {
     use super::*;
     use cutbear_core::{CAMM1_CM12, CAMM1_CM24, CUSTOM_CUTTER_ID, SerialParity};
+    use cutbear_plotter::CutSheet;
     use editor_core::{
         Affine2D, MarqueeMode, PixelRect, SelectionOp, VectorContent, VectorFill, VectorPath,
     };
-    use editor_plotter::CutSheet;
 
     fn tiled_state() -> CutBearState {
         let job = || {

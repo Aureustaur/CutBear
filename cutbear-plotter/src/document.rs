@@ -1,0 +1,1488 @@
+//! Builds cutter jobs from PhotoBear's editable vector layers, imported SVG
+//! layers, a raster trace, or a selection outline.
+//!
+//! Editable [`VectorContent::Path`] layers and imported
+//! [`VectorContent::Svg`] layers are cut directly. SVG path elements are
+//! extracted from the parsed tree in `editor-core` with their transforms baked
+//! in; unsupported text, clip paths, masks, filters, and images are reported on
+//! the plan. Raster artwork and selections are traced to closed outlines before
+//! the shared placement and validation pass.
+
+use editor_core::{
+    Affine2D, CanvasDoc, ColorRgba8, Layer, LayerId, LayerKind, VectorContent, VectorFill,
+    svg_cut_geometry,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::flatten::{Point, Polyline, flatten_path};
+use crate::profile::CutterProfile;
+use crate::trace::{RasterTraceSettings, trace_layer_pixels, trace_selection};
+use crate::{CutJob, CutterSettings, PlotterError};
+
+/// Maximum flattened points accepted for one cut job.
+pub const MAX_CUT_POINTS: usize = 500_000;
+
+/// Maximum number of sheets one tiled layout may produce.
+pub const MAX_TILES: usize = 100;
+
+/// Flattening error allowed when smoothing curves, in millimetres.
+pub const CUT_TOLERANCE_MM: f32 = 0.05;
+
+/// Where and how a document is placed on the cutter media.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CutLayout {
+    /// Lower-left job origin on the media, in millimetres.
+    pub origin_x_mm: f32,
+    /// Lower-left job origin on the media, in millimetres.
+    pub origin_y_mm: f32,
+    /// Uniform scale applied to the document geometry.
+    pub scale_percent: f32,
+    /// Mirrors the job around its horizontal centre for cutters that need the
+    /// artwork reversed (for example, cutting on the back of the media).
+    pub mirror_horizontal: bool,
+    /// Usable media width in millimetres.
+    pub media_width_mm: f32,
+    /// Usable media length in millimetres.
+    pub media_height_mm: f32,
+    /// Number of copies placed across the media.
+    pub copies_x: u32,
+    /// Number of copies placed down the media.
+    pub copies_y: u32,
+    /// Space between repeated copies, in millimetres.
+    pub gap_mm: f32,
+    /// Split artwork that is larger than the media into numbered sheets.
+    pub tile_oversized: bool,
+    /// Shared cut band between adjacent sheets, in millimetres.
+    pub tile_overlap_mm: f32,
+    /// Add registration crosses to every tiled sheet.
+    pub registration_marks: bool,
+}
+
+impl Default for CutLayout {
+    fn default() -> Self {
+        Self {
+            origin_x_mm: 0.0,
+            origin_y_mm: 0.0,
+            scale_percent: 100.0,
+            mirror_horizontal: false,
+            media_width_mm: 584.0,
+            media_height_mm: 1_000.0,
+            copies_x: 1,
+            copies_y: 1,
+            gap_mm: 3.0,
+            tile_oversized: true,
+            tile_overlap_mm: 5.0,
+            registration_marks: true,
+        }
+    }
+}
+
+impl CutLayout {
+    /// Fits the media size to the document's physical dimensions, capped to
+    /// the cutter's limits. Origin and scale are left at their defaults.
+    pub fn for_document(doc: &CanvasDoc, profile: CutterProfile) -> Self {
+        let (width, height) = document_size_mm(doc);
+        Self {
+            media_width_mm: width.min(profile.max_media_width_mm),
+            media_height_mm: height.min(profile.max_media_length_mm),
+            ..Self::default()
+        }
+    }
+}
+
+/// One layer's cut suitability and display metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutLayerInfo {
+    /// Stable layer identifier.
+    pub id: LayerId,
+    /// Layer name as shown in the Layers pane.
+    pub name: String,
+    /// Nesting depth inside groups, starting at zero.
+    pub depth: usize,
+    /// Fill or stroke colour, when the path has one.
+    pub color: Option<ColorRgba8>,
+    /// Number of subpaths in the layer.
+    pub path_count: usize,
+    /// Whether the layer and all its parent groups are visible.
+    pub visible: bool,
+    /// Whether the layer is an editable path or imported SVG that can be cut directly.
+    pub cuttable: bool,
+    /// Whether the layer is an imported SVG tree rather than a PhotoBear path.
+    pub is_svg: bool,
+}
+
+/// A validated cut ready for encoding and sending.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutPlan {
+    /// Flattened geometry already placed on the media.
+    pub job: CutJob,
+    /// Bounding width of the cut, in millimetres.
+    pub width_mm: f32,
+    /// Bounding height of the cut, in millimetres.
+    pub height_mm: f32,
+    /// Total travelled cutting distance, in millimetres.
+    pub cut_length_mm: f32,
+    /// Number of flattened polylines.
+    pub path_count: usize,
+    /// Number of source layers that contributed geometry.
+    pub layer_count: usize,
+    /// Flattened geometry in document pixels for the on-canvas cut preview.
+    pub preview_polylines: Vec<Polyline>,
+    /// Imported SVG features that direct cutting could not apply.
+    pub warnings: Vec<String>,
+}
+
+/// One numbered sheet produced by splitting oversized artwork.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutSheet {
+    /// One-based sheet number, in left-to-right then bottom-to-top order.
+    pub index: u32,
+    /// One-based column in the tile grid.
+    pub column: u32,
+    /// One-based row in the tile grid.
+    pub row: u32,
+    /// Flattened geometry translated so this sheet starts at zero.
+    pub job: CutJob,
+    /// Media width for this sheet, in millimetres.
+    pub width_mm: f32,
+    /// Media length for this sheet, in millimetres.
+    pub height_mm: f32,
+    /// Number of paths on this sheet, including registration marks.
+    pub path_count: usize,
+    /// Cutting distance on this sheet, in millimetres.
+    pub cut_length_mm: f32,
+}
+
+impl CutSheet {
+    /// Estimated cutting time for this sheet at its job speed.
+    pub fn estimated_seconds(&self) -> f32 {
+        self.cut_length_mm * f32::from(self.job.passes.max(1))
+            / f32::from(self.job.settings.speed_mm_s.max(1))
+    }
+}
+
+/// A full artwork split into overlapping, numbered media sheets.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TiledCutPlan {
+    /// Number of tile columns.
+    pub columns: u32,
+    /// Number of tile rows.
+    pub rows: u32,
+    /// Shared band between adjacent tiles, in millimetres.
+    pub overlap_mm: f32,
+    /// Overall artwork width before tiling, in millimetres.
+    pub artwork_width_mm: f32,
+    /// Overall artwork height before tiling, in millimetres.
+    pub artwork_height_mm: f32,
+    /// Number of source layers that contributed geometry.
+    pub layer_count: usize,
+    /// Numbered sheets, ordered left-to-right and bottom-to-top.
+    pub sheets: Vec<CutSheet>,
+    /// Full artwork in document pixels for the canvas overlay.
+    pub preview_polylines: Vec<Polyline>,
+    /// Imported SVG features that direct cutting could not apply.
+    pub warnings: Vec<String>,
+}
+
+impl CutPlan {
+    /// Estimated cutting time at the job's speed, excluding acceleration and
+    /// tool-up travel.
+    pub fn estimated_seconds(&self) -> f32 {
+        self.cut_length_mm * f32::from(self.job.passes.max(1))
+            / f32::from(self.job.settings.speed_mm_s.max(1))
+    }
+}
+
+/// Lists vector layers in document order, bottom to top, including hidden
+/// layers and imported SVG layers.
+pub fn cut_layers(doc: &CanvasDoc) -> Vec<CutLayerInfo> {
+    let mut out = Vec::new();
+    collect_layers(&doc.layers, 0, true, &mut out);
+    out
+}
+
+fn collect_layers(
+    layers: &[Layer],
+    depth: usize,
+    parent_visible: bool,
+    out: &mut Vec<CutLayerInfo>,
+) {
+    for layer in layers {
+        let visible = parent_visible && layer.visible;
+        match &layer.kind {
+            LayerKind::Vector(vector) => {
+                let (color, path_count, cuttable, is_svg) = match &vector.content {
+                    VectorContent::Path { path, fill, stroke } => (
+                        path_color(fill, stroke.as_ref()),
+                        path.subpaths.len(),
+                        true,
+                        false,
+                    ),
+                    VectorContent::Svg { .. } => (None, 0, true, true),
+                };
+                out.push(CutLayerInfo {
+                    id: layer.id,
+                    name: layer.name.clone(),
+                    depth,
+                    color,
+                    path_count,
+                    visible,
+                    cuttable,
+                    is_svg,
+                });
+            }
+            LayerKind::Group(group) => {
+                collect_layers(&group.children, depth + 1, visible, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn path_color(fill: &VectorFill, stroke: Option<&editor_core::VectorStroke>) -> Option<ColorRgba8> {
+    if let Some(stroke) = stroke {
+        return Some(stroke.color);
+    }
+    match fill {
+        VectorFill::None => None,
+        VectorFill::Solid(color) => Some(*color),
+        VectorFill::LinearGradient { stops, .. } | VectorFill::RadialGradient { stops, .. } => {
+            stops.first().map(|(_, color)| *color)
+        }
+    }
+}
+
+/// Builds a cut from the selected visible editable path layers.
+///
+/// Layer transforms are applied first, then the document's physical scale and
+/// the user's percentage scale. The finished job is mirrored (when requested),
+/// translated to the lower-left media origin, and flipped vertically because
+/// document Y grows down while cutter Y grows up.
+pub fn build_cut_plan(
+    doc: &CanvasDoc,
+    selected: &[LayerId],
+    layout: CutLayout,
+    settings: CutterSettings,
+) -> Result<CutPlan, PlotterError> {
+    let mm_per_px = validate_layout(doc, layout)?;
+    let scale = layout.scale_percent / 100.0;
+    let doc_to_mm = Affine2D::scale(mm_per_px * scale, mm_per_px * scale);
+    let mut polylines = Vec::new();
+    let mut warnings = Vec::new();
+    let mut layer_count = 0usize;
+
+    for info in cut_layers(doc) {
+        if !selected.contains(&info.id) || !info.visible || !info.cuttable {
+            continue;
+        }
+        let Some(layer) = doc.layer(info.id) else {
+            continue;
+        };
+        let LayerKind::Vector(vector) = &layer.kind else {
+            continue;
+        };
+
+        let transform = then(vector.transform, doc_to_mm);
+        match &vector.content {
+            VectorContent::Path { path, .. } => {
+                let flattened = flatten_path(path, transform, CUT_TOLERANCE_MM);
+                if !flattened.is_empty() {
+                    layer_count += 1;
+                    polylines.extend(flattened);
+                }
+            }
+            VectorContent::Svg { raw_svg, .. } => match svg_cut_geometry(raw_svg) {
+                Ok(geometry) => {
+                    let flattened = flatten_path(&geometry.path, transform, CUT_TOLERANCE_MM);
+                    if !flattened.is_empty() {
+                        layer_count += 1;
+                        polylines.extend(flattened);
+                    }
+                    warnings.extend(geometry.warnings.iter().map(|feature| {
+                        format!("SVG layer \"{}\": {}", info.name, feature.message())
+                    }));
+                }
+                Err(error) => warnings.push(format!(
+                    "SVG layer \"{}\" could not be read and was not cut: {error}",
+                    info.name
+                )),
+            },
+        }
+    }
+
+    finish_plan(
+        polylines,
+        layer_count,
+        layout,
+        settings,
+        mm_per_px * scale,
+        warnings,
+    )
+}
+
+/// Builds a cut from the active raster layer's traced outline.
+///
+/// The trace uses the layer's non-empty bounds and document pixels, including
+/// any raster offset. When `trace_inside_selection` is set, the current
+/// selection clips the trace so only selected artwork is cut. The result then
+/// follows the same scale, mirror, origin, and media validation as vector cuts.
+pub fn build_raster_cut_plan(
+    doc: &CanvasDoc,
+    layer_id: LayerId,
+    trace: RasterTraceSettings,
+    trace_inside_selection: bool,
+    layout: CutLayout,
+    settings: CutterSettings,
+) -> Result<CutPlan, PlotterError> {
+    let mm_per_px = validate_layout(doc, layout)?;
+    let scale = layout.scale_percent / 100.0;
+    let Some(layer) = doc.layer(layer_id) else {
+        return Err(PlotterError::NoRasterLayer);
+    };
+    if !layer.visible {
+        return Err(PlotterError::NoCutLayers);
+    }
+    let doc_to_mm = Affine2D::scale(mm_per_px * scale, mm_per_px * scale);
+    let selection = trace_inside_selection.then_some(&doc.selection);
+    let traced = trace_layer_pixels(layer, trace, selection)?;
+    let polylines = transform_polylines(traced, doc_to_mm);
+    finish_plan(
+        polylines,
+        1,
+        layout,
+        settings,
+        mm_per_px * scale,
+        Vec::new(),
+    )
+}
+
+/// Builds a cut from the current selection's stored boundary.
+pub fn build_selection_cut_plan(
+    doc: &CanvasDoc,
+    layout: CutLayout,
+    settings: CutterSettings,
+) -> Result<CutPlan, PlotterError> {
+    let mm_per_px = validate_layout(doc, layout)?;
+    let scale = layout.scale_percent / 100.0;
+    let doc_to_mm = Affine2D::scale(mm_per_px * scale, mm_per_px * scale);
+    let polylines = transform_polylines(trace_selection(&doc.selection)?, doc_to_mm);
+    finish_plan(
+        polylines,
+        1,
+        layout,
+        settings,
+        mm_per_px * scale,
+        Vec::new(),
+    )
+}
+
+/// Splits already-placed millimetre geometry into overlapping media sheets.
+///
+/// `artwork_width_mm` and `artwork_height_mm` describe the full geometry before
+/// tiling. Every sheet is translated to its own zero point, and registration
+/// crosses are added when `layout.registration_marks` is set. The overlap is
+/// shared by adjacent sheets so the cut edges can be aligned after trimming.
+pub fn tile_cut_plan(
+    polylines: &[Polyline],
+    artwork_width_mm: f32,
+    artwork_height_mm: f32,
+    preview_polylines: Vec<Polyline>,
+    layer_count: usize,
+    layout: CutLayout,
+    settings: CutterSettings,
+) -> Result<TiledCutPlan, PlotterError> {
+    if !artwork_width_mm.is_finite()
+        || !artwork_height_mm.is_finite()
+        || artwork_width_mm < 0.0
+        || artwork_height_mm < 0.0
+        || artwork_width_mm == 0.0 && artwork_height_mm == 0.0
+    {
+        return Err(PlotterError::NoCutLayers);
+    }
+    if !layout.media_width_mm.is_finite()
+        || !layout.media_height_mm.is_finite()
+        || layout.media_width_mm <= 0.0
+        || layout.media_height_mm <= 0.0
+    {
+        return Err(PlotterError::InvalidMedia);
+    }
+    if !layout.origin_x_mm.is_finite()
+        || !layout.origin_y_mm.is_finite()
+        || layout.origin_x_mm < 0.0
+        || layout.origin_y_mm < 0.0
+    {
+        return Err(PlotterError::InvalidOrigin);
+    }
+    if !layout.tile_overlap_mm.is_finite()
+        || layout.tile_overlap_mm < 0.0
+        || layout.tile_overlap_mm >= layout.media_width_mm
+        || layout.tile_overlap_mm >= layout.media_height_mm
+    {
+        return Err(PlotterError::InvalidOverlap);
+    }
+    let step_x = layout.media_width_mm - layout.tile_overlap_mm;
+    let step_y = layout.media_height_mm - layout.tile_overlap_mm;
+    if !step_x.is_finite() || !step_y.is_finite() || step_x <= 0.0 || step_y <= 0.0 {
+        return Err(PlotterError::InvalidOverlap);
+    }
+    let columns = tile_count(artwork_width_mm, layout.media_width_mm, step_x);
+    let rows = tile_count(artwork_height_mm, layout.media_height_mm, step_y);
+    let count = (columns as usize).saturating_mul(rows as usize);
+    if count > MAX_TILES {
+        return Err(PlotterError::TooManyTiles {
+            count,
+            max: MAX_TILES,
+        });
+    }
+
+    let mut sheets = Vec::with_capacity(count);
+    for row in 0..rows {
+        for column in 0..columns {
+            let start_x = column as f32 * step_x;
+            let start_y = row as f32 * step_y;
+            let rect = ClipRect {
+                min_x: start_x,
+                min_y: start_y,
+                max_x: start_x + layout.media_width_mm,
+                max_y: start_y + layout.media_height_mm,
+            };
+            let mut sheet_polylines = Vec::new();
+            for polyline in polylines {
+                for mut clipped in clip_polyline_to_rect(polyline, rect) {
+                    let mut max_x = 0.0f32;
+                    let mut max_y = 0.0f32;
+                    for point in &mut clipped.points {
+                        point.x = point.x - start_x + layout.origin_x_mm;
+                        point.y = point.y - start_y + layout.origin_y_mm;
+                        max_x = max_x.max(point.x);
+                        max_y = max_y.max(point.y);
+                    }
+                    if max_x > layout.media_width_mm + 1.0e-4
+                        || max_y > layout.media_height_mm + 1.0e-4
+                    {
+                        return Err(PlotterError::DoesNotFitMedia {
+                            width_mm: max_x.ceil() as u32,
+                            height_mm: max_y.ceil() as u32,
+                            media_width_mm: layout.media_width_mm.floor() as u32,
+                            media_height_mm: layout.media_height_mm.floor() as u32,
+                        });
+                    }
+                    if clipped.points.len() >= 2 {
+                        sheet_polylines.push(clipped);
+                    }
+                }
+            }
+            if sheet_polylines.is_empty() {
+                continue;
+            }
+            if layout.registration_marks {
+                add_registration_marks(
+                    &mut sheet_polylines,
+                    layout.media_width_mm,
+                    layout.media_height_mm,
+                    layout.tile_overlap_mm,
+                );
+            }
+            let cut_length_mm = sheet_polylines.iter().map(polyline_length).sum();
+            let path_count = sheet_polylines.len();
+            sheets.push(CutSheet {
+                index: sheets.len() as u32 + 1,
+                column: column + 1,
+                row: row + 1,
+                job: CutJob::new(sheet_polylines, settings),
+                width_mm: layout.media_width_mm,
+                height_mm: layout.media_height_mm,
+                path_count,
+                cut_length_mm,
+            });
+        }
+    }
+    if sheets.is_empty() {
+        return Err(PlotterError::NoCutLayers);
+    }
+
+    Ok(TiledCutPlan {
+        columns,
+        rows,
+        overlap_mm: layout.tile_overlap_mm,
+        artwork_width_mm,
+        artwork_height_mm,
+        layer_count,
+        sheets,
+        preview_polylines,
+        warnings: Vec::new(),
+    })
+}
+
+fn tile_count(length_mm: f32, tile_mm: f32, step_mm: f32) -> u32 {
+    if length_mm <= tile_mm + 1.0e-4 {
+        1
+    } else {
+        (((length_mm - tile_mm) / step_mm).ceil() as u32).saturating_add(1)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClipRect {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+}
+
+impl ClipRect {
+    fn contains(self, point: Point) -> bool {
+        point.x >= self.min_x
+            && point.x <= self.max_x
+            && point.y >= self.min_y
+            && point.y <= self.max_y
+    }
+}
+
+fn clip_polyline_to_rect(polyline: &Polyline, rect: ClipRect) -> Vec<Polyline> {
+    if polyline.points.len() < 2 {
+        return Vec::new();
+    }
+    if polyline.points.iter().all(|point| rect.contains(*point)) {
+        return vec![polyline.clone()];
+    }
+
+    let mut out = Vec::new();
+    let mut run: Vec<Point> = Vec::new();
+    let segment_count = if polyline.closed {
+        polyline.points.len()
+    } else {
+        polyline.points.len() - 1
+    };
+    for index in 0..segment_count {
+        let a = polyline.points[index];
+        let b = polyline.points[(index + 1) % polyline.points.len()];
+        let Some((start, end)) = clip_segment(a, b, rect) else {
+            flush_run(&mut run, &mut out);
+            continue;
+        };
+        if distance(start, end) < 1.0e-5 {
+            continue;
+        }
+        if let Some(last) = run.last().copied()
+            && distance(last, start) > 1.0e-4
+        {
+            flush_run(&mut run, &mut out);
+        }
+        if run.is_empty() {
+            run.push(start);
+        }
+        if distance(*run.last().expect("run has a start"), end) > 1.0e-5 {
+            run.push(end);
+        }
+        if !rect.contains(b) {
+            flush_run(&mut run, &mut out);
+        }
+    }
+    flush_run(&mut run, &mut out);
+    out
+}
+
+fn flush_run(run: &mut Vec<Point>, out: &mut Vec<Polyline>) {
+    if run.len() >= 2 {
+        out.push(Polyline {
+            points: std::mem::take(run),
+            closed: false,
+        });
+    } else {
+        run.clear();
+    }
+}
+
+fn clip_segment(a: Point, b: Point, rect: ClipRect) -> Option<(Point, Point)> {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for (p, q) in [
+        (-dx, a.x - rect.min_x),
+        (dx, rect.max_x - a.x),
+        (-dy, a.y - rect.min_y),
+        (dy, rect.max_y - a.y),
+    ] {
+        if p.abs() < 1.0e-6 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let ratio = q / p;
+            if p < 0.0 {
+                if ratio > t1 {
+                    return None;
+                }
+                t0 = t0.max(ratio);
+            } else {
+                if ratio < t0 {
+                    return None;
+                }
+                t1 = t1.min(ratio);
+            }
+        }
+    }
+    if t0 > t1 {
+        return None;
+    }
+    Some((
+        Point::new(a.x + dx * t0, a.y + dy * t0),
+        Point::new(a.x + dx * t1, a.y + dy * t1),
+    ))
+}
+
+fn add_registration_marks(
+    polylines: &mut Vec<Polyline>,
+    width_mm: f32,
+    height_mm: f32,
+    overlap_mm: f32,
+) {
+    let inset = (overlap_mm + 2.0).max(2.0);
+    let x0 = inset.min(width_mm * 0.25);
+    let y0 = inset.min(height_mm * 0.25);
+    let x1 = (width_mm - x0).max(x0);
+    let y1 = (height_mm - y0).max(y0);
+    let arm = (x0.min(y0) * 0.4).clamp(0.5, 3.0);
+    for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+        polylines.push(Polyline {
+            points: vec![Point::new(x - arm, y), Point::new(x + arm, y)],
+            closed: false,
+        });
+        polylines.push(Polyline {
+            points: vec![Point::new(x, y - arm), Point::new(x, y + arm)],
+            closed: false,
+        });
+    }
+}
+
+fn validate_layout(doc: &CanvasDoc, layout: CutLayout) -> Result<f32, PlotterError> {
+    if !doc.dpi.is_finite() || doc.dpi <= 0.0 {
+        return Err(PlotterError::InvalidDpi);
+    }
+    let scale = layout.scale_percent / 100.0;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(PlotterError::InvalidScale);
+    }
+    if !layout.media_width_mm.is_finite()
+        || !layout.media_height_mm.is_finite()
+        || layout.media_width_mm <= 0.0
+        || layout.media_height_mm <= 0.0
+    {
+        return Err(PlotterError::InvalidMedia);
+    }
+    if !layout.origin_x_mm.is_finite()
+        || !layout.origin_y_mm.is_finite()
+        || layout.origin_x_mm < 0.0
+        || layout.origin_y_mm < 0.0
+    {
+        return Err(PlotterError::InvalidOrigin);
+    }
+    if !(1..=50).contains(&layout.copies_x) || !(1..=50).contains(&layout.copies_y) {
+        return Err(PlotterError::InvalidCopies);
+    }
+    if !layout.gap_mm.is_finite() || layout.gap_mm < 0.0 {
+        return Err(PlotterError::InvalidGap);
+    }
+    Ok(25.4 / doc.dpi)
+}
+
+fn transform_polylines(mut polylines: Vec<Polyline>, transform: Affine2D) -> Vec<Polyline> {
+    for polyline in &mut polylines {
+        for point in &mut polyline.points {
+            let transformed = transform.transform_point([point.x, point.y]);
+            *point = Point::new(transformed[0], transformed[1]);
+        }
+    }
+    polylines
+}
+
+fn no_cut_layers(warnings: Vec<String>) -> PlotterError {
+    if warnings.is_empty() {
+        PlotterError::NoCutLayers
+    } else {
+        PlotterError::NoCutGeometry { warnings }
+    }
+}
+
+fn finish_plan(
+    mut polylines: Vec<Polyline>,
+    layer_count: usize,
+    layout: CutLayout,
+    settings: CutterSettings,
+    doc_scale: f32,
+    warnings: Vec<String>,
+) -> Result<CutPlan, PlotterError> {
+    let point_count: usize = polylines.iter().map(|polyline| polyline.points.len()).sum();
+    let copies = layout.copies_x as usize * layout.copies_y as usize;
+    let repeated_points = point_count.saturating_mul(copies);
+    if repeated_points > MAX_CUT_POINTS {
+        return Err(PlotterError::TooManyPoints {
+            count: repeated_points,
+            max: MAX_CUT_POINTS,
+        });
+    }
+    if polylines.is_empty() {
+        return Err(no_cut_layers(warnings));
+    }
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for polyline in &polylines {
+        for point in &polyline.points {
+            min_x = min_x.min(point.x);
+            min_y = min_y.min(point.y);
+            max_x = max_x.max(point.x);
+            max_y = max_y.max(point.y);
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return Err(PlotterError::NonFiniteCoordinate);
+    }
+
+    let art_width_mm = max_x - min_x;
+    let art_height_mm = max_y - min_y;
+    if art_width_mm == 0.0 && art_height_mm == 0.0 {
+        return Err(no_cut_layers(warnings));
+    }
+    let width_mm = art_width_mm * layout.copies_x as f32
+        + layout.gap_mm * (layout.copies_x.saturating_sub(1)) as f32;
+    let height_mm = art_height_mm * layout.copies_y as f32
+        + layout.gap_mm * (layout.copies_y.saturating_sub(1)) as f32;
+    let right = layout.origin_x_mm + width_mm;
+    let top = layout.origin_y_mm + height_mm;
+    if right > layout.media_width_mm || top > layout.media_height_mm {
+        return Err(PlotterError::DoesNotFitMedia {
+            width_mm: right.ceil() as u32,
+            height_mm: top.ceil() as u32,
+            media_width_mm: layout.media_width_mm.floor() as u32,
+            media_height_mm: layout.media_height_mm.floor() as u32,
+        });
+    }
+
+    let preview_polylines = preview_polylines(&polylines, doc_scale);
+    let path_count = polylines.len() * copies;
+    let mirror_sum = if layout.mirror_horizontal {
+        min_x + max_x
+    } else {
+        0.0
+    };
+    let mut base_length_mm = 0.0f32;
+    for polyline in &mut polylines {
+        for point in &mut polyline.points {
+            if layout.mirror_horizontal {
+                point.x = mirror_sum - point.x;
+            }
+            point.x = layout.origin_x_mm + (point.x - min_x);
+            point.y = layout.origin_y_mm + (max_y - point.y);
+        }
+        base_length_mm += polyline_length(polyline);
+    }
+
+    let mut repeated = Vec::with_capacity(path_count);
+    for copy_y in 0..layout.copies_y {
+        for copy_x in 0..layout.copies_x {
+            let dx = copy_x as f32 * (art_width_mm + layout.gap_mm);
+            let dy = copy_y as f32 * (art_height_mm + layout.gap_mm);
+            for polyline in &polylines {
+                let mut copy = polyline.clone();
+                for point in &mut copy.points {
+                    point.x += dx;
+                    point.y += dy;
+                }
+                repeated.push(copy);
+            }
+        }
+    }
+
+    Ok(CutPlan {
+        job: CutJob::new(repeated, settings),
+        width_mm,
+        height_mm,
+        cut_length_mm: base_length_mm * copies as f32,
+        path_count,
+        layer_count,
+        preview_polylines,
+        warnings,
+    })
+}
+
+fn preview_polylines(polylines: &[Polyline], doc_scale: f32) -> Vec<Polyline> {
+    let inv = 1.0 / doc_scale;
+    polylines
+        .iter()
+        .map(|polyline| Polyline {
+            points: polyline
+                .points
+                .iter()
+                .map(|point| Point::new(point.x * inv, point.y * inv))
+                .collect(),
+            closed: polyline.closed,
+        })
+        .collect()
+}
+
+fn polyline_length(polyline: &Polyline) -> f32 {
+    let mut length = 0.0;
+    for pair in polyline.points.windows(2) {
+        length += distance(pair[0], pair[1]);
+    }
+    if polyline.closed
+        && let (Some(first), Some(last)) = (polyline.points.first(), polyline.points.last())
+    {
+        length += distance(*last, *first);
+    }
+    length
+}
+
+fn distance(a: Point, b: Point) -> f32 {
+    ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt()
+}
+
+/// Returns `b` applied after `a`.
+fn then(a: Affine2D, b: Affine2D) -> Affine2D {
+    Affine2D {
+        sx: b.sx * a.sx + b.kx * a.ky,
+        ky: b.ky * a.sx + b.sy * a.ky,
+        kx: b.sx * a.kx + b.kx * a.sy,
+        sy: b.ky * a.kx + b.sy * a.sy,
+        tx: b.sx * a.tx + b.kx * a.ty + b.tx,
+        ty: b.ky * a.tx + b.sy * a.ty + b.ty,
+    }
+}
+
+fn document_size_mm(doc: &CanvasDoc) -> (f32, f32) {
+    if !doc.dpi.is_finite() || doc.dpi <= 0.0 {
+        return (1.0, 1.0);
+    }
+    let mm_per_px = 25.4 / doc.dpi;
+    (
+        (doc.width as f32 * mm_per_px).max(1.0),
+        (doc.height as f32 * mm_per_px).max(1.0),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RasterTraceSettings;
+    use editor_core::{AnchorPoint, MarqueeMode, PixelRect, SelectionOp, VectorPath};
+
+    fn path_doc(width: u32, height: u32) -> CanvasDoc {
+        let mut doc = CanvasDoc::new_blank("Cut test", width, height, None);
+        doc.dpi = 25.4;
+        doc
+    }
+
+    fn add_square(
+        doc: &mut CanvasDoc,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: ColorRgba8,
+    ) -> LayerId {
+        doc.add_vector_layer(
+            "Square",
+            VectorContent::Path {
+                path: VectorPath::rectangle(x, y, w, h, 0.0),
+                fill: VectorFill::Solid(color),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        )
+    }
+
+    #[test]
+    fn path_layers_are_listed_with_colors_and_path_counts() {
+        let mut doc = path_doc(100, 100);
+        let id = add_square(
+            &mut doc,
+            0.0,
+            0.0,
+            10.0,
+            5.0,
+            ColorRgba8::from_rgba(20, 40, 60, 255),
+        );
+
+        let layers = cut_layers(&doc);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].id, id);
+        assert_eq!(layers[0].path_count, 1);
+        assert_eq!(
+            layers[0].color,
+            Some(ColorRgba8::from_rgba(20, 40, 60, 255))
+        );
+        assert!(layers[0].cuttable);
+    }
+
+    #[test]
+    fn dpi_conversion_places_the_job_at_the_media_origin() {
+        let mut doc = path_doc(100, 100);
+        let id = add_square(&mut doc, 10.0, 10.0, 20.0, 10.0, ColorRgba8::BLACK);
+
+        let plan = build_cut_plan(
+            &doc,
+            &[id],
+            CutLayout::default(),
+            CutterSettings::new(80, 100),
+        )
+        .expect("plan should build");
+
+        assert!((plan.width_mm - 20.0).abs() < 1e-4);
+        assert!((plan.height_mm - 10.0).abs() < 1e-4);
+        assert_eq!(plan.path_count, 1);
+        assert_eq!(plan.layer_count, 1);
+        let points = &plan.job.polylines[0].points;
+        assert!((points[0].x - 0.0).abs() < 1e-4);
+        assert!((points[0].y - 10.0).abs() < 1e-4);
+        assert!((points[1].x - 20.0).abs() < 1e-4);
+        assert!((points[1].y - 10.0).abs() < 1e-4);
+        assert!((plan.cut_length_mm - 60.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mirror_reverses_the_job_horizontally() {
+        let mut doc = path_doc(100, 100);
+        let id = doc.add_vector_layer(
+            "Line",
+            VectorContent::Path {
+                path: VectorPath::line([0.0, 0.0], [10.0, 0.0]),
+                fill: VectorFill::None,
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let layout = CutLayout {
+            mirror_horizontal: true,
+            ..CutLayout::default()
+        };
+
+        let plan = build_cut_plan(&doc, &[id], layout, CutterSettings::new(80, 100))
+            .expect("plan should build");
+        let points = &plan.job.polylines[0].points;
+        assert!((points[0].x - 10.0).abs() < 1e-4);
+        assert!((points[1].x - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn selected_layers_limit_the_job() {
+        let mut doc = path_doc(100, 100);
+        let first = add_square(&mut doc, 0.0, 0.0, 10.0, 10.0, ColorRgba8::BLACK);
+        add_square(&mut doc, 20.0, 20.0, 10.0, 10.0, ColorRgba8::WHITE);
+
+        let plan = build_cut_plan(
+            &doc,
+            &[first],
+            CutLayout::default(),
+            CutterSettings::new(80, 100),
+        )
+        .expect("plan should build");
+        assert_eq!(plan.layer_count, 1);
+        assert!((plan.width_mm - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hidden_layers_are_not_cut() {
+        let mut doc = path_doc(100, 100);
+        let id = add_square(&mut doc, 0.0, 0.0, 10.0, 10.0, ColorRgba8::BLACK);
+        doc.layer_mut(id).expect("layer").visible = false;
+
+        let error = build_cut_plan(
+            &doc,
+            &[id],
+            CutLayout::default(),
+            CutterSettings::new(80, 100),
+        )
+        .expect_err("hidden layer should not cut");
+        assert_eq!(error, PlotterError::NoCutLayers);
+    }
+
+    #[test]
+    fn a_job_larger_than_the_media_is_rejected() {
+        let mut doc = path_doc(100, 100);
+        let id = add_square(&mut doc, 0.0, 0.0, 80.0, 10.0, ColorRgba8::BLACK);
+        let layout = CutLayout {
+            media_width_mm: 20.0,
+            ..CutLayout::default()
+        };
+
+        let error = build_cut_plan(&doc, &[id], layout, CutterSettings::new(80, 100))
+            .expect_err("oversized job should fail");
+        assert!(matches!(error, PlotterError::DoesNotFitMedia { .. }));
+    }
+
+    #[test]
+    fn transform_composition_applies_the_first_transform_first() {
+        let transform = then(Affine2D::scale(2.0, 2.0), Affine2D::scale(0.5, 0.5));
+        assert_eq!(transform.transform_point([3.0, 4.0]), [3.0, 4.0]);
+    }
+
+    #[test]
+    fn curve_points_use_the_layer_transform_and_scale() {
+        let mut doc = path_doc(100, 100);
+        let path = VectorPath {
+            subpaths: vec![editor_core::VectorSubpath {
+                points: vec![
+                    AnchorPoint::smooth([0.0, 0.0], [0.0, 0.0], [0.0, 10.0]),
+                    AnchorPoint::smooth([10.0, 0.0], [10.0, 10.0], [10.0, 0.0]),
+                ],
+                closed: false,
+            }],
+        };
+        let id = doc.add_vector_layer(
+            "Curve",
+            VectorContent::Path {
+                path,
+                fill: VectorFill::None,
+                stroke: None,
+            },
+            Affine2D::translate(5.0, 5.0),
+        );
+        let layout = CutLayout {
+            scale_percent: 200.0,
+            ..CutLayout::default()
+        };
+
+        let plan = build_cut_plan(&doc, &[id], layout, CutterSettings::new(80, 100))
+            .expect("plan should build");
+        assert!((plan.width_mm - 20.0).abs() < 1e-4);
+        assert!(plan.job.polylines[0].points.len() > 2);
+    }
+
+    #[test]
+    fn raster_trace_builds_a_plan_from_the_active_layer() {
+        let mut doc = path_doc(40, 40);
+        let id = doc.add_raster_layer("Artwork");
+        let raster = doc
+            .layer_mut(id)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("raster layer");
+        for y in 2..4 {
+            for x in 2..4 {
+                raster.tiles.set_pixel(x, y, ColorRgba8::BLACK);
+            }
+        }
+
+        let plan = build_raster_cut_plan(
+            &doc,
+            id,
+            RasterTraceSettings::default(),
+            false,
+            CutLayout::default(),
+            CutterSettings::new(80, 100),
+        )
+        .expect("raster trace should build");
+
+        assert_eq!(plan.path_count, 1);
+        assert_eq!(plan.layer_count, 1);
+        assert!((plan.width_mm - 2.0).abs() < 1e-4);
+        assert!((plan.height_mm - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn selection_outline_builds_a_plan() {
+        let mut doc = path_doc(40, 40);
+        doc.apply_marquee(
+            MarqueeMode::Rectangular,
+            PixelRect::new(5, 6, 10, 8),
+            SelectionOp::Replace,
+        );
+
+        let plan =
+            build_selection_cut_plan(&doc, CutLayout::default(), CutterSettings::new(80, 100))
+                .expect("selection should build");
+
+        assert_eq!(plan.path_count, 1);
+        assert_eq!(plan.layer_count, 1);
+        assert!((plan.width_mm - 10.0).abs() < 1e-4);
+        assert!((plan.height_mm - 8.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn imported_svg_layers_are_listed_and_cut_directly() {
+        let mut doc = path_doc(100, 100);
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+            <g transform="translate(5 5)">
+                <path d="M0 0 H20 V20 H0 Z M5 5 H15 V15 H5 Z" fill="#000"/>
+            </g>
+        </svg>"##;
+        let id = doc.add_vector_layer(
+            "Logo",
+            VectorContent::Svg {
+                raw_svg: svg.to_string(),
+                intrinsic_size: [100.0, 100.0],
+            },
+            Affine2D::IDENTITY,
+        );
+
+        let layers = cut_layers(&doc);
+        assert_eq!(layers.len(), 1);
+        assert!(layers[0].cuttable);
+        assert!(layers[0].is_svg);
+
+        let plan = build_cut_plan(
+            &doc,
+            &[id],
+            CutLayout::default(),
+            CutterSettings::new(80, 100),
+        )
+        .expect("SVG layer should cut");
+
+        assert_eq!(plan.layer_count, 1);
+        assert_eq!(plan.path_count, 2, "outer contour and hole should both cut");
+        assert!((plan.width_mm - 20.0).abs() < 1e-4);
+        assert!((plan.height_mm - 20.0).abs() < 1e-4);
+        assert!(plan.warnings.is_empty());
+        let min_x = |polyline: &Polyline| {
+            polyline
+                .points
+                .iter()
+                .map(|point| point.x)
+                .fold(f32::INFINITY, f32::min)
+        };
+        assert!((min_x(&plan.job.polylines[0]) - 0.0).abs() < 1e-4);
+        assert!(
+            (min_x(&plan.job.polylines[1]) - 5.0).abs() < 1e-4,
+            "hole offset from the group transform was not preserved"
+        );
+    }
+
+    #[test]
+    fn svg_clip_paths_warn_without_dropping_geometry() {
+        let mut doc = path_doc(100, 100);
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+            <defs><clipPath id="clip"><rect width="5" height="5"/></clipPath></defs>
+            <g clip-path="url(#clip)">
+                <path d="M0 0 H20 V20 H0 Z" fill="#000"/>
+            </g>
+        </svg>"##;
+        let id = doc.add_vector_layer(
+            "Logo",
+            VectorContent::Svg {
+                raw_svg: svg.to_string(),
+                intrinsic_size: [100.0, 100.0],
+            },
+            Affine2D::IDENTITY,
+        );
+
+        let plan = build_cut_plan(
+            &doc,
+            &[id],
+            CutLayout::default(),
+            CutterSettings::new(80, 100),
+        )
+        .expect("SVG layer should cut");
+
+        assert!((plan.width_mm - 20.0).abs() < 1e-4);
+        assert_eq!(plan.warnings.len(), 1);
+        assert!(plan.warnings[0].contains("clip paths are ignored"));
+    }
+
+    #[test]
+    fn svg_without_cut_geometry_keeps_its_warnings_in_the_error() {
+        let mut doc = path_doc(100, 100);
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <text x="10" y="20">Outline me</text>
+        </svg>"##;
+        let id = doc.add_vector_layer(
+            "Text logo",
+            VectorContent::Svg {
+                raw_svg: svg.to_string(),
+                intrinsic_size: [100.0, 100.0],
+            },
+            Affine2D::IDENTITY,
+        );
+
+        let error = build_cut_plan(
+            &doc,
+            &[id],
+            CutLayout::default(),
+            CutterSettings::new(80, 100),
+        )
+        .expect_err("text-only SVG should not produce a cut");
+
+        match error {
+            PlotterError::NoCutGeometry { warnings } => {
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|warning| warning.contains("text is not cut")),
+                    "missing text warning: {warnings:?}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copies_repeat_the_job_and_include_the_gap() {
+        let mut doc = path_doc(100, 100);
+        let id = add_square(&mut doc, 0.0, 0.0, 10.0, 10.0, ColorRgba8::BLACK);
+        let layout = CutLayout {
+            copies_x: 2,
+            copies_y: 2,
+            gap_mm: 5.0,
+            ..CutLayout::default()
+        };
+
+        let plan = build_cut_plan(&doc, &[id], layout, CutterSettings::new(80, 100))
+            .expect("copies should build");
+
+        assert_eq!(plan.path_count, 4);
+        assert_eq!(plan.job.polylines.len(), 4);
+        assert!((plan.width_mm - 25.0).abs() < 1e-4);
+        assert!((plan.height_mm - 25.0).abs() < 1e-4);
+        assert!((plan.cut_length_mm - 160.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn copies_that_do_not_fit_are_rejected() {
+        let mut doc = path_doc(100, 100);
+        let id = add_square(&mut doc, 0.0, 0.0, 10.0, 10.0, ColorRgba8::BLACK);
+        let layout = CutLayout {
+            copies_x: 2,
+            gap_mm: 5.0,
+            media_width_mm: 20.0,
+            ..CutLayout::default()
+        };
+
+        let error = build_cut_plan(&doc, &[id], layout, CutterSettings::new(80, 100))
+            .expect_err("copies should not fit");
+        assert!(matches!(error, PlotterError::DoesNotFitMedia { .. }));
+    }
+
+    #[test]
+    fn preview_paths_remain_in_document_coordinates() {
+        let mut doc = path_doc(100, 100);
+        let id = add_square(&mut doc, 10.0, 10.0, 20.0, 10.0, ColorRgba8::BLACK);
+        let layout = CutLayout {
+            scale_percent: 200.0,
+            origin_x_mm: 5.0,
+            origin_y_mm: 7.0,
+            mirror_horizontal: true,
+            ..CutLayout::default()
+        };
+
+        let plan = build_cut_plan(&doc, &[id], layout, CutterSettings::new(80, 100))
+            .expect("plan should build");
+        let points: Vec<Point> = plan
+            .preview_polylines
+            .iter()
+            .flat_map(|polyline| polyline.points.iter().copied())
+            .collect();
+        let min_x = points.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let max_x = points.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+        let min_y = points.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        let max_y = points.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+
+        assert!((min_x - 10.0).abs() < 1e-4);
+        assert!((max_x - 30.0).abs() < 1e-4);
+        assert!((min_y - 10.0).abs() < 1e-4);
+        assert!((max_y - 20.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn tiling_splits_artwork_into_numbered_overlapping_sheets() {
+        let diagonal = Polyline {
+            points: vec![
+                Point::new(0.0, 0.0),
+                Point::new(20.0, 20.0),
+                Point::new(0.0, 20.0),
+            ],
+            closed: false,
+        };
+        let cross = Polyline {
+            points: vec![Point::new(0.0, 20.0), Point::new(20.0, 0.0)],
+            closed: false,
+        };
+        let layout = CutLayout {
+            media_width_mm: 10.0,
+            media_height_mm: 10.0,
+            tile_overlap_mm: 2.0,
+            registration_marks: false,
+            ..CutLayout::default()
+        };
+
+        let tiled = tile_cut_plan(
+            &[diagonal, cross],
+            20.0,
+            20.0,
+            Vec::new(),
+            1,
+            layout,
+            CutterSettings::new(80, 100),
+        )
+        .expect("tiled plan");
+
+        assert_eq!(tiled.columns, 3);
+        assert_eq!(tiled.rows, 3);
+        assert_eq!(tiled.overlap_mm, 2.0);
+        assert_eq!(tiled.sheets.len(), 9);
+        assert_eq!(tiled.sheets[0].index, 1);
+        assert_eq!(tiled.sheets[8].index, 9);
+        assert_eq!(tiled.sheets[1].column, 2);
+        assert_eq!(tiled.sheets[3].row, 2);
+        let first_max_x = tiled.sheets[0]
+            .job
+            .polylines
+            .iter()
+            .flat_map(|path| path.points.iter())
+            .map(|point| point.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(first_max_x <= 10.0 + 1e-4);
+        let second_min_x = tiled.sheets[1]
+            .job
+            .polylines
+            .iter()
+            .flat_map(|path| path.points.iter())
+            .map(|point| point.x)
+            .fold(f32::INFINITY, f32::min);
+        assert!(second_min_x >= -1e-4);
+        assert!(second_min_x < 1.0);
+    }
+
+    #[test]
+    fn tiled_sheets_honor_the_layout_origin() {
+        let path = Polyline {
+            points: vec![Point::new(0.0, 0.0), Point::new(5.0, 5.0)],
+            closed: false,
+        };
+        let layout = CutLayout {
+            media_width_mm: 10.0,
+            media_height_mm: 10.0,
+            tile_overlap_mm: 0.0,
+            registration_marks: false,
+            origin_x_mm: 2.0,
+            origin_y_mm: 3.0,
+            ..CutLayout::default()
+        };
+
+        let tiled = tile_cut_plan(
+            &[path],
+            5.0,
+            5.0,
+            Vec::new(),
+            1,
+            layout,
+            CutterSettings::new(80, 100),
+        )
+        .expect("tiled plan");
+
+        assert_eq!(tiled.sheets.len(), 1);
+        assert_eq!(
+            tiled.sheets[0].job.polylines[0].points[0],
+            Point::new(2.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn a_tiled_origin_that_pushes_geometry_off_the_sheet_is_rejected() {
+        let path = Polyline {
+            points: vec![Point::new(0.0, 0.0), Point::new(10.0, 10.0)],
+            closed: false,
+        };
+        let layout = CutLayout {
+            media_width_mm: 10.0,
+            media_height_mm: 10.0,
+            tile_overlap_mm: 0.0,
+            registration_marks: false,
+            origin_x_mm: 1.0,
+            ..CutLayout::default()
+        };
+
+        let error = tile_cut_plan(
+            &[path],
+            10.0,
+            10.0,
+            Vec::new(),
+            1,
+            layout,
+            CutterSettings::new(80, 100),
+        )
+        .expect_err("tile should not fit after the origin shift");
+
+        assert!(matches!(error, PlotterError::DoesNotFitMedia { .. }));
+    }
+
+    #[test]
+    fn tiled_sheets_get_registration_crosses() {
+        let first = Polyline {
+            points: vec![Point::new(0.0, 0.0), Point::new(12.0, 12.0)],
+            closed: false,
+        };
+        let second = Polyline {
+            points: vec![Point::new(0.0, 12.0), Point::new(12.0, 0.0)],
+            closed: false,
+        };
+        let layout = CutLayout {
+            media_width_mm: 10.0,
+            media_height_mm: 10.0,
+            tile_overlap_mm: 0.0,
+            registration_marks: true,
+            ..CutLayout::default()
+        };
+
+        let tiled = tile_cut_plan(
+            &[first, second],
+            12.0,
+            12.0,
+            Vec::new(),
+            1,
+            layout,
+            CutterSettings::new(80, 100),
+        )
+        .expect("tiled plan");
+
+        assert_eq!(tiled.sheets.len(), 4);
+        let counts: Vec<usize> = tiled.sheets.iter().map(|sheet| sheet.path_count).collect();
+        for sheet in &tiled.sheets {
+            assert!(
+                sheet.path_count >= 9,
+                "registration marks are missing: {counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiling_skips_grid_cells_without_geometry() {
+        let outline = Polyline {
+            points: vec![
+                Point::new(0.0, 0.0),
+                Point::new(20.0, 0.0),
+                Point::new(20.0, 20.0),
+                Point::new(0.0, 20.0),
+            ],
+            closed: true,
+        };
+        let layout = CutLayout {
+            media_width_mm: 10.0,
+            media_height_mm: 10.0,
+            tile_overlap_mm: 2.0,
+            registration_marks: true,
+            ..CutLayout::default()
+        };
+
+        let tiled = tile_cut_plan(
+            std::slice::from_ref(&outline),
+            20.0,
+            20.0,
+            Vec::new(),
+            1,
+            layout,
+            CutterSettings::new(80, 100),
+        )
+        .expect("tiled plan should build");
+
+        assert_eq!(tiled.sheets.len(), 8);
+        assert!(
+            tiled
+                .sheets
+                .iter()
+                .all(|sheet| sheet.column != 2 || sheet.row != 2)
+        );
+    }
+}

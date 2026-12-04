@@ -1,6 +1,6 @@
 [package]
 name = "cutbear-cli"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 
@@ -10,5 +10,5 @@ path = "src/main.rs"
 
 [dependencies]
 cutbear-core = { path = "../cutbear-core" }
-editor-core = { path = "../../crates/editor-core" }
-editor-plotter = { path = "../../crates/editor-plotter" }
+cutbear-plotter = { path = "../cutbear-plotter" }
+editor-core.workspace = true

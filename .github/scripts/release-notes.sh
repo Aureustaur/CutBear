@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+tag="${1:?usage: release-notes.sh TAG ARTIFACTS_DIR OUTPUT_FILE}"
+artifacts="${2:?usage: release-notes.sh TAG ARTIFACTS_DIR OUTPUT_FILE}"
+output="${3:?usage: release-notes.sh TAG ARTIFACTS_DIR OUTPUT_FILE}"
+repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
+version="${tag#v}"
+
+changes="$(mktemp)"
+asset_table="$(mktemp)"
+cleanup() {
+  rm -f "$changes" "$asset_table"
+}
+trap cleanup EXIT
+
+if [ ! -f CHANGELOG.md ]; then
+  echo "CHANGELOG.md is required to generate release notes." >&2
+  exit 1
+fi
+if [ ! -d "$artifacts" ]; then
+  echo "Artifact directory not found: $artifacts" >&2
+  exit 1
+fi
+
+awk -v heading="## [${version}]" '
+  index($0, heading) == 1 { found = 1; next }
+  found && /^## / { exit }
+  found { print }
+' CHANGELOG.md | awk 'NF { started = 1 } started' > "$changes"
+
+if [ ! -s "$changes" ]; then
+  echo "CHANGELOG.md has no section for ${tag}." >&2
+  exit 1
+fi
+if ! grep -q '^### ' "$changes"; then
+  echo "CHANGELOG.md section for ${tag} has no categorized changes." >&2
+  exit 1
+fi
+
+total="$(awk '
+  /^### / { in_section = 1; next }
+  in_section && /^- / { count++ }
+  END { print count + 0 }
+' "$changes")"
+if [ "$total" -eq 0 ]; then
+  echo "CHANGELOG.md section for ${tag} has no change entries." >&2
+  exit 1
+fi
+
+lead="$(awk '
+  /^### / { in_section = 1; next }
+  in_section && /^- / { sub(/^- /, ""); print; exit }
+' "$changes")"
+lead="${lead%%.*}"
+summary="This release contains ${total} categorized changes."
+if [ -n "$lead" ]; then
+  summary="${summary} Release highlight: ${lead}."
+fi
+
+checksum_files="$(find "$artifacts" -maxdepth 1 -name 'SHA256SUMS-*.txt' -print | sort)"
+if [ -z "$checksum_files" ]; then
+  echo "No SHA256SUMS-*.txt files found in $artifacts." >&2
+  exit 1
+fi
+
+{
+  printf '| Asset | SHA-256 |\n'
+  printf '| :--- | :--- |\n'
+  find "$artifacts" -maxdepth 1 -name 'SHA256SUMS-*.txt' -exec cat {} + \
+    | awk 'NF >= 2 { print $2 "\t" $1 }' \
+    | LC_ALL=C sort \
+    | while IFS=$'\t' read -r asset checksum; do
+        if ! printf '%s' "$checksum" | grep -Eq '^[0-9a-f]{64}$'; then
+          echo "Invalid SHA-256 for ${asset}: ${checksum}" >&2
+          exit 1
+        fi
+        printf '| `%s` | `%s` |\n' "$asset" "$checksum"
+      done
+} > "$asset_table"
+
+asset_count=$(( $(wc -l < "$asset_table") - 2 ))
+if [ "$asset_count" -le 0 ]; then
+  echo "No checksummed assets found in $artifacts." >&2
+  exit 1
+fi
+
+previous_tag="$(git describe --tags --abbrev=0 "${tag}^" 2>/dev/null || true)"
+if [ -n "$previous_tag" ]; then
+  compare_base="$previous_tag"
+  compare_label="${previous_tag}...${tag}"
+else
+  compare_base="$(git rev-list --max-parents=0 "$tag" | tail -n 1)"
+  compare_label="Initial commit...${tag}"
+fi
+if [ -z "$compare_base" ]; then
+  echo "Could not determine a base commit for the compare link." >&2
+  exit 1
+fi
+compare_url="https://github.com/${repo}/compare/${compare_base}...${tag}"
+
+{
+  printf '# CutBear %s\n\n' "$tag"
+  printf '%s\n\n' "$summary"
+  printf '## Changes\n\n'
+  cat "$changes"
+  printf '\n## Verification\n\n'
+  printf -- '- `cargo fmt --all -- --check` passed for the tagged commit.\n'
+  printf -- '- `make gate` passed (Clippy with warnings denied and the full offline test suite).\n'
+  printf -- '- `cargo build --release --locked` completed on Linux, Windows, and macOS.\n'
+  printf -- '- `cutbear --help` and `cutbear-cli --help` smoke checks passed on all three platforms.\n\n'
+  printf '## Assets\n\n'
+  cat "$asset_table"
+  printf '\nSHA-256 manifests are also published as `SHA256SUMS-*.txt` files.\n\n'
+  printf '## Compare\n\n'
+  printf '[%s](%s)\n' "$compare_label" "$compare_url"
+} > "$output"

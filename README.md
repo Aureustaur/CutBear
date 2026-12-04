@@ -1,52 +1,91 @@
 <div align="center">
   <img src="assets/cutbear-logo.jpg" alt="CutBear logo" width="180" />
 
-  **Standalone sign-vinyl cutting for the PhotoBear workspace**
+  # CutBear
+
+  **Standalone, local-first sign-vinyl cutting for PhotoBear projects**
 </div>
 
-CutBear is version 0.1.0 and lives in the
-[PhotoBear repository](https://github.com/morganlowe/PhotoBear).
+CutBear is version 0.1.0 and lives in its own repository at
+[github.com/morganlowe/CutBear](https://github.com/morganlowe/CutBear).
 
-CutBear is the local-first sign-vinyl cutting companion to PhotoBear. It is a
-pure-Rust workspace with no accounts, cloud calls, telemetry, or generative AI.
-The desktop application uses `eframe`/`egui`; every cutter-facing calculation
-also runs headlessly through `cutbear-core` and `cutbear-cli`.
+CutBear is the local-first sign-vinyl cutting companion to
+[PhotoBear](https://github.com/morganlowe/PhotoBear). It is a pure-Rust
+workspace with no accounts, cloud calls, telemetry, or generative AI. The
+desktop application uses `eframe`/`egui`; every cutter-facing calculation also
+runs headlessly through `cutbear-core` and `cutbear-cli`.
+
+CutBear uses PhotoBear's `editor-core` document engine at the tagged
+`v1.1.0` release for RPSD, PSD, SVG, PDF, DXF, and image import. It does not
+bundle or launch the PhotoBear application. The tagged engine is fetched by
+Cargo during a source build.
+
+## Install
+
+Download the latest CutBear build from the
+[CutBear Releases page](https://github.com/morganlowe/CutBear/releases).
+
+| Platform | Asset | Run |
+| :--- | :--- | :--- |
+| Linux x86_64 | `cutbear-linux-x86_64.tar.gz` | Extract, then run `./cutbear/cutbear` |
+| Windows x86_64 | `cutbear-windows-x86_64.zip` | Extract, then run `cutbear.exe` |
+| macOS Apple Silicon | `cutbear-macos-aarch64.zip` | Extract, then run `cutbear` |
+
+Each archive contains the `cutbear` desktop application, `cutbear-cli`, this
+README, the project license, and the CutBear logo. SHA-256 manifests are
+published beside every archive.
 
 ## Workspace
 
 | Crate | Purpose |
 | :--- | :--- |
 | `cutbear-core` | Geometry cleanup, blade offset and overcut, weeding aids, inside-out ordering, preflight, material presets, PDF and DXF import, HP-GL/GP-GL/DMPL encoders, TCP/CUPS/file transports. No GUI dependency. |
-| `cutbear-ui` | Shared cutter panel used by PhotoBear's right dock and the standalone application. |
+| `cutbear-plotter` | Cut planning, SVG and raster tracing, tiling, serial transport, and the cancellable send worker. |
+| `cutbear-ui` | The cutter workspace shown by the standalone application. |
 | `cutbear-app` | Standalone `eframe` shell. The binary is named `cutbear`. |
-| `cutbear-cli` | Headless inspection, preflight, protocol export, and TCP/CUPS sending. |
+| `cutbear-cli` | Headless inspection, preflight, protocol export, and TCP/CUPS/serial sending. |
 
-The existing `editor-core` document engine remains separate from the cutter
-production layer. This keeps the CAD-like path work testable without a window
-and lets PhotoBear and CutBear use the same document model.
+The CAD-like path and transport work stays testable without a window. The
+document model comes from PhotoBear's `editor-core`; the cutter production
+layer is owned by this repository.
 
-## Run
+## Build From Source
+
+Requirements:
+
+- Rust 1.85 or newer with Cargo (edition 2024)
+- Linux: X11 and Wayland development headers
+- Windows: MSVC build tools
+- macOS: Xcode command line tools
+
+On Debian or Ubuntu, install the Linux windowing dependencies with:
 
 ```bash
-# Standalone CutBear window
-cargo run -p cutbear-app
-
-# Shared panel inside PhotoBear
-cargo run -p editor-app
+sudo apt-get install -y \
+  libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+  libxrandr-dev libxi-dev libgl1-mesa-dev
 ```
+
+Clone and run:
+
+```bash
+git clone https://github.com/morganlowe/CutBear.git
+cd CutBear
+cargo run -p cutbear-app --release
+```
+
+Cargo fetches the pinned PhotoBear `editor-core` tag on the first build. The
+desktop binary is written to `target/release/cutbear`.
+
+## Use
 
 At launch, use New Project... to create a blank project from a name and a
 physical width and height in millimetres or inches. Add Artwork... then brings
 SVG, PDF, DXF, or image files into that project without replacing it.
 
-The PhotoBear release workflow also packages the standalone `cutbear` and
-`cutbear-cli` binaries as `cutbear-linux-x86_64.tar.gz`,
-`cutbear-windows-x86_64.zip`, and `cutbear-macos-aarch64.zip`. The archives
-contain both binaries, this README, and the project license.
-
-From PhotoBear, use File > Open in CutBear to hand off the current project. The
-handoff writes a temporary RPSD so vector paths, text layers, and raster artwork
-arrive without a flattened export.
+Open a PhotoBear RPSD or PSD project directly to cut its vector, text, and
+raster layers. Save the project in PhotoBear first, then open the `.rpsd` or
+`.psd` file here.
 
 ## Command Line
 
@@ -104,9 +143,9 @@ sender, and the CLI:
 
 ## Current Scope
 
-Implemented in this workspace:
+Implemented in this repository:
 
-- Standalone app, shared PhotoBear panel, and headless CLI.
+- Standalone app and headless CLI.
 - New Project creation and Add Artwork import for blank standalone projects.
 - PDF and DXF vector import with warnings for text, images, forms, and
   unsupported DXF entities.
@@ -128,7 +167,7 @@ Not yet implemented from the product proposal:
   mockups, variable data, and watch folders.
 
 Those gaps are tracked in the
-[repository roadmap](https://github.com/morganlowe/PhotoBear/blob/main/ROADMAP.md).
+[product proposal](Product%20Proposal_%20CutBear%20%E2%80%94%20Sign%20Vinyl%20Cutting%20Companion%20to%20PhotoBear.md).
 
 ## Verification
 
@@ -143,3 +182,20 @@ No physical cutter is attached to this development machine. Serial output,
 force, registration, and multi-machine behavior still need hardware
 verification; automated tests cover encoding, geometry, tiling, preflight, and
 transport framing.
+
+## Security and Privacy
+
+CutBear has no network client for accounts, telemetry, or updates. The network
+transports are limited to the plotter address supplied by the operator. File
+parsers and serial/TCP/CUPS transport paths are the highest-risk surfaces.
+
+Report a suspected vulnerability privately through
+[GitHub Security Advisories](https://github.com/morganlowe/CutBear/security/advisories/new).
+
+## License
+
+CutBear is released under the [Apache License 2.0](LICENSE).
+
+CutBear is an independent project and is not affiliated with, endorsed by, or
+sponsored by Adobe, Roland, or Graphtec. Photoshop and PSD are trademarks of
+Adobe Inc.

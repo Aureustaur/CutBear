@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = [
+    "cutbear-core",
+    "cutbear-ui",
+    "cutbear-app",
+    "cutbear-cli",
+    "cutbear-plotter",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+editor-core = { git = "https://github.com/morganlowe/PhotoBear", tag = "v1.1.0" }
+serde = { version = "1", features = ["derive"] }
+serial2 = "0.2"
+flate2 = "1.1"
+eframe = "0.37"
+egui = "0.37"
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }

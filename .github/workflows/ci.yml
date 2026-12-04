@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install windowing dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Quality gate
+        run: make gate
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Verify standalone binaries
+        run: |
+          ./target/release/cutbear --help
+          ./target/release/cutbear-cli --help

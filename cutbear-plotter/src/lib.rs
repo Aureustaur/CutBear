@@ -1,0 +1,43 @@
+//! Plotter profiles, path flattening, and HP-GL command encoding for PhotoBear.
+//!
+//! The crate is transport-agnostic. A caller builds a [`CutJob`] from flattened
+//! polylines in millimetres, encodes it with [`encode_job`], and either sends it
+//! through a [`Transport`] or writes the encoded text to a file. The initial
+//! profile is the Roland CAMM-1 CM-24 at 40 plotter units per millimetre. A
+//! native serial port implements the same transport, and [`spawn_job`] runs a
+//! cancellable send on a worker thread.
+
+#![forbid(unsafe_code)]
+
+pub mod document;
+pub mod encode;
+mod error;
+pub mod flatten;
+pub mod profile;
+pub mod serial;
+pub mod trace;
+pub mod transport;
+pub mod worker;
+
+pub use document::{
+    CUT_TOLERANCE_MM, CutLayerInfo, CutLayout, CutPlan, CutSheet, MAX_CUT_POINTS, MAX_TILES,
+    TiledCutPlan, build_cut_plan, build_raster_cut_plan, build_selection_cut_plan, cut_layers,
+    tile_cut_plan,
+};
+pub use encode::{CutJob, encode_job, encode_job_chunks, send_job};
+pub use error::PlotterError;
+pub use flatten::{Point, Polyline, flatten_path};
+pub use profile::{
+    CAMM1_CM12, CAMM1_CM24, CAMM1_GX24, CUSTOM_CUTTER_ID, CUTTER_PROFILES, CustomCutter,
+    CutterLimits, CutterProfile, CutterSelection, CutterSettings, cutter_profile,
+};
+pub use serial::{
+    CM24_SERIAL_CONFIG, SerialConfig, SerialFlowControl, SerialParity, SerialTransport,
+    available_ports,
+};
+pub use trace::{
+    MAX_TRACE_PIXELS, RasterTraceMode, RasterTraceSettings, trace_layer_pixels, trace_raster_layer,
+    trace_raster_layer_in_selection, trace_selection,
+};
+pub use transport::{MockTransport, MockTransportError, Transport};
+pub use worker::{JobEvent, JobHandle, JobProgress, JobStartError, spawn_job};
