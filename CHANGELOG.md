@@ -5,6 +5,15 @@ All notable changes to **CutBear** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-04
+
+### Changed
+
+- CutBear now pins the dedicated `editor-core-v1.2.1` engine tag and publishes a compatibility matrix.
+- Added mirrored SVG, PDF, DXF, PSD, and RPSD compatibility fixtures shared with PhotoBear.
+- Added an upgrade note for users coming from the PhotoBear 1.1.0 combined release.
+- Hardened CI with dependency, license, and vulnerability checks; added Dependabot updates and release provenance.
+
 ## [0.1.0] - 2026-12-04
 
 ### Added
@@ -26,3 +35,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CutBear releases no longer depend on PhotoBear's release workflow or archive names.
 
 [0.1.0]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.0
+[0.1.1]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.1

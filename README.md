@@ -3,10 +3,10 @@
 
   # CutBear
 
-  **Standalone, local-first sign-vinyl cutting for PhotoBear projects**
+  **Standalone, local-first sign-vinyl cutting for signs, decals, and apparel**
 </div>
 
-CutBear is version 0.1.0 and lives in its own repository at
+CutBear is version 0.1.1 and lives in its own repository at
 [github.com/morganlowe/CutBear](https://github.com/morganlowe/CutBear).
 
 CutBear is the local-first sign-vinyl cutting companion to
@@ -15,10 +15,28 @@ workspace with no accounts, cloud calls, telemetry, or generative AI. The
 desktop application uses `eframe`/`egui`; every cutter-facing calculation also
 runs headlessly through `cutbear-core` and `cutbear-cli`.
 
-CutBear uses PhotoBear's `editor-core` document engine at the tagged
-`v1.1.0` release for RPSD, PSD, SVG, PDF, DXF, and image import. It does not
+CutBear uses PhotoBear's `editor-core` document engine at the dedicated
+`editor-core-v1.2.1` engine tag for RPSD, PSD, SVG, PDF, DXF, and image import. It does not
 bundle or launch the PhotoBear application. The tagged engine is fetched by
 Cargo during a source build.
+
+## Which App Do I Need?
+
+| Goal | Application |
+| :--- | :--- |
+| Cut vinyl, make signs, or send jobs to a plotter | **CutBear** |
+| Edit photos, composites, vectors, text, and animation | **PhotoBear** |
+| Edit a design and then cut it | Save an RPSD or PSD in PhotoBear, then open it in CutBear |
+
+## Coming from PhotoBear 1.1.0
+
+PhotoBear 1.1.0 included the cutter workspace. CutBear is now a separate
+application with its own releases. Download CutBear here; you do not need to
+install PhotoBear unless you also want to edit the artwork.
+
+Existing PhotoBear RPSD and PSD projects open directly in CutBear. There is no
+project conversion step. See [COMPATIBILITY.md](COMPATIBILITY.md) for the
+engine tag and release matrix.
 
 ## Install
 
@@ -27,13 +45,17 @@ Download the latest CutBear build from the
 
 | Platform | Asset | Run |
 | :--- | :--- | :--- |
+| Linux x86_64 | `cutbear-linux-amd64.deb` | `sudo apt install ./cutbear-linux-amd64.deb` |
 | Linux x86_64 | `cutbear-linux-x86_64.tar.gz` | Extract, then run `./cutbear/cutbear` |
+| Windows x86_64 | `cutbear-windows-x86_64-setup.exe` | Run the installer |
 | Windows x86_64 | `cutbear-windows-x86_64.zip` | Extract, then run `cutbear.exe` |
-| macOS Apple Silicon | `cutbear-macos-aarch64.zip` | Extract, then run `cutbear` |
+| macOS Apple Silicon | `cutbear-macos-aarch64.zip` | Extract `CutBear.app` and drag it to Applications |
 
 Each archive contains the `cutbear` desktop application, `cutbear-cli`, this
 README, the project license, and the CutBear logo. SHA-256 manifests are
-published beside every archive.
+published beside every archive. The macOS build is unsigned, so the first
+launch may require right-clicking the app and choosing Open. The CLI is the
+`cutbear-cli` file beside the app in the macOS archive.
 
 ## Workspace
 

@@ -792,53 +792,53 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "cutbear-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cutbear-core",
  "cutbear-plotter",
  "cutbear-ui",
- "editor-core",
  "eframe",
  "egui",
+ "photobear-editor-core",
  "rfd",
 ]
 
 [[package]]
 name = "cutbear-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cutbear-core",
  "cutbear-plotter",
- "editor-core",
+ "photobear-editor-core",
 ]
 
 [[package]]
 name = "cutbear-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
- "editor-core",
  "flate2",
+ "photobear-editor-core",
  "serde",
 ]
 
 [[package]]
 name = "cutbear-plotter"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cutbear-core",
- "editor-core",
+ "photobear-editor-core",
  "serde",
  "serial2",
 ]
 
 [[package]]
 name = "cutbear-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cutbear-core",
  "cutbear-plotter",
- "editor-core",
  "egui",
+ "photobear-editor-core",
  "serde",
 ]
 
@@ -915,24 +915,6 @@ checksum = "31bcbef0d4263a63eb32c4834e5d711613035ce1333468e107d928923e21e6e2"
 dependencies = [
  "bytemuck",
  "emath",
-]
-
-[[package]]
-name = "editor-core"
-version = "1.1.0"
-source = "git+https://github.com/morganlowe/PhotoBear?tag=v1.1.0#fe192dbaf5046aae2b0a9f7d4ec42acf33a55600"
-dependencies = [
- "cosmic-text",
- "fast_image_resize",
- "flate2",
- "gif",
- "image",
- "nalgebra",
- "rayon",
- "resvg",
- "serde",
- "serde_json",
- "zip",
 ]
 
 [[package]]
@@ -2782,6 +2764,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6fd9027e2d9319be6349febd1db4e8d02aa544921200c9b777720ac34a3aa89"
 dependencies = [
  "siphasher",
+]
+
+[[package]]
+name = "photobear-editor-core"
+version = "1.2.1"
+source = "git+https://github.com/morganlowe/PhotoBear?tag=editor-core-v1.2.1#8843ffd1273f89ef8bb25a6ad4214cba4e22f49a"
+dependencies = [
+ "cosmic-text",
+ "fast_image_resize",
+ "flate2",
+ "gif",
+ "image",
+ "nalgebra",
+ "rayon",
+ "resvg",
+ "serde",
+ "serde_json",
+ "zip",
 ]
 
 [[package]]

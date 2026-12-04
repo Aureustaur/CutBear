@@ -1,0 +1,65 @@
+# Compatibility
+
+CutBear uses PhotoBear's `editor-core` document engine. The engine is versioned
+separately from the PhotoBear application so cutter releases do not silently
+change document behavior.
+
+## Engine contract
+
+- `editor-core` releases use annotated tags named `editor-core-vX.Y.Z`.
+- PhotoBear application releases use `vX.Y.Z`.
+- CutBear pins one engine tag in its workspace `Cargo.toml`.
+- Moving an engine tag is never allowed. Fixes ship as a new engine tag.
+- A CutBear release must pass the compatibility fixture suite against the
+  engine tag it pins.
+
+## Release matrix
+
+| CutBear | `editor-core` | PhotoBear | Notes |
+| :--- | :--- | :--- | :--- |
+| 0.1.0 | `v1.1.0` | 1.1.0 | Initial split; PhotoBear 1.1.0 bundled both apps |
+| 0.1.1 | `editor-core-v1.2.1` | 1.2.1 | Dedicated engine tag and shared fixture suite |
+| `main` | `editor-core-v1.2.1` | 1.2.x | Next compatibility target |
+
+## Fixtures
+
+`compatibility/fixtures` is mirrored in both repositories. The suite contains
+the same SVG, PDF, DXF, PSD, and RPSD artwork. `SHA256SUMS` verifies that both
+copies stay byte-identical.
+
+The fixture contract covers:
+
+- SVG paths, holes, and fill rules.
+- PDF path operators and coordinate transforms.
+- DXF line, circle, arc, and polyline entities.
+- Layered PSD and RPSD documents written by `editor-core`.
+- Vector and raster layers that CutBear can turn into cut paths.
+
+When a fixture changes, update both repositories in the same release cycle and
+record the change in both changelogs.
+
+## Verifying a download
+
+Each release publishes per-asset `SHA256SUMS-*.txt` manifests and, from 1.2.1
+and 0.1.1 onward, a combined `SHA256SUMS.txt`. Verify an archive with:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+```
+
+Release archives from 1.2.1 and 0.1.1 onward also have GitHub build provenance.
+Verify an archive with:
+
+```bash
+gh attestation verify cutbear-linux-x86_64.tar.gz --repo morganlowe/CutBear
+gh attestation verify photobear-linux-x86_64.tar.gz --repo morganlowe/PhotoBear
+```
+
+## Updating CutBear's engine
+
+1. Confirm the new `editor-core-vX.Y.Z` tag exists and its source checks pass.
+2. Change the tag in CutBear's workspace `Cargo.toml`.
+3. Run `cargo update -p photobear-editor-core` if Cargo has not refreshed the
+   git source, then run `cargo fmt --all -- --check` and `make gate`.
+4. Run the compatibility fixture tests.
+5. Record the new row in the release matrix and in `CHANGELOG.md`.

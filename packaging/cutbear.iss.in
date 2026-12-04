@@ -1,0 +1,45 @@
+#define MyAppName "CutBear"
+#define MyAppVersion "@VERSION@"
+#define MyAppPublisher "Aureus K'Tharr"
+#define MyAppURL "https://github.com/morganlowe/CutBear"
+#define MyAppExeName "cutbear.exe"
+
+[Setup]
+AppId={{D7A7A9E4-5A0D-4D5B-9A2D-6C0E1C7B4F22}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+SupportURL={#MyAppURL}/issues
+DefaultDirName={autopf}\CutBear
+DefaultGroupName=CutBear
+DisableProgramGroupPage=yes
+OutputDir=..\release
+OutputBaseFilename=cutbear-windows-x86_64-setup
+SetupIconFile=cutbear.ico
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=yes
+UninstallDisplayIcon={app}\{#MyAppExeName}
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+
+[Files]
+Source: "..\target\release\cutbear.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\cutbear-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\CutBear"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autodesktop}\CutBear"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch CutBear"; Flags: nowait postinstall skipifsilent

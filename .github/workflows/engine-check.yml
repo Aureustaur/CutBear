@@ -1,0 +1,41 @@
+name: Engine Update Check
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Compare pinned engine with latest engine tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          output="$(bash scripts/check-engine-update.sh)"
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          if [ "$status" -eq 0 ]; then
+            exit 0
+          fi
+          if [ "$status" -ne 10 ]; then
+            exit "$status"
+          fi
+          latest="$(printf '%s\n' "$output" | sed -n 's/^latest=//p')"
+          title="Update editor-core to ${latest}"
+          if gh issue list --state open --search "${title} in:title" --json number -q '.[].number' | grep -q .; then
+            echo "An open issue already tracks ${latest}."
+            exit 0
+          fi
+          gh issue create \
+            --title "$title" \
+            --body "CutBear is pinned to a previous \`editor-core\` tag. Update \`Cargo.toml\`, refresh \`Cargo.lock\`, run the compatibility fixtures, then record the new row in \`COMPATIBILITY.md\` and \`CHANGELOG.md\`."

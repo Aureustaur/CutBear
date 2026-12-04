@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=CutBear
+GenericName=Vinyl Cutter
+Comment=Local-first sign-vinyl cutting
+Exec=cutbear %F
+TryExec=cutbear
+Icon=cutbear
+Terminal=false
+Categories=Graphics;2DGraphics;VectorGraphics;
+MimeType=image/svg+xml;application/pdf;image/vnd.adobe.photoshop;application/x-photobear;
+Keywords=vinyl;cutter;plotter;sign;svg;dxf;
+StartupNotify=true
+StartupWMClass=cutbear
