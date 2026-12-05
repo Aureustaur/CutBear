@@ -34,6 +34,8 @@ const BORDER: Color32 = Color32::from_rgb(80, 80, 80);
 pub(crate) const TEXT: Color32 = Color32::from_rgb(225, 225, 225);
 pub(crate) const TEXT_MUTED: Color32 = Color32::from_rgb(160, 160, 160);
 pub(crate) const ACCENT: Color32 = Color32::from_rgb(232, 146, 74);
+const SERIAL_OPEN_ATTEMPTS: usize = 3;
+const SERIAL_RETRY_DELAY: Duration = Duration::from_millis(150);
 pub(crate) const ERROR: Color32 = Color32::from_rgb(225, 120, 120);
 const MAX_NEW_PROJECT_MM: f32 = 10_000.0;
 
@@ -760,6 +762,42 @@ impl CutBearApp {
         }
     }
 
+    /// Opens a serial cutter, retrying a disappearing device before the job
+    /// starts. This is a short bounded wait, not a background reconnect.
+    fn open_serial_with_retry(
+        &mut self,
+        port: &Path,
+        profile: &CutterProfile,
+    ) -> Option<SerialTransport> {
+        let port_label = port.display().to_string();
+        let mut last_error = String::new();
+        for attempt in 1..=SERIAL_OPEN_ATTEMPTS {
+            match SerialTransport::open(port, profile.serial) {
+                Ok(transport) => {
+                    if attempt > 1 {
+                        self.status = Some(format!("Reconnected to {port_label}"));
+                    }
+                    return Some(transport);
+                }
+                Err(error) => {
+                    last_error = error.to_string();
+                    if attempt < SERIAL_OPEN_ATTEMPTS {
+                        self.status = Some(format!(
+                            "Waiting for {port_label} (attempt {attempt} of {SERIAL_OPEN_ATTEMPTS}): {error}"
+                        ));
+                        std::thread::sleep(SERIAL_RETRY_DELAY);
+                    }
+                }
+            }
+        }
+        let message = format!(
+            "Could not open {port_label} after {SERIAL_OPEN_ATTEMPTS} attempts: {last_error}"
+        );
+        self.cut.set_error(&message);
+        self.status = Some(message);
+        None
+    }
+
     fn start_cut_job(
         &mut self,
         port: PathBuf,
@@ -772,14 +810,8 @@ impl CutBearApp {
             return;
         }
         let port_label = port.display().to_string();
-        let transport = match SerialTransport::open(&port, profile.serial) {
-            Ok(transport) => transport,
-            Err(error) => {
-                let message = format!("Could not open {port_label}: {error}");
-                self.cut.set_error(&message);
-                self.status = Some(message);
-                return;
-            }
+        let Some(transport) = self.open_serial_with_retry(&port, &profile) else {
+            return;
         };
         match spawn_job_from(profile, job, completed_paths, transport) {
             Ok(handle) => {
@@ -800,14 +832,8 @@ impl CutBearApp {
             return;
         }
         let port_label = port.display().to_string();
-        let transport = match SerialTransport::open(&port, profile.serial) {
-            Ok(transport) => transport,
-            Err(error) => {
-                let message = format!("Could not open {port_label}: {error}");
-                self.cut.set_error(&message);
-                self.status = Some(message);
-                return;
-            }
+        let Some(transport) = self.open_serial_with_retry(&port, &profile) else {
+            return;
         };
         match spawn_flow(profile, jobs, transport) {
             Ok(handle) => {
@@ -2079,6 +2105,23 @@ mod tests {
             app.status
                 .as_deref()
                 .is_some_and(|status| status.contains("Open failed"))
+        );
+    }
+
+    #[test]
+    fn a_missing_serial_port_is_retried_before_failing() {
+        let mut app = app_for_new_project("Port", 2.0, 2.0, CutUnits::Inches);
+        let profile = app.cut.profile();
+
+        assert!(
+            app.open_serial_with_retry(Path::new("/dev/cutbear-no-such-cutter"), &profile)
+                .is_none()
+        );
+
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|status| status.contains("after 3 attempts"))
         );
     }
 

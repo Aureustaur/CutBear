@@ -12,7 +12,8 @@ use cutbear_core::{
     CutJob, CutterProfile, CutterSelection, CutterSettings, MATERIAL_PRESETS, MachineProfile,
     MaterialPreset, PlotterError, Point, Polyline, PreflightOptions, PreflightReport,
     PrintCutCorrection, ProductionSettings, Protocol, RollStock, SerialFlowControl, SerialParity,
-    Severity, apply_production, cutter_profile, inspect, material, polyline_length,
+    Severity, UsbDevice, apply_production, cutter_profile, discover_usb_serial_ports, inspect,
+    material, polyline_length,
 };
 use cutbear_plotter::{
     CutFlow, CutLayerInfo, CutLayout, CutPlan, JobEvent, JobHandle, JobProgress, LayerRole,
@@ -38,6 +39,8 @@ pub const MAX_VINYL_WIDTH_MM: f32 = 2_000.0;
 /// Largest physical vinyl length accepted by the CutBear controls, in millimetres.
 pub const MAX_VINYL_LENGTH_MM: f32 = 200_000.0;
 const MAX_SAVED_JOBS: usize = 32;
+/// How often the detached port list is scanned again.
+const PORT_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A named CutBear setup saved for repeat cuts. It stores placement, the
 /// physical vinyl size, the machine, and the force/speed pair, but no
@@ -334,8 +337,10 @@ enum BatchOutcome {
 
 /// Persistent cutter setup, layer selection, preview, and active job state.
 pub struct CutBearState {
-    /// Ports reported by the operating system.
+    /// Ports reported by the operating system and USB discovery.
     pub ports: Vec<PathBuf>,
+    /// USB identity for ports that expose one.
+    pub usb_devices: Vec<UsbDevice>,
     /// Last port-enumeration error, if any.
     pub ports_error: Option<String>,
     /// Port chosen from the list.
@@ -417,6 +422,8 @@ pub struct CutBearState {
     last_doc: Option<u64>,
     /// Whether a port scan has run.
     ports_scanned: bool,
+    /// When the port list was last scanned.
+    ports_refreshed_at: Option<std::time::Instant>,
     /// Operator-confirmed sheet queue, when one is running or being reviewed.
     pub batch: Option<CutBatch>,
     /// Whether the batch confirmation is showing.
@@ -446,6 +453,7 @@ impl Default for CutBearState {
         let selection = CutterSelection::default();
         Self {
             ports: Vec::new(),
+            usb_devices: Vec::new(),
             ports_error: None,
             selected_port: None,
             manual_port: String::new(),
@@ -490,6 +498,7 @@ impl Default for CutBearState {
             last_signature: None,
             last_doc: None,
             ports_scanned: false,
+            ports_refreshed_at: None,
             batch: None,
             batch_confirm: false,
             status: CutStatus::Idle,
@@ -1312,28 +1321,63 @@ impl CutBearState {
 
     fn refresh_ports(&mut self) {
         self.ports_scanned = true;
+        self.ports_refreshed_at = Some(std::time::Instant::now());
+        let usb_devices = discover_usb_serial_ports();
         match available_ports() {
-            Ok(mut ports) => {
-                ports.sort();
-                ports.dedup();
-                self.ports = ports;
+            Ok(ports) => {
+                self.apply_ports(ports);
                 self.ports_error = None;
-                if self
-                    .selected_port
-                    .as_ref()
-                    .is_none_or(|port| !self.ports.contains(port))
-                {
-                    self.selected_port = self.ports.first().cloned();
-                }
             }
             Err(error) => {
                 self.ports_error = Some(format!("Could not list serial ports: {error}"));
+                self.apply_ports(Vec::new());
             }
+        }
+        self.usb_devices = usb_devices;
+        let mut merged = self.ports.clone();
+        for device in &self.usb_devices {
+            if !merged.contains(&device.port) {
+                merged.push(device.port.clone());
+            }
+        }
+        self.apply_ports(merged);
+    }
+
+    /// Applies a scanned port list without dropping a selected port that
+    /// disappeared. Keeping it lets the next send retry the same device
+    /// instead of silently switching to another cutter.
+    fn apply_ports(&mut self, mut ports: Vec<PathBuf>) {
+        ports.sort();
+        ports.dedup();
+        self.ports = ports;
+        if self.selected_port.is_none() {
+            self.selected_port = self.ports.first().cloned();
+        }
+    }
+
+    fn ports_need_refresh(&self, now: std::time::Instant) -> bool {
+        !self.ports_scanned
+            || self
+                .ports_refreshed_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= PORT_SCAN_INTERVAL)
+    }
+
+    /// USB identity for a serial port, when discovery found one.
+    pub fn usb_device(&self, port: &std::path::Path) -> Option<&UsbDevice> {
+        self.usb_devices.iter().find(|device| device.port == port)
+    }
+
+    /// Label for the port picker, including a USB identity when present.
+    pub fn port_label(&self, port: &std::path::Path) -> String {
+        let path = port.to_string_lossy();
+        match self.usb_device(port) {
+            Some(device) => format!("{path} — {}", device.label()),
+            None => path.into_owned(),
         }
     }
 
     fn ensure_current(&mut self, doc: &CanvasDoc, tab_id: u64) {
-        if !self.ports_scanned {
+        if self.ports_need_refresh(std::time::Instant::now()) {
             self.refresh_ports();
         }
         if self.last_doc != Some(tab_id) {
@@ -2395,25 +2439,46 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         let selected = state
             .selected_port
             .as_ref()
-            .map(|port| port.to_string_lossy().into_owned())
+            .map(|port| state.port_label(port))
             .unwrap_or_else(|| "Select port".to_string());
+        let labels = state
+            .ports
+            .iter()
+            .map(|port| (port.clone(), state.port_label(port)))
+            .collect::<Vec<_>>();
         egui::ComboBox::from_id_salt("cutbear_port")
-            .width(170.0)
+            .width(260.0)
             .selected_text(selected)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut state.selected_port, None, "Select port");
-                for port in &state.ports {
-                    ui.selectable_value(
-                        &mut state.selected_port,
-                        Some(port.clone()),
-                        port.to_string_lossy(),
-                    );
+                for (port, label) in labels {
+                    ui.selectable_value(&mut state.selected_port, Some(port), label);
                 }
             });
         if ui.small_button("Refresh").clicked() {
             state.refresh_ports();
         }
+        ui.ctx().request_repaint_after(PORT_SCAN_INTERVAL);
     });
+    if let Some(port) = state.selected_port.clone() {
+        if !state.ports.contains(&port) {
+            ui.label(
+                RichText::new(format!(
+                    "{} is not detected; the next send will retry it.",
+                    port.display()
+                ))
+                .small()
+                .color(Color32::from_rgb(225, 160, 100)),
+            );
+        }
+        if let Some(device) = state.usb_device(&port) {
+            ui.label(
+                RichText::new(device.details())
+                    .small()
+                    .color(CS6_TEXT_MUTED),
+            );
+        }
+    }
     if let Some(error) = &state.ports_error {
         ui.label(
             RichText::new(error)
@@ -5042,6 +5107,64 @@ mod tests {
         };
 
         assert_eq!(state.effective_port(), Some(PathBuf::from("/dev/ttyACM0")));
+    }
+
+    #[test]
+    fn a_missing_selected_port_is_kept_for_the_next_reconnect() {
+        let mut state = CutBearState::default();
+        let first = PathBuf::from("/dev/ttyUSB0");
+        state.apply_ports(vec![first.clone(), PathBuf::from("/dev/ttyUSB1")]);
+        state.selected_port = Some(first.clone());
+
+        state.apply_ports(vec![PathBuf::from("/dev/ttyUSB1")]);
+
+        let selected = state.selected_port.clone().expect("selected");
+        assert_eq!(selected, first);
+        assert!(!state.ports.contains(&selected));
+    }
+
+    #[test]
+    fn a_refresh_selects_the_first_port_when_nothing_is_selected() {
+        let mut state = CutBearState::default();
+
+        state.apply_ports(vec![PathBuf::from("/dev/ttyUSB1")]);
+
+        assert_eq!(state.selected_port, Some(PathBuf::from("/dev/ttyUSB1")));
+    }
+
+    #[test]
+    fn ports_are_rescanned_after_the_refresh_interval() {
+        let start = std::time::Instant::now();
+        assert!(CutBearState::default().ports_need_refresh(start));
+        let state = CutBearState {
+            ports_scanned: true,
+            ports_refreshed_at: Some(start),
+            ..CutBearState::default()
+        };
+
+        assert!(!state.ports_need_refresh(start));
+        assert!(!state.ports_need_refresh(start + std::time::Duration::from_secs(1)));
+        assert!(state.ports_need_refresh(start + PORT_SCAN_INTERVAL));
+    }
+
+    #[test]
+    fn a_usb_port_label_includes_its_identity() {
+        let state = CutBearState {
+            usb_devices: vec![UsbDevice {
+                port: PathBuf::from("/dev/ttyUSB0"),
+                vendor_id: "1d6b".to_string(),
+                product_id: "0104".to_string(),
+                manufacturer: Some("Roland".to_string()),
+                product: Some("CAMM-1".to_string()),
+                serial_number: None,
+            }],
+            ..CutBearState::default()
+        };
+
+        assert_eq!(
+            state.port_label(std::path::Path::new("/dev/ttyUSB0")),
+            "/dev/ttyUSB0 — CAMM-1 (1d6b:0104)"
+        );
     }
 
     #[test]

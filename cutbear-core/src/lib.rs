@@ -36,6 +36,7 @@ pub mod spool;
 pub mod transport;
 pub mod transports;
 pub mod units;
+pub mod usb;
 pub mod weeding;
 
 pub use blade::BladeSettings;
@@ -88,4 +89,5 @@ pub use transport::{
 };
 pub use transports::{TcpTransport, cups_queues, send_cups_raw, write_protocol_file};
 pub use units::CutUnits;
+pub use usb::{MAX_USB_DEVICES, UsbDevice, discover_usb_serial_ports};
 pub use weeding::{WeedingReport, WeedingSettings};

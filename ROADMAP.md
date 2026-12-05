@@ -68,6 +68,12 @@ No release has been cut for these yet, so they are in `main` and covered by
   and SVG, and writes the document atomically into the watched spool. The
   existing stability and clean-project rules then apply. It is loopback-only
   and rejects formats CutBear cannot import.
+- USB-serial discovery and reconnect. Linux `ttyUSB*` and `ttyACM*` nodes
+  carry vendor, product, manufacturer, and serial-number identity into the
+  port picker, and the list rescans every two seconds. A selected port that
+  disappears stays selected, and a send retries it three times before
+  failing. A direct USB bulk transport and live cutter state query remain
+  hardware-gated.
 
 ## Shipped in 0.1.5
 
@@ -124,7 +130,7 @@ item with a newly proposed extension.
 | 3 | Import boundary hardening plus a real-world compatibility corpus | **Existing + new; started** | A 64 MiB file/buffer cap runs before SVG, PSD, raster, PDF/AI, DXF, and EPS/PS parsing; native `.rpsd` projects are exempt. DXF, PDF, and   PostScript stop collecting at 50,000 paths, and one DXF path is capped at 250,000 points by its declared count and by accumulation. They also have a 20-second cooperative parser deadline. SVG and PSD run in a child CutBear process that converts them to native RPSD, and a 20-second deadline kills and reaps the child, so no parser outlives a timeout. A deterministic seeded malformed-input corpus covers all five vector importers, DXF, PDF, PostScript, SVG, and PSD. SVG still needs a path budget before its conversion; a corpus of real SVG/PDF/AI/EPS/DXF/PSD files remains. |
 | 4 | True-shape nesting plus media and roll-utilization tracking | **Existing + new; shipped** | True-shape copy nesting is in the layout and the CutBear panel: copies are placed by their actual cut segments with 0/90/180/270 rotations instead of a bounding-box grid, capped at 100 parts and 20,000 points. A part can nest inside a larger closed hole. The loaded roll's width, remaining length, and consumption are tracked in the panel, saved with the queue, and restored after a restart; an empty roll stops the preview. A stock of separate rolls, offcut inventory, and common-line cutting remain. Material is the recurring cost, so those remaining pieces still matter. |
 | 5 | Virtual cutter or print-to-CutBear endpoint | **New; shipped** | The desktop app watches a local spool folder and opens stable RPSD, SVG, PDF, AI, DXF, EPS, PS, and PSD files when the current project is clean, moving handled files to `processed` or `failed`. A loopback IPP endpoint also accepts PDF, PostScript, and SVG print jobs and writes them atomically into that spool; `CUTBEAR_SPOOL` and `CUTBEAR_IPP_ADDR` override the defaults. Automatic CUPS queue registration, discovery, and raster handoffs remain. |
-| 6 | Native USB discovery, cutter status, and reconnect | **Existing** | Serial, TCP, and CUPS exist, but native USB and state feedback do not. Reconnect and status reduce failed jobs caused by disappearing ports. |
+| 6 | Native USB discovery, cutter status, and reconnect | **Existing + new; software half shipped** | Linux USB-serial identity, a two-second port rescan, missing-port status, and three bounded reopen attempts at send start are in place. Serial, TCP, CUPS, IPP, and the watched spool still carry jobs. A direct USB bulk transport and live cutter state query remain hardware-gated. |
 | 7 | Color-separated and multi-tool production flows | **Existing** | Real multicolor and layered-vinyl work still needs manual splitting. Per-color jobs and tool-change sequencing are needed for production use. |
 | 8 | Camera or scan-assisted print-and-cut | **Existing** | Manual two-mark registration is the remaining print-and-cut friction. This is hardware-gated but closes a complete workflow. |
 | 9 | SVG fidelity beyond path extraction | **Existing + new** | CSS and external fonts are known gaps; `<use>`, patterns, paint servers, and clip-path flattening are additional real-world failures not yet listed. |
@@ -281,7 +287,7 @@ status notes below track what has shipped.
 The standalone core and production pipeline are in place. The next Phase 1
 slice is:
 
-1. Native USB discovery and a send path beyond serial, TCP, and CUPS.
+1. A native USB bulk send path beyond serial, TCP, CUPS, and IPP.
 2. Hardware verification of GP-GL and DMPL output on their target machines.
 
 ## Ranked Roadmap
@@ -517,7 +523,7 @@ depends on it. Implementation order should still use the hardware-free work:
 2. Object-aware selected artwork and a preview overlay for cut order.
 3. SVG and PDF text outlining.
 4. Calibration and serial diagnostics when the CM-24 is available.
-5. Native USB and live carriage controls after calibration.
+5. Native USB bulk and live carriage controls after calibration.
 6. True-shape nesting and color separation after the queue and registration
    foundations.
 7. Print-and-cut after manual registration is proven.
