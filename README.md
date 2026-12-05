@@ -267,12 +267,13 @@ Implemented in this repository:
   collecting at 50,000 paths, so a compact file cannot allocate millions
   before rejection. One DXF path is capped at 250,000 points, checked from
   the declared polyline/spline counts and again as points accumulate, so a
-  single formula-heavy path cannot grow past that first. A 20-second parser deadline stops a slow parse
-  between chunks of work. SVG and PSD run in a child CutBear process that
-  converts them to native RPSD; on the same 20-second deadline the app
-  kills and reaps that child, so no parser outlives the timeout. A
-  deterministic malformed-input corpus checks that those parsers return a
-  result or an error instead of panicking.
+  single formula-heavy path cannot grow past that first. A 20-second
+  parser deadline stops a slow parse between chunks of work. SVG and PSD
+  run in a child CutBear process that converts them to native RPSD; on the
+  same 20-second deadline the app kills and reaps that child, so no parser
+  outlives the timeout. A deterministic malformed-input corpus covers
+  every vector import entry point, DXF, PDF, PostScript, SVG, and PSD, and
+  checks that each returns a result or an error instead of panicking.
 - Fail-closed sending. Every job starts with a pen-up, cancellation and
   transport failures make a best-effort `PU;` plus flush, and dropping a
   running job lifts the blade before the worker exits.

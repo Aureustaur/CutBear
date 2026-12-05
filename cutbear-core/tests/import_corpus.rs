@@ -5,7 +5,10 @@
 //! framing mistakes; the seeded mutations act as a small reproducible fuzz
 //! corpus without a nightly toolchain.
 
+use std::path::PathBuf;
+
 use cutbear_core::{import_dxf_str, import_eps_str, import_pdf_bytes};
+use editor_core::{load_psd_file, open_svg_file};
 
 /// A small deterministic generator so a failure can be replayed from its seed.
 struct Corpus {
@@ -42,6 +45,47 @@ impl Corpus {
     fn bytes(&mut self, len: usize) -> Vec<u8> {
         (0..len).map(|_| self.byte()).collect()
     }
+
+    fn mutate(&mut self, seed: &[u8]) -> Vec<u8> {
+        let mut bytes = seed.to_vec();
+        let edits = 1 + (self.next() as usize) % 8;
+        for _ in 0..edits {
+            let index = (self.next() as usize) % bytes.len();
+            bytes[index] = self.byte();
+        }
+        if self.next().is_multiple_of(4) {
+            let keep = (self.next() as usize) % (bytes.len() + 1);
+            bytes.truncate(keep);
+        }
+        bytes
+    }
+}
+
+/// A temporary case directory that removes itself even if a parser panics.
+struct CorpusDir {
+    path: PathBuf,
+}
+
+impl CorpusDir {
+    fn new(label: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("cutbear-{label}-corpus-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create the corpus directory");
+        Self { path }
+    }
+
+    fn write(&self, index: usize, extension: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.path.join(format!("case-{index:03}.{extension}"));
+        std::fs::write(&path, bytes).expect("write a corpus case");
+        path
+    }
+}
+
+impl Drop for CorpusDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 fn dxf(body: &str) -> String {
@@ -61,6 +105,40 @@ fn pdf(stream: &[u8]) -> Vec<u8> {
 
 fn eps(body: &str) -> String {
     format!("%!PS\n%%BoundingBox: 0 0 100 100\n{body}")
+}
+
+fn svg_seed() -> &'static [u8] {
+    br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><path d="M0 0 L10 0 L10 10 Z"/></svg>"#
+}
+
+fn psd_header(channels: u16, width: u32, height: u32, depth: u16, mode: u16) -> Vec<u8> {
+    let mut bytes = b"8BPS".to_vec();
+    bytes.extend_from_slice(&1u16.to_be_bytes());
+    bytes.extend_from_slice(&[0; 6]);
+    bytes.extend_from_slice(&channels.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&depth.to_be_bytes());
+    bytes.extend_from_slice(&mode.to_be_bytes());
+    bytes
+}
+
+fn psd_seed() -> Vec<u8> {
+    let mut bytes = psd_header(1, 1, 1, 8, 3);
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes
+}
+
+fn psd_with_layer_count(count: i16) -> Vec<u8> {
+    let mut bytes = psd_header(1, 1, 1, 8, 3);
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(&6u32.to_be_bytes());
+    bytes.extend_from_slice(&2u32.to_be_bytes());
+    bytes.extend_from_slice(&count.to_be_bytes());
+    bytes
 }
 
 #[test]
@@ -131,5 +209,67 @@ fn malformed_postscript_corpus_never_panics() {
         let body = corpus.ascii(len);
         let text = eps(&body);
         let _ = import_eps_str(&text, "fuzz.eps");
+    }
+}
+
+#[test]
+fn malformed_svg_corpus_never_panics() {
+    let fixed: &[&[u8]] = &[
+        b"",
+        b"<svg",
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"",
+        b"<svg><path d=\"M0 0 L",
+        b"<svg><path d=\"M0 0 C1 1\"/></svg>",
+        b"<svg><path d=\"M0 0 L1e999 1e999\"/></svg>",
+        b"<svg><use href=\"#missing\"/></svg>",
+        b"<?xml version=\"1.0\"?><svg><![CDATA[",
+    ];
+    let dir = CorpusDir::new("svg");
+    for (index, bytes) in fixed.iter().enumerate() {
+        let path = dir.write(index, "svg", bytes);
+        let _ = open_svg_file(&path);
+    }
+
+    let seed = svg_seed();
+    let mut corpus = Corpus::new(0x5A60_0001);
+    for index in 0..256 {
+        let bytes = corpus.mutate(seed);
+        let path = dir.write(fixed.len() + index, "svg", &bytes);
+        let _ = open_svg_file(&path);
+    }
+}
+
+#[test]
+fn malformed_psd_corpus_never_panics() {
+    let mut color_length = psd_header(1, 1, 1, 8, 3);
+    color_length.extend_from_slice(&u32::MAX.to_be_bytes());
+    let mut resource_length = psd_header(1, 1, 1, 8, 3);
+    resource_length.extend_from_slice(&0u32.to_be_bytes());
+    resource_length.extend_from_slice(&u32::MAX.to_be_bytes());
+
+    let fixed = [
+        b"8BPS".to_vec(),
+        b"8BPS\x00".to_vec(),
+        b"8BPS\x00\x02".to_vec(),
+        psd_header(0, 1, 1, 8, 3),
+        psd_header(1, 0, 0, 8, 3),
+        psd_header(1, 1, 1, 8, 1),
+        psd_header(1, 1, 1, 32, 3),
+        color_length,
+        resource_length,
+        psd_with_layer_count(128),
+    ];
+    let dir = CorpusDir::new("psd");
+    for (index, bytes) in fixed.iter().enumerate() {
+        let path = dir.write(index, "psd", bytes);
+        let _ = load_psd_file(&path);
+    }
+
+    let seed = psd_seed();
+    let mut corpus = Corpus::new(0x9D50_0001);
+    for index in 0..256 {
+        let bytes = corpus.mutate(&seed);
+        let path = dir.write(fixed.len() + index, "psd", &bytes);
+        let _ = load_psd_file(&path);
     }
 }

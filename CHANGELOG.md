@@ -66,8 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.rpsd` projects are exempt so a large legitimate project still opens,
   including when one is added as artwork to another project.
 - A deterministic malformed-input corpus feeds fixed framing mistakes and
-  256 seeded mutations into the DXF, PDF, and PostScript entry points. A
-  parser must return a result or an error, never panic.
+  256 seeded mutations into every vector import entry point: DXF, PDF,
+  PostScript, SVG, and PSD. SVG and PSD cases are written to temporary
+  files for their loaders. A parser must return a result or an error,
+  never panic.
 - The CutBear panel shows a recent-job ledger of up to 50 finished, failed,
   and cancelled jobs with path counts and messages. The ledger is restored
   with the queue and survives a project switch.
