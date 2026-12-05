@@ -20,6 +20,17 @@ pub const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
 /// into an equally enormous cut plan after parsing.
 pub const MAX_IMPORT_PATHS: usize = 50_000;
 
+/// Whether `path` is CutBear's own layered project format.
+///
+/// A native project is not imported artwork: it is read by the project
+/// loader, has its own recovery path, and may legitimately be larger than an
+/// external SVG or PDF. The untrusted-input cap must not apply to it.
+pub fn is_native_project_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("rpsd"))
+}
+
 /// Checks the size of a file before an importer reads it.
 ///
 /// `format` names the importer in the error, such as `DXF` or `SVG`.
@@ -83,6 +94,14 @@ mod tests {
 
         assert!(error.contains("import limit"), "{error}");
         assert!(check_import_byte_len(MAX_IMPORT_BYTES as usize, "PDF").is_ok());
+    }
+
+    #[test]
+    fn native_projects_are_distinct_from_imported_formats() {
+        assert!(is_native_project_path(Path::new("shop-sign.rpsd")));
+        assert!(is_native_project_path(Path::new("SHOP-SIGN.RPSD")));
+        assert!(!is_native_project_path(Path::new("shop-sign.svg")));
+        assert!(!is_native_project_path(Path::new("shop-sign.psd")));
     }
 
     #[test]
