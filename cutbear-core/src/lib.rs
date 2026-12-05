@@ -16,6 +16,7 @@ pub mod eps;
 pub mod error;
 pub mod geometry;
 pub mod import;
+pub mod machine_file;
 pub mod materials;
 pub mod model;
 pub mod offset;
@@ -40,6 +41,10 @@ pub use eps::{EpsImport, import_eps_str, load_eps};
 pub use error::PlotterError;
 pub use geometry::{Bounds, polyline_length};
 pub use import::{DxfImport, PdfImport, import_dxf_str, import_pdf_bytes, load_dxf, load_pdf};
+pub use machine_file::{
+    MAX_MACHINES, MACHINES_DIR_ENV, MachineFileError, MachineProfile, load_machine_profiles,
+    machines_directory,
+};
 pub use materials::{MATERIAL_PRESETS, MaterialPreset, material};
 pub use model::{CutJob, Point, Polyline};
 pub use offset::{MAX_OFFSET_DISTANCE, OffsetError, OffsetResult, offset_polylines};
