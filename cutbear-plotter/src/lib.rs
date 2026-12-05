@@ -15,6 +15,8 @@ mod error;
 pub mod flatten;
 pub mod profile;
 pub mod serial;
+pub mod svg_cut;
+pub mod text_outline;
 pub mod trace;
 pub mod transport;
 pub mod worker;

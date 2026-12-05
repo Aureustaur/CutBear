@@ -9,3 +9,5 @@ cutbear-core = { path = "../cutbear-core", version = "=0.1.2" }
 editor-core.workspace = true
 serde.workspace = true
 serial2.workspace = true
+resvg.workspace = true
+cosmic-text.workspace = true
