@@ -229,8 +229,15 @@ Implemented in this repository:
 - A local print-to-CutBear spool. The standalone app watches a per-user
   folder (`CUTBEAR_SPOOL` overrides it) for RPSD, SVG, PDF, AI, DXF, EPS,
   PS, and PSD files. It waits for a stable write, opens only a clean
-  project, and moves handled files into `processed` or `failed`. Raster
-  handoffs, CUPS/IPP, and a virtual print queue are not implemented yet.
+  project, and moves handled files into `processed` or `failed`.
+- A local IPP print endpoint at
+  `ipp://127.0.0.1:8631/printers/cutbear` (`CUTBEAR_IPP_ADDR` overrides
+  it). It accepts PDF, PostScript, and SVG print jobs, stores the document
+  atomically in the spool, and answers with a completed IPP job. Add it as an
+  IPP printer, for example with
+  `lpadmin -p CutBear -E -v ipp://127.0.0.1:8631/printers/cutbear`.
+  Automatic CUPS queue registration, discovery, and raster handoffs are not
+  implemented yet.
 - Direct SVG cutting, raster tracing, selection cuts, grid copies,
   true-shape nested copies with quarter-turn rotations, mirroring, tiling,
   registration crosses, and the operator-confirmed batch queue. Nesting is

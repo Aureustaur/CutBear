@@ -3,6 +3,7 @@
 mod app;
 mod autosave;
 mod design_tools;
+mod print_endpoint;
 mod queue_store;
 mod spool_watch;
 
@@ -37,7 +38,7 @@ fn main() -> eframe::Result {
         match arg {
             "-h" | "--help" => {
                 println!(
-                    "CutBear {}\n\nUsage: cutbear [FILE...]\n\nOpens ImageBear RPSD/PSD projects, SVG, PDF, DXF, EPS, or images.",
+                    "CutBear {}\n\nUsage: cutbear [FILE...]\n\nOpens ImageBear RPSD/PSD projects, SVG, PDF, DXF, EPS, or images.\n\nA local print endpoint runs at ipp://127.0.0.1:8631/printers/cutbear; set CUTBEAR_IPP_ADDR to change it.",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());

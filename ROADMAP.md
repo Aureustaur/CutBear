@@ -61,6 +61,13 @@ No release has been cut for these yet, so they are in `main` and covered by
 - The CutBear panel lists the newest 50 finished, failed, and cancelled jobs
   with their path counts and messages. The ledger is restored with the queue
   and kept when a different project is opened.
+- A local IPP print endpoint at
+  `ipp://127.0.0.1:8631/printers/cutbear`, with
+  `CUTBEAR_IPP_ADDR` as an override. It answers printer and job attributes,
+  accepts Print-Job and Create-Job plus Send-Document for PDF, PostScript,
+  and SVG, and writes the document atomically into the watched spool. The
+  existing stability and clean-project rules then apply. It is loopback-only
+  and rejects formats CutBear cannot import.
 
 ## Shipped in 0.1.5
 
@@ -116,7 +123,7 @@ item with a newly proposed extension.
 | 2 | Resumable, persistent send queue and job ledger | **Existing + new; shipped** | The queue now saves its captured sheets, machine, port, and per-sheet path checkpoint to `queue.json`, restores an unfinished batch after a restart, and resumes after the paths already flushed. The CutBear panel shows a recent-job ledger. Physical resume behavior still needs a cutter run. |
 | 3 | Import boundary hardening plus a real-world compatibility corpus | **Existing + new; started** | A 64 MiB file/buffer cap runs before SVG, PSD, raster, PDF/AI, DXF, and EPS/PS parsing; native `.rpsd` projects are exempt. DXF, PDF, and   PostScript stop collecting at 50,000 paths, and one DXF path is capped at 250,000 points by its declared count and by accumulation. They also have a 20-second cooperative parser deadline. SVG and PSD run in a child CutBear process that converts them to native RPSD, and a 20-second deadline kills and reaps the child, so no parser outlives a timeout. A deterministic seeded malformed-input corpus covers all five vector importers, DXF, PDF, PostScript, SVG, and PSD. SVG still needs a path budget before its conversion; a corpus of real SVG/PDF/AI/EPS/DXF/PSD files remains. |
 | 4 | True-shape nesting plus media and roll-utilization tracking | **Existing + new; shipped** | True-shape copy nesting is in the layout and the CutBear panel: copies are placed by their actual cut segments with 0/90/180/270 rotations instead of a bounding-box grid, capped at 100 parts and 20,000 points. A part can nest inside a larger closed hole. The loaded roll's width, remaining length, and consumption are tracked in the panel, saved with the queue, and restored after a restart; an empty roll stops the preview. A stock of separate rolls, offcut inventory, and common-line cutting remain. Material is the recurring cost, so those remaining pieces still matter. |
-| 5 | Virtual cutter or print-to-CutBear endpoint | **New; started** | The desktop app watches a local spool folder and opens stable RPSD, SVG, PDF, AI, DXF, EPS, PS, and PSD files when the current project is clean, moving handled files to `processed` or `failed`. `CUTBEAR_SPOOL` overrides the per-user default. Raster handoffs, CUPS/IPP, and a virtual print queue remain. |
+| 5 | Virtual cutter or print-to-CutBear endpoint | **New; shipped** | The desktop app watches a local spool folder and opens stable RPSD, SVG, PDF, AI, DXF, EPS, PS, and PSD files when the current project is clean, moving handled files to `processed` or `failed`. A loopback IPP endpoint also accepts PDF, PostScript, and SVG print jobs and writes them atomically into that spool; `CUTBEAR_SPOOL` and `CUTBEAR_IPP_ADDR` override the defaults. Automatic CUPS queue registration, discovery, and raster handoffs remain. |
 | 6 | Native USB discovery, cutter status, and reconnect | **Existing** | Serial, TCP, and CUPS exist, but native USB and state feedback do not. Reconnect and status reduce failed jobs caused by disappearing ports. |
 | 7 | Color-separated and multi-tool production flows | **Existing** | Real multicolor and layered-vinyl work still needs manual splitting. Per-color jobs and tool-change sequencing are needed for production use. |
 | 8 | Camera or scan-assisted print-and-cut | **Existing** | Manual two-mark registration is the remaining print-and-cut friction. This is hardware-gated but closes a complete workflow. |

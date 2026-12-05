@@ -15,8 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It accepts RPSD, SVG, PDF, AI, DXF, EPS, PS, and PSD files, waits until
   the size and modification time are stable, and opens a file only when the
   current project is clean and no dialog or cut is active. Handled files move
-  into `processed` or `failed` beside the spool. Raster handoffs, CUPS/IPP,
-  and a virtual print queue remain.
+  into `processed` or `failed` beside the spool. Raster handoffs remain.
+- A local IPP print endpoint. The app serves
+  `ipp://127.0.0.1:8631/printers/cutbear` (`CUTBEAR_IPP_ADDR` overrides
+  it), answers printer and job attributes, and accepts Print-Job and
+  Create-Job plus Send-Document for PDF, PostScript, and SVG. It writes the
+  document atomically into the spool, so the existing stability and
+  clean-project rules still apply. The endpoint is loopback-only and rejects
+  formats CutBear cannot import.
 - Loaded-roll tracking. The CutBear panel records the physical vinyl
   length, the remaining length, and the consumed length. A cut length is
   limited to what is left, an empty roll stops the preview, and a finished

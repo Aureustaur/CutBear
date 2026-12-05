@@ -18,6 +18,7 @@ use cutbear_ui::{CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, show
 
 use crate::autosave::AutosaveState;
 use crate::design_tools::DesignTools;
+use crate::print_endpoint::PrintEndpoint;
 use crate::queue_store::QueueStore;
 use crate::spool_watch::SpoolWatcher;
 use editor_core::{
@@ -106,6 +107,7 @@ pub struct CutBearApp {
     design: DesignTools,
     queue: QueueStore,
     spool: SpoolWatcher,
+    print: PrintEndpoint,
 }
 
 impl CutBearApp {
@@ -129,6 +131,8 @@ impl CutBearApp {
             let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
             cut.set_machines(machines, warning);
         }
+        let spool = SpoolWatcher::system();
+        let print = PrintEndpoint::system(spool.directory().map(Path::to_path_buf));
         let mut app = Self {
             doc: None,
             doc_path: None,
@@ -143,9 +147,13 @@ impl CutBearApp {
             raster_import: RasterImportDialog::default(),
             design: DesignTools::default(),
             queue: QueueStore::system(),
-            spool: SpoolWatcher::system(),
+            spool,
+            print,
         };
         if let Some(error) = app.spool.take_error() {
+            app.status = Some(error);
+        }
+        if let Some(error) = app.print.take_error() {
             app.status = Some(error);
         }
         if let Some(path) = initial_files.first() {
@@ -619,7 +627,8 @@ impl CutBearApp {
         }
     }
 
-    fn open_path(&mut self, path: &Path) {
+    /// Opens `path` and reports whether it became the current document.
+    fn open_path(&mut self, path: &Path) -> bool {
         let extension = path
             .extension()
             .and_then(|value| value.to_str())
@@ -627,7 +636,7 @@ impl CutBearApp {
             .unwrap_or_default();
         if let Err(error) = check_import_file(path, "artwork") {
             self.status = Some(format!("Open failed: {error}"));
-            return;
+            return false;
         }
         let mut import_warnings = Vec::new();
         let result = match extension.as_str() {
@@ -675,9 +684,11 @@ impl CutBearApp {
                         import_warnings.join("; ")
                     )
                 });
+                true
             }
             Err(error) => {
                 self.status = Some(format!("Open failed: {error}"));
+                false
             }
         }
     }
@@ -717,10 +728,7 @@ impl CutBearApp {
             return false;
         }
 
-        let before = self.doc_sequence;
-        self.open_path(&path);
-        let opened =
-            self.doc_sequence != before && self.doc_path.as_deref() == Some(path.as_path());
+        let opened = self.open_path(&path);
         match self.spool.finish(&path, opened) {
             Ok(moved) => {
                 if opened {
@@ -960,6 +968,12 @@ impl CutBearApp {
                         directory.display()
                     ));
             }
+            if let Some(uri) = self.print.uri() {
+                ui.label(RichText::new("Print").small().color(TEXT_MUTED))
+                    .on_hover_text(format!(
+                        "Add {uri} as an IPP printer. A print job is stored in the spool and opened when the project is clean."
+                    ));
+            }
             if self.doc.is_some() && ui.button("Add Artwork...").clicked() {
                 add_artwork_requested = true;
             }
@@ -1052,6 +1066,17 @@ impl CutBearApp {
                     "Save an RPSD, SVG, PDF, AI, DXF, EPS, PS, or PSD here from another app; CutBear opens it when the current project is clean.",
                 );
             }
+            if let Some(uri) = self.print.uri() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Print endpoint: {uri}"))
+                        .small()
+                        .color(TEXT_MUTED),
+                )
+                .on_hover_text(
+                    "Add this URI as an IPP printer in a design app; a print job is stored in the spool and opened when the current project is clean.",
+                );
+            }
             ui.add_space(20.0);
             ui.label(
                 RichText::new(
@@ -1076,6 +1101,9 @@ impl CutBearApp {
 impl eframe::App for CutBearApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some(error) = self.print.take_error() {
+            self.status = Some(error);
+        }
         if self.spool.directory().is_some() {
             ctx.request_repaint_after(crate::spool_watch::SCAN_INTERVAL);
         }
@@ -1754,6 +1782,7 @@ mod tests {
             design: DesignTools::default(),
             queue: QueueStore::new(PathBuf::new()),
             spool: SpoolWatcher::new(None),
+            print: PrintEndpoint::disabled(),
         }
     }
 
@@ -1764,14 +1793,18 @@ mod tests {
 
     impl TempArtwork {
         fn svg(label: &str, contents: &str) -> Self {
+            Self::file(label, "svg", contents)
+        }
+
+        fn file(label: &str, extension: &str, contents: &str) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "cutbear-add-artwork-{label}-{}",
                 std::process::id()
             ));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).expect("create artwork test directory");
-            let path = dir.join("artwork.svg");
-            fs::write(&path, contents).expect("write artwork test SVG");
+            let path = dir.join(format!("artwork.{extension}"));
+            fs::write(&path, contents).expect("write artwork test file");
             Self { dir, path }
         }
     }
@@ -2024,6 +2057,91 @@ mod tests {
         assert!(processed.exists());
         assert!(!artwork.path.exists());
         assert_eq!(app.doc_path.as_deref(), Some(processed.as_path()));
+    }
+
+    #[test]
+    fn an_unreadable_spool_file_moves_into_failed() {
+        let artwork = TempArtwork::file("spool-failed", "pdf", "not a PDF");
+        let mut app = app_for_new_project("Spool", 2.0, 2.0, CutUnits::Inches);
+        app.new_project.open = false;
+        app.spool = SpoolWatcher::new(Some(artwork.dir.clone()));
+        let start = Instant::now();
+
+        assert!(!app.poll_spool_at(start));
+        assert!(!app.poll_spool_at(start + Duration::from_millis(2_000)));
+
+        assert!(app.doc.is_none());
+        assert!(app.doc_path.is_none());
+        assert!(!artwork.path.exists());
+        assert!(artwork.dir.join("failed").join("artwork.pdf").exists());
+        assert!(!artwork.dir.join("processed").join("artwork.pdf").exists());
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|status| status.contains("Open failed"))
+        );
+    }
+
+    #[test]
+    fn a_dirty_project_defers_a_spool_file_until_it_is_saved() {
+        let artwork = TempArtwork::svg(
+            "spool-dirty",
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50" viewBox="0 0 100 50">
+                <rect x="0" y="0" width="100" height="50" fill="#000"/>
+            </svg>"##,
+        );
+        let mut app = app_for_new_project("Spool", 2.0, 2.0, CutUnits::Inches);
+        app.create_new_project();
+        app.new_project.open = false;
+        app.autosave = AutosaveState::with_store(
+            crate::autosave::RecoveryStore::new(artwork.dir.join("autosave")),
+            Duration::ZERO,
+        );
+        let active = app.doc.as_ref().expect("new project").active_layer_id;
+        assert!(
+            app.doc
+                .as_mut()
+                .expect("new project")
+                .duplicate_layer(active)
+                .is_some()
+        );
+        assert!(
+            app.autosave
+                .is_dirty(app.doc.as_ref().expect("new project"))
+        );
+        let before_name = app.doc.as_ref().expect("new project").name.clone();
+        let before_sequence = app.doc_sequence;
+        app.spool = SpoolWatcher::new(Some(artwork.dir.clone()));
+        let start = Instant::now();
+
+        assert!(!app.poll_spool_at(start));
+        assert!(!app.poll_spool_at(start + Duration::from_millis(2_000)));
+
+        assert!(artwork.path.exists());
+        assert_eq!(app.doc.as_ref().expect("dirty project").name, before_name);
+        assert_eq!(app.doc_sequence, before_sequence);
+        assert!(app.doc_path.is_none());
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|status| status.contains("save the current project"))
+        );
+
+        app.autosave
+            .save_now(app.doc.as_mut().expect("dirty project"), None)
+            .expect("save the dirty project");
+        assert!(
+            !app.autosave
+                .is_dirty(app.doc.as_ref().expect("saved project"))
+        );
+
+        assert!(app.poll_spool_at(start + Duration::from_millis(3_000)));
+
+        let processed = artwork.dir.join("processed").join("artwork.svg");
+        assert!(processed.exists());
+        assert!(!artwork.path.exists());
+        assert_eq!(app.doc_path.as_deref(), Some(processed.as_path()));
+        assert!(app.doc_sequence > before_sequence);
     }
 
     #[test]

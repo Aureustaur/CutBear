@@ -20,6 +20,11 @@ cloud API. The highest-risk surfaces are:
 
 - RPSD, PSD, SVG, PDF, DXF, and image parsers.
 - Serial, TCP, CUPS, and protocol-file transports.
+- The loopback-only IPP print endpoint. It accepts only PDF, PostScript,
+  and SVG jobs, caps the request at the import limit, and writes into the
+  local spool.
 - Archive extraction and file-writing paths.
 
-Only send plotter jobs to devices and addresses you control.
+Only send plotter jobs to devices and addresses you control. Keep the IPP
+endpoint bound to a loopback address; it has no authentication or remote
+access control.
