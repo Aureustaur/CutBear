@@ -1,7 +1,5 @@
 <div align="center">
-  <img src="assets/cutbear-icon.svg" alt="CutBear app icon" width="64" />
-  <br />
-  <img src="assets/cutbear-logo.svg" alt="CutBear logo" width="180" />
+  <img src="assets/cutbear-logo.svg" alt="CutBear logo" width="180" height="180" />
 
   # CutBear
 

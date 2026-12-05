@@ -11,9 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The branding rollout is complete. The README header now shows both the
-  square app icon and the primary logo, and a new Branding section documents
-  the SVG assets, their intended use, and the native icon formats derived from
+- The branding rollout is complete. The README header now shows the primary
+  logo, and the new Branding section documents both the square app icon and the
+  primary logo, their intended use, and the native icon formats derived from
   the 1024 px source.
 - Every portable archive now carries both `cutbear-logo.svg` and
   `cutbear-icon.svg`. The Linux packaging check fails if either SVG is
