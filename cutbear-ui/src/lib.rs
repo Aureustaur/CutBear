@@ -1457,7 +1457,7 @@ fn section(ui: &mut egui::Ui, label: &str) {
 }
 
 fn layer_is_traceable(layer: &Layer) -> bool {
-    layer.as_raster().is_some() || layer.is_text() || layer.is_smart_object()
+    layer.as_raster().is_some() || layer.is_smart_object()
 }
 
 fn show_source(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> bool {
@@ -3548,7 +3548,8 @@ mod tests {
     use cutbear_core::{CAMM1_CM12, CAMM1_CM24, CUSTOM_CUTTER_ID, SerialParity};
     use cutbear_plotter::CutSheet;
     use editor_core::{
-        Affine2D, MarqueeMode, PixelRect, SelectionOp, VectorContent, VectorFill, VectorPath,
+        Affine2D, MarqueeMode, PixelRect, SelectionOp, TextLayer, VectorContent, VectorFill,
+        VectorPath,
     };
 
     fn tiled_state() -> CutBearState {
@@ -3815,6 +3816,27 @@ mod tests {
         assert_eq!(state.layout.origin_y_mm, 100.0);
         assert_eq!(state.settings, CAMM1_CM12.default_settings());
         assert!(state.preview_dirty);
+    }
+
+    #[test]
+    fn text_layers_are_not_raster_traced_by_default() {
+        let mut doc = CanvasDoc::new_blank("Text", 360, 220, None);
+        doc.dpi = 25.4;
+        doc.add_text_layer(
+            "Text Artwork",
+            TextLayer::new(
+                "O8",
+                [40.0, 110.0],
+                ColorRgba8::BLACK,
+                doc.width,
+                doc.height,
+            ),
+        );
+
+        let layer = doc.active_layer().expect("text layer");
+
+        assert!(layer.is_text());
+        assert!(!layer_is_traceable(layer));
     }
 
     #[test]

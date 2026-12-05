@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cutbear_core::{CutJob, CutterProfile, Point, Protocol, encode_protocol, load_dxf, load_pdf};
+use cutbear_core::{
+    CutJob, CutterProfile, Point, Polyline, Protocol, encode_protocol, load_dxf, load_pdf,
+};
 use cutbear_plotter::{SerialTransport, cut_layers, spawn_job};
 use cutbear_ui::{
     CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, format_dimension, show_cutbear_panel,
@@ -796,8 +798,7 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
     if let Some(polylines) = paths {
         let stroke = Stroke::new(1.6, Color32::from_rgb(30, 30, 28));
         for polyline in polylines {
-            let points: Vec<egui::Pos2> = polyline
-                .points
+            let points: Vec<egui::Pos2> = display_points(polyline)
                 .iter()
                 .map(|point: &Point| {
                     pos2(
@@ -838,6 +839,16 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
             TEXT_MUTED,
         );
     }
+}
+
+/// Vertices to draw for the full path, with the closing edge included for a
+/// closed loop. The encoder adds that edge itself, so the preview must too.
+fn display_points(polyline: &Polyline) -> Vec<Point> {
+    let mut points = polyline.points.clone();
+    if polyline.closed && points.len() > 1 && points.first() != points.last() {
+        points.push(points[0]);
+    }
+    points
 }
 
 /// Fits `width_mm` by `height_mm` inside `available`, preserving the aspect.
@@ -899,6 +910,24 @@ mod tests {
             (actual - expected).abs() < 1.0e-3,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn closed_paths_draw_their_closing_edge() {
+        let square = Polyline {
+            points: vec![
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(10.0, 10.0),
+                Point::new(0.0, 10.0),
+            ],
+            closed: true,
+        };
+
+        let points = display_points(&square);
+
+        assert_eq!(points.len(), 5);
+        assert_eq!(points.first(), points.last());
     }
 
     #[test]
