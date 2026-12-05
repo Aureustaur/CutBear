@@ -128,7 +128,7 @@ impl CutBearApp {
             doc_sequence: 0,
             cut,
             status: Some(
-                "Create a new project, open a PhotoBear project, or drop in SVG, PDF, DXF, EPS, or image artwork."
+                "Create a new project, open a PhotoBear project, or drop in SVG, PDF, AI, DXF, EPS, or image artwork."
                     .to_string(),
             ),
             new_project: NewProjectDialog::default(),
@@ -146,8 +146,8 @@ impl CutBearApp {
             .add_filter(
                 "Projects, vector & images",
                 &[
-                    "rpsd", "psd", "svg", "pdf", "dxf", "eps", "ps", "png", "jpg", "jpeg", "webp",
-                    "gif", "tif", "tiff", "bmp", "tga", "ico",
+                    "rpsd", "psd", "svg", "pdf", "ai", "dxf", "eps", "ps", "png", "jpg", "jpeg",
+                    "webp", "gif", "tif", "tiff", "bmp", "tga", "ico",
                 ],
             )
             .pick_file()
@@ -162,8 +162,8 @@ impl CutBearApp {
             .add_filter(
                 "Vector & images",
                 &[
-                    "svg", "pdf", "dxf", "eps", "ps", "png", "jpg", "jpeg", "webp", "gif", "tif",
-                    "tiff", "bmp", "tga", "ico",
+                    "svg", "pdf", "ai", "dxf", "eps", "ps", "png", "jpg", "jpeg", "webp", "gif",
+                    "tif", "tiff", "bmp", "tga", "ico",
                 ],
             )
             .pick_file()
@@ -529,7 +529,7 @@ impl CutBearApp {
                 }
                 ui.label(
                     RichText::new(
-                        "Creates a transparent project at 25.4 dpi. Add SVG, PDF, DXF, or image artwork from the header.",
+                        "Creates a transparent project at 25.4 dpi. Add SVG, PDF, AI, DXF, or image artwork from the header.",
                     )
                     .small()
                     .color(TEXT_MUTED),
@@ -575,7 +575,7 @@ impl CutBearApp {
                 import_warnings = imported.warnings;
                 imported.doc
             }),
-            "pdf" => load_pdf(path).map(|imported| {
+            "pdf" | "ai" => load_pdf(path).map(|imported| {
                 import_warnings = imported.warnings;
                 imported.doc
             }),
@@ -832,7 +832,7 @@ impl CutBearApp {
             ui.add_space(12.0);
             ui.label(
                 RichText::new(
-                    "Drop a PhotoBear .rpsd, PSD, SVG, PDF, DXF, EPS, or image into this window.",
+                    "Drop a PhotoBear .rpsd, PSD, SVG, PDF, AI, DXF, EPS, or image into this window.",
                 )
                     .color(TEXT_MUTED),
             );
@@ -1095,7 +1095,7 @@ fn add_artwork_to_doc(target: &mut CanvasDoc, path: &Path) -> Result<(usize, Vec
 
     let (source, warnings) = match extension.as_str() {
         "svg" => (open_svg_file(path)?, Vec::new()),
-        "pdf" => {
+        "pdf" | "ai" => {
             let imported = load_pdf(path)?;
             (imported.doc, imported.warnings)
         }

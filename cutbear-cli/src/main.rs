@@ -570,7 +570,7 @@ fn load_document(path: &Path) -> Result<CanvasDoc, String> {
             }
             imported.doc
         }),
-        "pdf" => load_pdf(path).map(|imported| {
+        "pdf" | "ai" => load_pdf(path).map(|imported| {
             for warning in &imported.warnings {
                 eprintln!("warning: {warning}");
             }
@@ -643,7 +643,7 @@ fn print_help() {
          Global options:\n\
            --units mm|in               units for lengths, speeds, and printed values\n\
          \n\
-         Inputs: RPSD, PSD, SVG, PDF, DXF, PNG, JPEG, WebP, GIF, TIFF, BMP, TGA, ICO\n\
+         Inputs: RPSD, PSD, SVG, PDF, AI, DXF, PNG, JPEG, WebP, GIF, TIFF, BMP, TGA, ICO\n\
          Lengths and printed values use --units (millimetres by default); an\n\
          explicit mm or in suffix on a value overrides it.\n\
          Encode options:\n\
