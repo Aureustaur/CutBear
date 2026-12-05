@@ -822,7 +822,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "cutbear-app"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cutbear-core",
  "cutbear-plotter",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "cutbear-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cutbear-core",
  "cutbear-plotter",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "cutbear-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cosmic-text 0.19.0",
  "flate2",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "cutbear-plotter"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cosmic-text 0.19.0",
  "cutbear-core",
@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "cutbear-ui"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cutbear-core",
  "cutbear-plotter",

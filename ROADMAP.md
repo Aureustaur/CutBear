@@ -1,6 +1,6 @@
 # CutBear Roadmap
 
-Last updated: 2026-12-05 (0.1.4)
+Last updated: 2026-12-05 (0.1.5)
 
 This document covers CutBear and the cutter-facing plotter surface. It is a
 planning document, not a release commitment. "Shipped" means the feature is in
@@ -15,6 +15,16 @@ verified on a physical cutter.
 - **Hardware-gated:** acceptance requires a physical cutter.
 - **Candidate:** recently discussed, not yet ranked.
 - **Later:** useful after the foundations above.
+
+## Shipped in 0.1.5
+
+- Completed the branding rollout. The README shows both the app icon and
+  primary logo, and a new Branding section documents the SVG sources and
+  derived platform icons.
+- Every portable archive carries `cutbear-logo.svg` and
+  `cutbear-icon.svg`; Linux, Windows, and macOS packaging all copy both.
+- The 1024 px icon remains the single raster source for the Windows `.ico`,
+  macOS `.icns`, and Debian hicolor icon.
 
 ## Shipped in 0.1.4
 
@@ -31,7 +41,7 @@ verified on a physical cutter.
 - Reproducible Linux packages, post-publish asset verification, release-note
   platform detection, and Windows/macOS workspace checks in CI.
 
-## Remaining After 0.1.4
+## Remaining After 0.1.5
 
 - Physical cutter acceptance on CM-24/GP-GL/DMPL hardware, including force,
   speed, multi-pass, score/through, and stop-on-disconnect behavior. This is

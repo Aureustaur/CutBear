@@ -20,7 +20,7 @@ if [ ! -f "target/release/cutbear" ] || [ ! -f "target/release/cutbear-cli" ]; t
   echo "release binaries are missing; run cargo build --release --locked first" >&2
   exit 1
 fi
-if [ ! -f "assets/cutbear-logo.svg" ] || [ ! -f "assets/cutbear-icon-1024.png" ]; then
+if [ ! -f "assets/cutbear-logo.svg" ] || [ ! -f "assets/cutbear-icon.svg" ] || [ ! -f "assets/cutbear-icon-1024.png" ]; then
   echo "release artwork is missing" >&2
   exit 1
 fi
@@ -35,10 +35,10 @@ mkdir -p "$stage/cutbear/assets" release
 
 cp target/release/cutbear target/release/cutbear-cli "$stage/cutbear/"
 cp README.md LICENSE "$stage/cutbear/"
-cp assets/cutbear-logo.svg "$stage/cutbear/assets/"
+cp assets/cutbear-logo.svg assets/cutbear-icon.svg "$stage/cutbear/assets/"
 chmod 0755 "$stage/cutbear/cutbear" "$stage/cutbear/cutbear-cli"
 chmod 0644 "$stage/cutbear/README.md" "$stage/cutbear/LICENSE" \
-  "$stage/cutbear/assets/cutbear-logo.svg"
+  "$stage/cutbear/assets/cutbear-logo.svg" "$stage/cutbear/assets/cutbear-icon.svg"
 
 tar --sort=name \
   --mtime="@${epoch}" \

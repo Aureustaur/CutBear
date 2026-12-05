@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-05
+
+### Added
+
+- The branding rollout is complete. The README header now shows both the
+  square app icon and the primary logo, and a new Branding section documents
+  the SVG assets, their intended use, and the native icon formats derived from
+  the 1024 px source.
+- Every portable archive now carries both `cutbear-logo.svg` and
+  `cutbear-icon.svg`. The Linux packaging check fails if either SVG is
+  missing, and the Windows and macOS packaging steps copy both files.
+- The 1024 px icon remains the single raster source for
+  `packaging/cutbear.ico`, the macOS `AppIcon.icns`, and the Debian hicolor
+  application icon, so all platform icons stay visually aligned.
+- This release finishes the branding work introduced in 0.1.4: the mark is now
+  documented, packaged, and present in every download rather than only in the
+  application and installer files.
+
+### Changed
+
+- README installation names, the compatibility matrix, the roadmap, and the
+  generated release notes now target 0.1.5 and
+  `cutbear_0.1.5_amd64.deb`.
+- Archive contents documentation now names both SVG branding files instead of
+  only the logo.
+
 ## [0.1.4] - 2026-12-05
 
 ### Added
@@ -192,6 +218,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CutBear now consumes PhotoBear's `editor-core` document engine at the tagged `v1.1.0` release instead of sharing a workspace with the PhotoBear application.
 - CutBear releases no longer depend on PhotoBear's release workflow or archive names.
 
+[0.1.5]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.5
 [0.1.4]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.4
 [0.1.0]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.0
 [0.1.2]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.2

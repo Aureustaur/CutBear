@@ -9,9 +9,9 @@ name = "cutbear"
 path = "src/main.rs"
 
 [dependencies]
-cutbear-ui = { path = "../cutbear-ui", version = "=0.1.4" }
-cutbear-core = { path = "../cutbear-core", version = "=0.1.4" }
-cutbear-plotter = { path = "../cutbear-plotter", version = "=0.1.4" }
+cutbear-ui = { path = "../cutbear-ui", version = "=0.1.5" }
+cutbear-core = { path = "../cutbear-core", version = "=0.1.5" }
+cutbear-plotter = { path = "../cutbear-plotter", version = "=0.1.5" }
 editor-core.workspace = true
 eframe.workspace = true
 egui.workspace = true

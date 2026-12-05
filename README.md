@@ -1,4 +1,6 @@
 <div align="center">
+  <img src="assets/cutbear-icon.svg" alt="CutBear app icon" width="64" />
+  <br />
   <img src="assets/cutbear-logo.svg" alt="CutBear logo" width="180" />
 
   # CutBear
@@ -6,7 +8,7 @@
   **Standalone, local-first sign-vinyl cutting for signs, decals, and apparel**
 </div>
 
-CutBear is version 0.1.4 and lives in its own repository at
+CutBear is version 0.1.5 and lives in its own repository at
 [github.com/morganlowe/CutBear](https://github.com/morganlowe/CutBear).
 
 CutBear is the local-first sign-vinyl cutting companion to
@@ -21,6 +23,22 @@ EPS and PostScript are read by CutBear's own `cutbear-core` importer rather
 than the engine, so a vector file like `ohgeeze.eps` cuts its true cubic
 curves. It does not bundle or launch the ImageBear application. The tagged
 engine is fetched by Cargo during a source build.
+
+## Branding
+
+CutBear's current mark is shipped as two layered SVGs:
+
+- [`assets/cutbear-logo.svg`](assets/cutbear-logo.svg) is the primary logo used
+  in this README and in the documentation.
+- [`assets/cutbear-icon.svg`](assets/cutbear-icon.svg) is the square application
+  icon used by the desktop app, portable archives, and package metadata.
+- [`assets/cutbear-icon-1024.png`](assets/cutbear-icon-1024.png) is the raster
+  source for `packaging/cutbear.ico` and the macOS `AppIcon.icns`; the Debian
+  package installs it as the application icon.
+
+Every portable archive includes both SVG files. The Windows installer and macOS
+application bundle use native icon formats generated from the 1024 px source
+during release packaging.
 
 ## Which App Do I Need?
 
@@ -47,16 +65,16 @@ Download the latest CutBear build from the
 
 | Platform | Asset | Run |
 | :--- | :--- | :--- |
-| Linux x86_64 | `cutbear_0.1.4_amd64.deb` | `sudo apt install ./cutbear_0.1.4_amd64.deb` |
+| Linux x86_64 | `cutbear_0.1.5_amd64.deb` | `sudo apt install ./cutbear_0.1.5_amd64.deb` |
 | Linux x86_64 | `cutbear-linux-x86_64.tar.gz` | Extract, then run `./cutbear/cutbear` |
 | Windows x86_64 | `cutbear-windows-x86_64-setup.exe` | Run the installer |
 | Windows x86_64 | `cutbear-windows-x86_64.zip` | Extract, then run `cutbear.exe` |
 | macOS Apple Silicon | `cutbear-macos-aarch64.zip` | Extract `CutBear.app` and drag it to Applications |
 
 Each archive contains the `cutbear` desktop application, `cutbear-cli`, this
-README, the project license, and the CutBear logo. SHA-256 manifests are
-published beside every archive. The macOS build is unsigned, so the first
-launch may require right-clicking the app and choosing Open. The CLI is the
+README, the project license, and both the CutBear logo and app icon. SHA-256
+manifests are published beside every archive. The macOS build is unsigned, so
+the first launch may require right-clicking the app and choosing Open. The CLI is the
 `cutbear-cli` file beside the app in the macOS archive.
 
 ## Workspace

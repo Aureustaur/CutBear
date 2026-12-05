@@ -125,7 +125,7 @@ jobs:
           mkdir -p release dist/cutbear/assets
           cp target/release/cutbear.exe target/release/cutbear-cli.exe dist/cutbear/
           cp README.md LICENSE dist/cutbear/
-          cp assets/cutbear-logo.svg dist/cutbear/assets/
+          cp assets/cutbear-logo.svg assets/cutbear-icon.svg dist/cutbear/assets/
           (cd dist && 7z a "../release/${matrix_artifact}" cutbear)
           sed "s/@VERSION@/${version}/g" packaging/cutbear.iss.in > packaging/cutbear.iss
           iscc="$(command -v iscc || true)"
@@ -148,7 +148,7 @@ jobs:
           cp target/release/cutbear-cli dist/cutbear-cli
           cp README.md LICENSE dist/
           sed "s/@VERSION@/${version}/g" packaging/cutbear-Info.plist.in > "$app/Contents/Info.plist"
-          cp assets/cutbear-logo.svg "$app/Contents/Resources/"
+          cp assets/cutbear-logo.svg assets/cutbear-icon.svg "$app/Contents/Resources/"
           iconset="$(mktemp -d)/AppIcon.iconset"
           mkdir -p "$iconset"
           for size in 16 32 128 256 512; do
