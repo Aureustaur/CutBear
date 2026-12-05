@@ -8,11 +8,16 @@
 //! the plan. Raster artwork and selections are traced to closed outlines before
 //! the shared placement and validation pass.
 
+use std::collections::HashMap;
+
+use cutbear_core::Calibration;
 use editor_core::{
     Affine2D, CanvasDoc, ColorRgba8, Layer, LayerId, LayerKind, VectorContent, VectorFill,
-    svg_cut_geometry,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::svg_cut::svg_cut_geometry;
+use crate::text_outline;
 
 use crate::flatten::{Point, Polyline, flatten_path};
 use crate::profile::CutterProfile;
@@ -24,6 +29,37 @@ pub const MAX_CUT_POINTS: usize = 500_000;
 
 /// Maximum number of sheets one tiled layout may produce.
 pub const MAX_TILES: usize = 100;
+
+/// What a layer contributes to a cut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayerRole {
+    /// Cut the layer through the media.
+    #[default]
+    Through,
+    /// Score the layer as a fold line before the outline is cut.
+    Score,
+    /// Leave the layer out of the job.
+    Ignore,
+}
+
+impl LayerRole {
+    /// Every role, in the order the layer control cycles through them.
+    pub const ALL: [Self; 3] = [Self::Through, Self::Score, Self::Ignore];
+
+    /// Short label for the layer control and CLI.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Through => "Through cut",
+            Self::Score => "Score",
+            Self::Ignore => "Ignore",
+        }
+    }
+
+    /// Whether the layer contributes geometry at all.
+    pub const fn cuts(self) -> bool {
+        !matches!(self, Self::Ignore)
+    }
+}
 
 /// Flattening error allowed when smoothing curves, in millimetres.
 pub const CUT_TOLERANCE_MM: f32 = 0.05;
@@ -56,6 +92,11 @@ pub struct CutLayout {
     pub tile_overlap_mm: f32,
     /// Add registration crosses to every tiled sheet.
     pub registration_marks: bool,
+    /// Per-machine scale and origin correction. It is applied after the job
+    /// is placed on the media and before copies are made, so a corrected job
+    /// is validated against the same media it is cut on.
+    #[serde(default)]
+    pub calibration: Calibration,
 }
 
 impl Default for CutLayout {
@@ -73,6 +114,7 @@ impl Default for CutLayout {
             tile_oversized: true,
             tile_overlap_mm: 5.0,
             registration_marks: true,
+            calibration: Calibration::identity(),
         }
     }
 }
@@ -109,6 +151,8 @@ pub struct CutLayerInfo {
     pub cuttable: bool,
     /// Whether the layer is an imported SVG tree rather than a PhotoBear path.
     pub is_svg: bool,
+    /// Whether the layer is live editable text cut from its glyph outlines.
+    pub is_text: bool,
 }
 
 /// A validated cut ready for encoding and sending.
@@ -130,6 +174,36 @@ pub struct CutPlan {
     pub preview_polylines: Vec<Polyline>,
     /// Imported SVG features that direct cutting could not apply.
     pub warnings: Vec<String>,
+}
+
+/// Outline and score jobs built from the same document in one pass.
+///
+/// A mixed sign puts fold lines on a [`LayerRole::Score`] layer and the
+/// outline on a [`LayerRole::Through`] layer. Both plans share the placement,
+/// so the score job runs first on the loaded media and the outline is cut on
+/// the same origin. Either side is absent when no layer has that role.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CutFlow {
+    /// Fold-line job, scored before the outline is cut.
+    pub score: Option<CutPlan>,
+    /// Outline job cut through the media.
+    pub cut: Option<CutPlan>,
+}
+
+impl CutFlow {
+    /// Whether neither role contributed geometry.
+    pub fn is_empty(&self) -> bool {
+        self.score.is_none() && self.cut.is_none()
+    }
+
+    /// Jobs in the order they are sent: score first, then cut through.
+    pub fn jobs(&self) -> Vec<CutJob> {
+        self.score
+            .iter()
+            .chain(self.cut.iter())
+            .map(|plan| plan.job.clone())
+            .collect()
+    }
 }
 
 /// One numbered sheet produced by splitting oversized artwork.
@@ -193,8 +267,8 @@ impl CutPlan {
     }
 }
 
-/// Lists vector layers in document order, bottom to top, including hidden
-/// layers and imported SVG layers.
+/// Lists vector and text layers in document order, bottom to top, including
+/// hidden layers and imported SVG layers.
 pub fn cut_layers(doc: &CanvasDoc) -> Vec<CutLayerInfo> {
     let mut out = Vec::new();
     collect_layers(&doc.layers, 0, true, &mut out);
@@ -229,6 +303,20 @@ fn collect_layers(
                     visible,
                     cuttable,
                     is_svg,
+                    is_text: false,
+                });
+            }
+            LayerKind::Text(text) => {
+                out.push(CutLayerInfo {
+                    id: layer.id,
+                    name: layer.name.clone(),
+                    depth,
+                    color: Some(text.color),
+                    path_count: 0,
+                    visible,
+                    cuttable: true,
+                    is_svg: false,
+                    is_text: true,
                 });
             }
             LayerKind::Group(group) => {
@@ -264,6 +352,15 @@ pub fn build_cut_plan(
     layout: CutLayout,
     settings: CutterSettings,
 ) -> Result<CutPlan, PlotterError> {
+    build_plan_for(doc, selected, layout, settings)
+}
+
+fn build_plan_for(
+    doc: &CanvasDoc,
+    selected: &[LayerId],
+    layout: CutLayout,
+    settings: CutterSettings,
+) -> Result<CutPlan, PlotterError> {
     let mm_per_px = validate_layout(doc, layout)?;
     let scale = layout.scale_percent / 100.0;
     let doc_to_mm = Affine2D::scale(mm_per_px * scale, mm_per_px * scale);
@@ -278,35 +375,42 @@ pub fn build_cut_plan(
         let Some(layer) = doc.layer(info.id) else {
             continue;
         };
-        let LayerKind::Vector(vector) = &layer.kind else {
-            continue;
-        };
 
-        let transform = then(vector.transform, doc_to_mm);
-        match &vector.content {
-            VectorContent::Path { path, .. } => {
-                let flattened = flatten_path(path, transform, CUT_TOLERANCE_MM);
-                if !flattened.is_empty() {
-                    layer_count += 1;
-                    polylines.extend(flattened);
+        let flattened = match &layer.kind {
+            LayerKind::Vector(vector) => {
+                let transform = then(vector.transform, doc_to_mm);
+                match &vector.content {
+                    VectorContent::Path { path, .. } => {
+                        flatten_path(path, transform, CUT_TOLERANCE_MM)
+                    }
+                    VectorContent::Svg { raw_svg, .. } => match svg_cut_geometry(raw_svg) {
+                        Ok(geometry) => {
+                            warnings.extend(geometry.warnings.iter().map(|feature| {
+                                format!("SVG layer \"{}\": {}", info.name, feature.message())
+                            }));
+                            flatten_path(&geometry.path, transform, CUT_TOLERANCE_MM)
+                        }
+                        Err(error) => {
+                            warnings.push(format!(
+                                "SVG layer \"{}\" could not be read and was not cut: {error}",
+                                info.name
+                            ));
+                            Vec::new()
+                        }
+                    },
                 }
             }
-            VectorContent::Svg { raw_svg, .. } => match svg_cut_geometry(raw_svg) {
-                Ok(geometry) => {
-                    let flattened = flatten_path(&geometry.path, transform, CUT_TOLERANCE_MM);
-                    if !flattened.is_empty() {
-                        layer_count += 1;
-                        polylines.extend(flattened);
-                    }
-                    warnings.extend(geometry.warnings.iter().map(|feature| {
-                        format!("SVG layer \"{}\": {}", info.name, feature.message())
-                    }));
-                }
-                Err(error) => warnings.push(format!(
-                    "SVG layer \"{}\" could not be read and was not cut: {error}",
-                    info.name
-                )),
-            },
+            // Text cuts the font's true Bezier outlines, not traced pixels.
+            LayerKind::Text(text) => flatten_path(
+                &text_outline::outline_paths(text),
+                doc_to_mm,
+                CUT_TOLERANCE_MM,
+            ),
+            _ => continue,
+        };
+        if !flattened.is_empty() {
+            layer_count += 1;
+            polylines.extend(flattened);
         }
     }
 
@@ -318,6 +422,46 @@ pub fn build_cut_plan(
         mm_per_px * scale,
         warnings,
     )
+}
+
+/// Builds the outline and score jobs selected by the per-layer roles.
+///
+/// [`LayerRole::Through`] layers build the outline plan with `settings`, and
+/// [`LayerRole::Score`] layers build the fold-line plan with
+/// `score_settings`. Both plans share `layout`, so the score job can run first
+/// and the outline then follows the same origin. [`LayerRole::Ignore`] layers
+/// contribute nothing. When no role contributes geometry, the result is
+/// [`PlotterError::NoCutLayers`].
+pub fn build_cut_flow(
+    doc: &CanvasDoc,
+    roles: &HashMap<LayerId, LayerRole>,
+    layout: CutLayout,
+    settings: CutterSettings,
+    score_settings: CutterSettings,
+) -> Result<CutFlow, PlotterError> {
+    let mut outline = Vec::new();
+    let mut score = Vec::new();
+    for info in cut_layers(doc) {
+        match roles.get(&info.id).copied().unwrap_or_default() {
+            LayerRole::Through => outline.push(info.id),
+            LayerRole::Score => score.push(info.id),
+            LayerRole::Ignore => {}
+        }
+    }
+    if outline.is_empty() && score.is_empty() {
+        return Err(PlotterError::NoCutLayers);
+    }
+    let cut = if outline.is_empty() {
+        None
+    } else {
+        Some(build_plan_for(doc, &outline, layout, settings)?)
+    };
+    let score = if score.is_empty() {
+        None
+    } else {
+        Some(build_plan_for(doc, &score, layout, score_settings)?)
+    };
+    Ok(CutFlow { score, cut })
 }
 
 /// Builds a cut from the active raster layer's traced outline.
@@ -356,7 +500,14 @@ pub fn build_raster_cut_plan(
     )
 }
 
-/// Builds a cut from the current selection's stored boundary.
+/// Builds a cut from the current selection.
+///
+/// When the selection covers every cuttable vector layer completely, the true
+/// flattened geometry is cut instead of the pixel selection boundary. That
+/// keeps curves smooth and cuts a stroke once along its centreline rather than
+/// outlining both sides. A partial selection, or any selection without vector
+/// layers under it, falls back to the pixel mask, which is what a partial
+/// selection actually covers.
 pub fn build_selection_cut_plan(
     doc: &CanvasDoc,
     layout: CutLayout,
@@ -365,6 +516,19 @@ pub fn build_selection_cut_plan(
     let mm_per_px = validate_layout(doc, layout)?;
     let scale = layout.scale_percent / 100.0;
     let doc_to_mm = Affine2D::scale(mm_per_px * scale, mm_per_px * scale);
+
+    if let Some((covered, layer_count)) = covered_vector_selection(doc) {
+        let polylines = transform_polylines(covered, doc_to_mm);
+        return finish_plan(
+            polylines,
+            layer_count,
+            layout,
+            settings,
+            mm_per_px * scale,
+            Vec::new(),
+        );
+    }
+
     let polylines = transform_polylines(trace_selection(&doc.selection)?, doc_to_mm);
     finish_plan(
         polylines,
@@ -374,6 +538,69 @@ pub fn build_selection_cut_plan(
         mm_per_px * scale,
         Vec::new(),
     )
+}
+
+/// Flattens one cuttable layer's geometry in document pixels, with the layer
+/// transform applied and no physical scale yet.
+fn layer_polylines_px(doc: &CanvasDoc, info: &CutLayerInfo) -> Option<Vec<Polyline>> {
+    let layer = doc.layer(info.id)?;
+    match &layer.kind {
+        LayerKind::Vector(vector) => {
+            let transform = then(vector.transform, Affine2D::IDENTITY);
+            match &vector.content {
+                VectorContent::Path { path, .. } => {
+                    Some(flatten_path(path, transform, CUT_TOLERANCE_MM))
+                }
+                VectorContent::Svg { raw_svg, .. } => svg_cut_geometry(raw_svg)
+                    .ok()
+                    .map(|geometry| flatten_path(&geometry.path, transform, CUT_TOLERANCE_MM)),
+            }
+        }
+        LayerKind::Text(text) => Some(flatten_path(
+            &text_outline::outline_paths(text),
+            Affine2D::IDENTITY,
+            CUT_TOLERANCE_MM,
+        )),
+        _ => None,
+    }
+}
+
+/// Returns the true geometry of every cuttable vector layer when the selection
+/// covers all of it.
+fn covered_vector_selection(doc: &CanvasDoc) -> Option<(Vec<Polyline>, usize)> {
+    if doc.selection.is_empty() {
+        return None;
+    }
+    let mut polylines = Vec::new();
+    let mut layer_count = 0usize;
+    for info in cut_layers(doc) {
+        if !info.visible || !info.cuttable {
+            continue;
+        }
+        let layer = layer_polylines_px(doc, &info)?;
+        if layer.is_empty() {
+            continue;
+        }
+        if !selection_covers(doc, &layer) {
+            return None;
+        }
+        layer_count += 1;
+        polylines.extend(layer);
+    }
+    (!polylines.is_empty()).then_some((polylines, layer_count))
+}
+
+fn selection_covers(doc: &CanvasDoc, polylines: &[Polyline]) -> bool {
+    for polyline in polylines {
+        for point in &polyline.points {
+            let x = point.x.round() as i32;
+            let y = point.y.round() as i32;
+            if doc.selection.sample(x, y) < 128 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Splits already-placed millimetre geometry into overlapping media sheets.
@@ -474,6 +701,26 @@ pub fn tile_cut_plan(
             }
             if sheet_polylines.is_empty() {
                 continue;
+            }
+            // The correction belongs to the machine, so it is applied to the
+            // artwork only. Registration crosses stay in raw media
+            // coordinates so tiled panels still align after trimming.
+            layout.calibration.apply(&mut sheet_polylines);
+            for polyline in &sheet_polylines {
+                for point in &polyline.points {
+                    if point.x < -1.0e-4
+                        || point.y < -1.0e-4
+                        || point.x > layout.media_width_mm + 1.0e-4
+                        || point.y > layout.media_height_mm + 1.0e-4
+                    {
+                        return Err(PlotterError::DoesNotFitMedia {
+                            width_mm: point.x.max(0.0).ceil() as u32,
+                            height_mm: point.y.max(0.0).ceil() as u32,
+                            media_width_mm: layout.media_width_mm.floor() as u32,
+                            media_height_mm: layout.media_height_mm.floor() as u32,
+                        });
+                    }
+                }
             }
             if layout.registration_marks {
                 add_registration_marks(
@@ -770,7 +1017,6 @@ fn finish_plan(
     } else {
         0.0
     };
-    let mut base_length_mm = 0.0f32;
     for polyline in &mut polylines {
         for point in &mut polyline.points {
             if layout.mirror_horizontal {
@@ -779,7 +1025,6 @@ fn finish_plan(
             point.x = layout.origin_x_mm + (point.x - min_x);
             point.y = layout.origin_y_mm + (max_y - point.y);
         }
-        base_length_mm += polyline_length(polyline);
     }
 
     let mut repeated = Vec::with_capacity(path_count);
@@ -798,11 +1043,38 @@ fn finish_plan(
         }
     }
 
+    layout.calibration.apply(&mut repeated);
+    let mut final_min_x = f32::INFINITY;
+    let mut final_min_y = f32::INFINITY;
+    let mut final_max_x = f32::NEG_INFINITY;
+    let mut final_max_y = f32::NEG_INFINITY;
+    for polyline in &repeated {
+        for point in &polyline.points {
+            final_min_x = final_min_x.min(point.x);
+            final_min_y = final_min_y.min(point.y);
+            final_max_x = final_max_x.max(point.x);
+            final_max_y = final_max_y.max(point.y);
+        }
+    }
+    if final_min_x < -1.0e-4
+        || final_min_y < -1.0e-4
+        || final_max_x > layout.media_width_mm + 1.0e-4
+        || final_max_y > layout.media_height_mm + 1.0e-4
+    {
+        return Err(PlotterError::DoesNotFitMedia {
+            width_mm: final_max_x.max(0.0).ceil() as u32,
+            height_mm: final_max_y.max(0.0).ceil() as u32,
+            media_width_mm: layout.media_width_mm.floor() as u32,
+            media_height_mm: layout.media_height_mm.floor() as u32,
+        });
+    }
+    let cut_length_mm = repeated.iter().map(polyline_length).sum::<f32>();
+
     Ok(CutPlan {
         job: CutJob::new(repeated, settings),
         width_mm,
         height_mm,
-        cut_length_mm: base_length_mm * copies as f32,
+        cut_length_mm,
         path_count,
         layer_count,
         preview_polylines,
@@ -986,6 +1258,105 @@ mod tests {
     }
 
     #[test]
+    fn through_and_score_roles_build_two_jobs_in_one_flow() {
+        let mut doc = path_doc(100, 100);
+        let outline = add_square(&mut doc, 0.0, 0.0, 10.0, 10.0, ColorRgba8::BLACK);
+        let fold = add_square(&mut doc, 20.0, 0.0, 20.0, 10.0, ColorRgba8::BLACK);
+        let roles = HashMap::from([(outline, LayerRole::Through), (fold, LayerRole::Score)]);
+
+        let flow = build_cut_flow(
+            &doc,
+            &roles,
+            CutLayout::default(),
+            CutterSettings::new(80, 100),
+            CutterSettings::new(30, 60),
+        )
+        .expect("flow should build");
+
+        let cut = flow.cut.as_ref().expect("an outline job");
+        let score = flow.score.as_ref().expect("a score job");
+        assert_eq!(cut.path_count, 1);
+        assert_eq!(score.path_count, 1);
+        assert_eq!(cut.job.settings.force_gf, 80);
+        assert_eq!(score.job.settings.force_gf, 30);
+        assert_eq!(score.job.settings.speed_mm_s, 60);
+        assert!((cut.width_mm - 10.0).abs() < 1e-4);
+        assert!((score.width_mm - 20.0).abs() < 1e-4);
+
+        let jobs = flow.jobs();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].settings.force_gf, 30, "the score job runs first");
+        assert_eq!(jobs[1].settings.force_gf, 80);
+    }
+
+    #[test]
+    fn ignored_layers_are_left_out_of_the_flow() {
+        let mut doc = path_doc(100, 100);
+        let outline = add_square(&mut doc, 0.0, 0.0, 10.0, 10.0, ColorRgba8::BLACK);
+        let fold = add_square(&mut doc, 20.0, 0.0, 10.0, 10.0, ColorRgba8::BLACK);
+        let roles = HashMap::from([(outline, LayerRole::Through), (fold, LayerRole::Ignore)]);
+
+        let flow = build_cut_flow(
+            &doc,
+            &roles,
+            CutLayout::default(),
+            CutterSettings::new(80, 100),
+            CutterSettings::new(30, 60),
+        )
+        .expect("flow should build");
+
+        assert!(flow.score.is_none());
+        assert_eq!(flow.cut.expect("an outline job").path_count, 1);
+    }
+
+    #[test]
+    fn a_flow_with_only_score_layers_has_no_outline_job() {
+        let mut doc = path_doc(100, 100);
+        let fold = add_square(&mut doc, 20.0, 0.0, 10.0, 10.0, ColorRgba8::BLACK);
+        let roles = HashMap::from([(fold, LayerRole::Score)]);
+
+        let flow = build_cut_flow(
+            &doc,
+            &roles,
+            CutLayout::default(),
+            CutterSettings::new(80, 100),
+            CutterSettings::new(30, 60),
+        )
+        .expect("a score-only flow should build");
+
+        assert!(flow.cut.is_none());
+        assert_eq!(flow.score.as_ref().expect("a score job").path_count, 1);
+        assert_eq!(flow.jobs().len(), 1);
+    }
+
+    #[test]
+    fn a_flow_with_every_layer_ignored_is_refused() {
+        let mut doc = path_doc(100, 100);
+        let outline = add_square(&mut doc, 0.0, 0.0, 10.0, 10.0, ColorRgba8::BLACK);
+        let roles = HashMap::from([(outline, LayerRole::Ignore)]);
+
+        let result = build_cut_flow(
+            &doc,
+            &roles,
+            CutLayout::default(),
+            CutterSettings::new(80, 100),
+            CutterSettings::new(30, 60),
+        );
+
+        assert!(matches!(result, Err(PlotterError::NoCutLayers)));
+    }
+
+    #[test]
+    fn layer_roles_have_operator_labels() {
+        assert_eq!(LayerRole::Through.label(), "Through cut");
+        assert_eq!(LayerRole::Score.label(), "Score");
+        assert_eq!(LayerRole::Ignore.label(), "Ignore");
+        assert!(LayerRole::Through.cuts());
+        assert!(LayerRole::Score.cuts());
+        assert!(!LayerRole::Ignore.cuts());
+    }
+
+    #[test]
     fn hidden_layers_are_not_cut() {
         let mut doc = path_doc(100, 100);
         let id = add_square(&mut doc, 0.0, 0.0, 10.0, 10.0, ColorRgba8::BLACK);
@@ -1100,6 +1471,22 @@ mod tests {
         assert_eq!(plan.layer_count, 1);
         assert!((plan.width_mm - 10.0).abs() < 1e-4);
         assert!((plan.height_mm - 8.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_selection_covering_a_whole_layer_cuts_its_true_geometry() {
+        let mut doc = path_doc(40, 40);
+        add_square(&mut doc, 10.0, 10.0, 10.0, 10.0, ColorRgba8::BLACK);
+        doc.selection.select_all(40, 40);
+
+        let plan =
+            build_selection_cut_plan(&doc, CutLayout::default(), CutterSettings::new(80, 100))
+                .expect("selection should build");
+
+        assert_eq!(plan.layer_count, 1);
+        assert_eq!(plan.job.polylines.len(), 1);
+        assert_eq!(plan.job.polylines[0].points.len(), 4);
+        assert!((plan.width_mm - 10.0).abs() < 1e-4);
     }
 
     #[test]

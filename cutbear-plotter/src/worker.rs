@@ -171,6 +171,97 @@ where
     })
 }
 
+/// Encodes `jobs` and sends them in order on one worker thread and one
+/// transport. This is what a mixed sign needs: the score job runs first and
+/// the outline is cut on the same loaded media without reopening the port.
+///
+/// Every job is encoded before the worker starts, so an invalid later job
+/// refuses the whole flow instead of cutting the first job and stopping.
+pub fn spawn_flow<T>(
+    profile: CutterProfile,
+    jobs: Vec<CutJob>,
+    transport: T,
+) -> Result<JobHandle, JobStartError>
+where
+    T: Transport + Send + 'static,
+{
+    if jobs.is_empty() {
+        return Err(JobStartError::Encode(PlotterError::EmptyJob));
+    }
+    let mut streams = Vec::with_capacity(jobs.len());
+    for job in &jobs {
+        streams.push(encode_job_chunks(&profile, job).map_err(JobStartError::Encode)?);
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let (tx, rx) = mpsc::channel();
+    let thread = thread::Builder::new()
+        .name("photobear-cut-flow".to_string())
+        .spawn(move || run_flow(streams, transport, worker_cancel, tx))
+        .map_err(JobStartError::Spawn)?;
+
+    Ok(JobHandle {
+        rx,
+        cancel,
+        thread: Some(thread),
+    })
+}
+
+fn run_flow<T: Transport>(
+    streams: Vec<Vec<String>>,
+    mut transport: T,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<JobEvent>,
+) {
+    let total_bytes: usize = streams.iter().flatten().map(String::len).sum();
+    let total_paths: usize = streams
+        .iter()
+        .map(|chunks| chunks.len().saturating_sub(1))
+        .sum();
+    let mut progress = JobProgress {
+        completed_paths: 0,
+        total_paths,
+        bytes_written: 0,
+        total_bytes,
+    };
+
+    for chunks in streams {
+        let mut chunks = chunks.into_iter();
+        let header = chunks.next().expect("encoded job includes a header");
+        if cancel.load(Ordering::SeqCst) {
+            let _ = tx.send(JobEvent::Cancelled(progress));
+            return;
+        }
+        if let Err(error) = transport.write_all(header.as_bytes()) {
+            send_failure(&tx, error, progress);
+            return;
+        }
+        progress.bytes_written += header.len();
+
+        for chunk in chunks {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = tx.send(JobEvent::Cancelled(progress));
+                return;
+            }
+            if let Err(error) = transport.write_all(chunk.as_bytes()) {
+                send_failure(&tx, error, progress);
+                return;
+            }
+            progress.bytes_written += chunk.len();
+            if let Err(error) = transport.flush() {
+                send_failure(&tx, error, progress);
+                return;
+            }
+            progress.completed_paths += 1;
+            if tx.send(JobEvent::Progress(progress)).is_err() {
+                return;
+            }
+        }
+    }
+
+    let _ = tx.send(JobEvent::Finished(progress));
+}
+
 fn run_job<T: Transport>(
     chunks: Vec<String>,
     mut transport: T,
@@ -364,6 +455,60 @@ mod tests {
         fn flush(&mut self) -> Result<(), Self::Error> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_flow_scores_before_it_cuts_on_one_transport() {
+        let score = two_path_job();
+        let cut = two_path_job();
+        let mut expected = encode_job(&CAMM1_CM24, &score).expect("score job should encode");
+        expected.push_str(&encode_job(&CAMM1_CM24, &cut).expect("cut job should encode"));
+        let transport = RecordingTransport::default();
+        let written = Arc::clone(&transport.written);
+        let flush_count = Arc::clone(&transport.flush_count);
+
+        let handle =
+            spawn_flow(CAMM1_CM24, vec![score, cut], transport).expect("flow worker should start");
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        assert_eq!(
+            written.lock().expect("recording lock poisoned").as_slice(),
+            expected.as_bytes()
+        );
+        assert_eq!(flush_count.load(Ordering::SeqCst), 4);
+        assert!(matches!(
+            events.last(),
+            Some(JobEvent::Finished(progress))
+                if progress.completed_paths == 4 && progress.total_paths == 4
+        ));
+    }
+
+    #[test]
+    fn an_empty_flow_fails_before_starting_a_worker() {
+        let result = spawn_flow(CAMM1_CM24, Vec::new(), RecordingTransport::default());
+
+        assert!(matches!(
+            result,
+            Err(JobStartError::Encode(PlotterError::EmptyJob))
+        ));
+    }
+
+    #[test]
+    fn an_invalid_later_job_refuses_the_whole_flow() {
+        let score = two_path_job();
+        let empty = CutJob::new(Vec::new(), CutterSettings::new(80, 100));
+
+        let result = spawn_flow(
+            CAMM1_CM24,
+            vec![score, empty],
+            RecordingTransport::default(),
+        );
+
+        assert!(matches!(
+            result,
+            Err(JobStartError::Encode(PlotterError::EmptyJob))
+        ));
     }
 
     #[test]

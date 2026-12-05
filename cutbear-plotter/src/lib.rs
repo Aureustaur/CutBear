@@ -22,9 +22,9 @@ pub mod transport;
 pub mod worker;
 
 pub use document::{
-    CUT_TOLERANCE_MM, CutLayerInfo, CutLayout, CutPlan, CutSheet, MAX_CUT_POINTS, MAX_TILES,
-    TiledCutPlan, build_cut_plan, build_raster_cut_plan, build_selection_cut_plan, cut_layers,
-    tile_cut_plan,
+    CUT_TOLERANCE_MM, CutFlow, CutLayerInfo, CutLayout, CutPlan, CutSheet, LayerRole,
+    MAX_CUT_POINTS, MAX_TILES, TiledCutPlan, build_cut_flow, build_cut_plan, build_raster_cut_plan,
+    build_selection_cut_plan, cut_layers, tile_cut_plan,
 };
 pub use encode::{CutJob, encode_job, encode_job_chunks, send_job};
 pub use error::PlotterError;
@@ -42,4 +42,4 @@ pub use trace::{
     trace_raster_layer_in_selection, trace_selection,
 };
 pub use transport::{MockTransport, MockTransportError, Transport};
-pub use worker::{JobEvent, JobHandle, JobProgress, JobStartError, spawn_job};
+pub use worker::{JobEvent, JobHandle, JobProgress, JobStartError, spawn_flow, spawn_job};
