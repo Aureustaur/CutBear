@@ -20,4 +20,4 @@ serial2 = "0.2"
 flate2 = "1.1"
 eframe = "0.38"
 egui = "0.38"
-rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
