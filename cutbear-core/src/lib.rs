@@ -10,6 +10,7 @@
 
 pub mod blade;
 pub mod boolean;
+pub mod calibration;
 pub mod encode;
 pub mod eps;
 pub mod error;
@@ -31,6 +32,9 @@ pub mod weeding;
 
 pub use blade::BladeSettings;
 pub use boolean::{BooleanOp, BooleanResult, boolean};
+pub use calibration::{
+    Calibration, calibration_pattern, correction_notes, solve_origin, solve_scale,
+};
 pub use encode::{encode_job, encode_job_chunks, send_job};
 pub use eps::{EpsImport, import_eps_str, load_eps};
 pub use error::PlotterError;
