@@ -240,11 +240,15 @@ Implemented in this repository:
   implemented yet.
 - USB-serial discovery and reconnect. On Linux, `ttyUSB*` and `ttyACM*`
   nodes carry their vendor/product ids and product name from sysfs into the
-  port picker. The list rescans every two seconds, a selected   port that disappears stays selected, and a worker thread makes three
-  bounded attempts to reopen it before reporting failure. The panel stays
-  responsive and shows each opening or waiting attempt; other systems keep
-  the serial-path list without USB metadata. A direct USB bulk transport
-  and live cutter state query are not implemented yet.
+  port picker. The list rescans every two seconds, a selected port that
+  disappears stays selected, and a worker thread makes three bounded
+  attempts to reopen it before reporting failure. The panel stays
+  responsive and shows each opening or waiting attempt. A batch sheet that
+  loses its port after a flushed path automatically reopens the saved port
+  and resumes from that queue checkpoint, up to two times; with no flushed
+  path the sheet fails normally. Other systems keep the serial-path list
+  without USB metadata. A direct USB bulk transport and live cutter state
+  query are not implemented yet.
 - Direct SVG cutting, raster tracing, selection cuts, grid copies,
   true-shape nested copies with quarter-turn rotations, mirroring, tiling,
   registration crosses, and the operator-confirmed batch queue. Nesting is

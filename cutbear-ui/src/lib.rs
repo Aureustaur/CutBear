@@ -39,6 +39,8 @@ pub const MAX_VINYL_WIDTH_MM: f32 = 2_000.0;
 /// Largest physical vinyl length accepted by the CutBear controls, in millimetres.
 pub const MAX_VINYL_LENGTH_MM: f32 = 200_000.0;
 const MAX_SAVED_JOBS: usize = 32;
+/// Most automatic resumes attempted for one batch sheet.
+const MAX_BATCH_RESUME_ATTEMPTS: u8 = 2;
 /// How often the detached port list is scanned again.
 const PORT_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -302,6 +304,22 @@ pub struct CutBatch {
     pub port: Option<PathBuf>,
 }
 
+/// A resume request for a batch sheet that lost its serial port after at
+/// least one flushed path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutResumeRequest {
+    /// Port captured when the batch started.
+    pub port: PathBuf,
+    /// Machine and serial settings captured when the batch started.
+    pub profile: CutterProfile,
+    /// Sheet geometry captured when the batch started.
+    pub job: CutJob,
+    /// Last path the worker flushed before the port was lost.
+    pub completed_paths: usize,
+    /// Total paths in the sheet, including every pass.
+    pub total_paths: usize,
+}
+
 impl CutBatch {
     /// Number of sheets the cutter accepted.
     pub fn sent_count(&self) -> usize {
@@ -444,6 +462,10 @@ pub struct CutBearState {
     queue_dirty: bool,
     /// Last progress checkpoint write, which throttles persistence.
     last_queue_checkpoint: std::time::Instant,
+    /// Automatic resumes already used for each batch-sheet position.
+    resume_attempts: HashMap<usize, u8>,
+    /// A resume the application shell should start after a port loss.
+    auto_resume: Option<CutResumeRequest>,
     /// The active worker, if a job is running.
     job: Option<JobHandle>,
 }
@@ -509,6 +531,8 @@ impl Default for CutBearState {
             ledger: Vec::new(),
             queue_dirty: false,
             last_queue_checkpoint: std::time::Instant::now(),
+            resume_attempts: HashMap::new(),
+            auto_resume: None,
             job: None,
         }
     }
@@ -537,6 +561,8 @@ impl CutBearState {
         self.queue_dirty = dirty;
         self.last_queue_checkpoint = checkpoint;
         self.roll = roll;
+        self.resume_attempts.clear();
+        self.auto_resume = None;
     }
 
     /// Restores an unfinished batch and the recent-job ledger. A `Sending`
@@ -563,6 +589,8 @@ impl CutBearState {
             .count();
         self.batch = Some(batch);
         self.batch_confirm = false;
+        self.resume_attempts.clear();
+        self.auto_resume = None;
         self.status = CutStatus::Working(format!(
             "Restored {pending} pending sheet(s); confirm the next sheet"
         ));
@@ -584,6 +612,11 @@ impl CutBearState {
         std::mem::take(&mut self.queue_dirty)
     }
 
+    /// Takes a resume request produced by a lost batch-sheet port.
+    pub fn take_resume_request(&mut self) -> Option<CutResumeRequest> {
+        self.auto_resume.take()
+    }
+
     /// Number of paths already flushed for the sheet the batch is sending.
     pub fn batch_resume_from(&self) -> usize {
         self.batch
@@ -600,6 +633,50 @@ impl CutBearState {
         self.ledger.insert(0, entry);
         self.ledger.truncate(MAX_LEDGER_ENTRIES);
         self.queue_dirty = true;
+    }
+
+    /// Plans a resume from the saved checkpoint after a serial failure.
+    ///
+    /// A resume is only safe at a path boundary: the failed path is not
+    /// counted, the worker header is rewritten, and every path up to the
+    /// checkpoint is skipped. With no flushed path, a completed sheet, or no
+    /// captured port, the sheet fails normally.
+    fn plan_batch_resume(
+        &mut self,
+        position: usize,
+        completed_paths: usize,
+    ) -> Option<CutResumeRequest> {
+        let batch = self.batch.as_ref()?;
+        if batch.cancelled || batch.current != Some(position) {
+            return None;
+        }
+        let sheet = batch.sheets.get(position)?;
+        if sheet.status != BatchSheetStatus::Sending {
+            return None;
+        }
+        let total_paths = sheet.total_paths();
+        if completed_paths == 0 || completed_paths >= total_paths {
+            return None;
+        }
+        let port = batch.port.clone()?;
+        let profile = batch.profile;
+        let job = sheet.job.clone();
+        let attempt = self.resume_attempts.get(&position).copied().unwrap_or(0);
+        if attempt >= MAX_BATCH_RESUME_ATTEMPTS {
+            return None;
+        }
+        self.resume_attempts.insert(position, attempt + 1);
+        self.status = CutStatus::Working(format!(
+            "Port lost after path {completed_paths} of {total_paths}; reconnecting (attempt {} of {MAX_BATCH_RESUME_ATTEMPTS})...",
+            attempt + 1
+        ));
+        Some(CutResumeRequest {
+            port,
+            profile,
+            job,
+            completed_paths,
+            total_paths,
+        })
     }
 
     fn update_batch_progress(&mut self, completed_paths: usize, terminal: bool) {
@@ -969,6 +1046,20 @@ impl CutBearState {
         self.status = CutStatus::Working(message.into());
     }
 
+    /// Records a worker resumed from a saved path checkpoint.
+    pub fn set_resumed_job(&mut self, job: JobHandle, completed_paths: usize, total_paths: usize) {
+        self.progress = Some(JobProgress {
+            completed_paths,
+            total_paths,
+            bytes_written: 0,
+            total_bytes: 0,
+        });
+        self.status = CutStatus::Working(format!(
+            "Resumed after path {completed_paths} of {total_paths}"
+        ));
+        self.job = Some(job);
+    }
+
     /// Records a started worker and resets progress.
     pub fn set_job(&mut self, job: JobHandle) {
         self.progress = Some(JobProgress::default());
@@ -1053,6 +1144,8 @@ impl CutBearState {
             port: self.effective_port(),
         });
         self.batch_confirm = false;
+        self.resume_attempts.clear();
+        self.auto_resume = None;
         self.queue_dirty = true;
         self.send_batch_sheet(0)
     }
@@ -1081,6 +1174,7 @@ impl CutBearState {
             return None;
         }
         sheet.status = BatchSheetStatus::Pending;
+        self.resume_attempts.remove(&position);
         self.queue_dirty = true;
         self.send_batch_sheet(position)
     }
@@ -1094,6 +1188,8 @@ impl CutBearState {
             return;
         }
         batch.cancelled = true;
+        self.resume_attempts.clear();
+        self.auto_resume = None;
         self.queue_dirty = true;
         let cancelling_sheet = batch.current.is_some();
         for sheet in &mut batch.sheets {
@@ -1139,6 +1235,7 @@ impl CutBearState {
         let Some(position) = batch.current.take() else {
             return;
         };
+        self.resume_attempts.remove(&position);
         let cancelled = batch.cancelled;
         if let Some(sheet) = batch.sheets.get_mut(position) {
             sheet.status = match outcome {
@@ -1234,6 +1331,8 @@ impl CutBearState {
 
         let mut terminal = false;
         let mut outcome = None;
+        let mut resume_request = None;
+        let batch_position = self.batch.as_ref().and_then(|batch| batch.current);
         for event in events {
             let event_terminal = event.is_terminal();
             terminal |= event_terminal;
@@ -1270,10 +1369,22 @@ impl CutBearState {
                 }
                 JobEvent::Failed { message, progress } => {
                     self.progress = Some(progress);
-                    self.status = CutStatus::Failed(message);
-                    outcome = Some(BatchOutcome::Failed);
+                    let resume = batch_position.and_then(|position| {
+                        self.plan_batch_resume(position, progress.completed_paths)
+                    });
+                    if let Some(request) = resume {
+                        resume_request = Some(request);
+                    } else {
+                        self.status = CutStatus::Failed(message);
+                        outcome = Some(BatchOutcome::Failed);
+                    }
                 }
             }
+        }
+        if let Some(request) = resume_request {
+            self.job = None;
+            self.auto_resume = Some(request);
+            return;
         }
         if disconnected && !terminal {
             self.status = CutStatus::Failed("cut worker stopped without a result".to_string());
@@ -4754,6 +4865,46 @@ mod tests {
             batch_statuses(&state),
             vec![BatchSheetStatus::Sent, BatchSheetStatus::Pending]
         );
+    }
+
+    #[test]
+    fn a_lost_batch_port_resumes_from_the_saved_checkpoint() {
+        let mut state = tiled_state();
+        state.selected_port = Some(PathBuf::from("/dev/ttyUSB0"));
+        assert!(state.start_batch().is_some());
+        if let Some(batch) = state.batch.as_mut() {
+            batch.sheets[0].job.passes = 2;
+        }
+        let total = state.batch.as_ref().expect("batch").sheets[0].total_paths();
+
+        let request = state
+            .plan_batch_resume(0, 1)
+            .expect("a flushed checkpoint should resume");
+
+        assert_eq!(request.completed_paths, 1);
+        assert_eq!(request.total_paths, total);
+        assert_eq!(request.port, PathBuf::from("/dev/ttyUSB0"));
+        let batch = state.batch.as_ref().expect("batch");
+        assert_eq!(batch.current, Some(0));
+        assert_eq!(batch.sheets[0].status, BatchSheetStatus::Sending);
+        assert!(matches!(state.status, CutStatus::Working(_)));
+
+        assert!(state.plan_batch_resume(0, 1).is_some());
+        assert!(
+            state.plan_batch_resume(0, 1).is_none(),
+            "a sheet should stop resuming after the attempt limit"
+        );
+    }
+
+    #[test]
+    fn a_failed_batch_sheet_without_a_checkpoint_does_not_resume() {
+        let mut state = tiled_state();
+        state.selected_port = Some(PathBuf::from("/dev/ttyUSB0"));
+        assert!(state.start_batch().is_some());
+        let total = state.batch.as_ref().expect("batch").sheets[0].total_paths();
+
+        assert!(state.plan_batch_resume(0, 0).is_none());
+        assert!(state.plan_batch_resume(0, total).is_none());
     }
 
     #[test]

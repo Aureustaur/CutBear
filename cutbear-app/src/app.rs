@@ -116,7 +116,11 @@ pub struct CutBearApp {
 
 enum ConnectEvent {
     Status(String),
-    Connected(JobHandle, String),
+    Connected {
+        job: JobHandle,
+        port: String,
+        resumed: Option<(usize, usize)>,
+    },
     Failed(String),
 }
 
@@ -774,12 +778,22 @@ impl CutBearApp {
     /// Retries a disappearing serial port on a worker thread, then starts
     /// the encoded job. The panel stays responsive and receives progress
     /// events; the job handle is adopted on the UI thread.
-    fn start_serial_connect<F>(&mut self, port: PathBuf, profile: CutterProfile, build: F)
-    where
+    fn start_serial_connect<F>(
+        &mut self,
+        port: PathBuf,
+        profile: CutterProfile,
+        resumed: Option<(usize, usize)>,
+        build: F,
+    ) where
         F: FnOnce(SerialTransport) -> Result<JobHandle, String> + Send + 'static,
     {
         let port_label = port.display().to_string();
-        let initial = format!("Opening {port_label}...");
+        let initial = match resumed {
+            Some((completed, total)) => {
+                format!("Reopening {port_label} to resume after path {completed} of {total}...")
+            }
+            None => format!("Opening {port_label}..."),
+        };
         self.cut.set_connecting(initial.clone());
         self.status = Some(initial);
         let serial = profile.serial;
@@ -810,7 +824,11 @@ impl CutBearApp {
                             }
                             match build(transport) {
                                 Ok(job) => {
-                                    let _ = tx.send(ConnectEvent::Connected(job, thread_label));
+                                    let _ = tx.send(ConnectEvent::Connected {
+                                        job,
+                                        port: thread_label,
+                                        resumed,
+                                    });
                                 }
                                 Err(error) => {
                                     let _ = tx.send(ConnectEvent::Failed(error));
@@ -871,9 +889,16 @@ impl CutBearApp {
                 self.status = Some(message);
                 self.connect = Some(rx);
             }
-            ConnectEvent::Connected(job, port) => {
-                self.cut.set_job(job);
-                self.status = Some(format!("Sending cut to {port}"));
+            ConnectEvent::Connected { job, port, resumed } => {
+                if let Some((completed, total)) = resumed {
+                    self.cut.set_resumed_job(job, completed, total);
+                    self.status = Some(format!(
+                        "Resumed after path {completed} of {total}; sending to {port}"
+                    ));
+                } else {
+                    self.cut.set_job(job);
+                    self.status = Some(format!("Sending cut to {port}"));
+                }
             }
             ConnectEvent::Failed(message) => {
                 self.cut.set_error(&message);
@@ -893,10 +918,33 @@ impl CutBearApp {
             self.status = Some("A cut is already running".to_string());
             return;
         }
-        self.start_serial_connect(port, profile, move |transport| {
+        self.start_serial_connect(port, profile, None, move |transport| {
             spawn_job_from(profile, job, completed_paths, transport)
                 .map_err(|error| format!("Could not start cut: {error}"))
         });
+    }
+
+    fn poll_auto_resume(&mut self) {
+        if self.connect.is_some() {
+            return;
+        }
+        let Some(resume) = self.cut.take_resume_request() else {
+            return;
+        };
+        let port = resume.port;
+        let profile = resume.profile;
+        let job = resume.job;
+        let completed_paths = resume.completed_paths;
+        let total_paths = resume.total_paths;
+        self.start_serial_connect(
+            port,
+            profile,
+            Some((completed_paths, total_paths)),
+            move |transport| {
+                spawn_job_from(profile, job, completed_paths, transport)
+                    .map_err(|error| format!("Could not resume cut: {error}"))
+            },
+        );
     }
 
     fn start_cut_flow(&mut self, port: PathBuf, profile: CutterProfile, jobs: Vec<CutJob>) {
@@ -904,7 +952,7 @@ impl CutBearApp {
             self.status = Some("A cut is already running".to_string());
             return;
         }
-        self.start_serial_connect(port, profile, move |transport| {
+        self.start_serial_connect(port, profile, None, move |transport| {
             spawn_flow(profile, jobs, transport)
                 .map_err(|error| format!("Could not start cut: {error}"))
         });
@@ -1192,14 +1240,15 @@ impl eframe::App for CutBearApp {
         if let Some(error) = self.print.take_error() {
             self.status = Some(error);
         }
-        self.poll_connect();
-        if self.connect.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        }
         if self.spool.directory().is_some() {
             ctx.request_repaint_after(crate::spool_watch::SCAN_INTERVAL);
         }
         self.cut.poll();
+        self.poll_connect();
+        self.poll_auto_resume();
+        if self.connect.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         if self.cut.take_queue_dirty()
             && let Err(error) = self.queue.save(&self.cut.queue_snapshot())
         {

@@ -29,8 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   port that disappears stays selected instead of switching to another
   cutter, and a worker thread retries it three times before reporting
   failure. The panel stays responsive and shows "Opening", "Waiting", or
-  "Reconnected" with the attempt number. A direct USB bulk transport and
-  live cutter state query remain hardware-gated.
+  "Reconnected" with the attempt number. A batch sheet that loses its
+  port after a flushed path now reopens the captured port and resumes
+  from that saved queue checkpoint, up to two times, instead of failing
+  the whole sheet; a sheet with no flushed path still fails. A direct USB
+  bulk transport and live cutter state query remain hardware-gated.
 - Loaded-roll tracking. The CutBear panel records the physical vinyl
   length, the remaining length, and the consumed length. A cut length is
   limited to what is left, an empty roll stops the preview, and a finished
