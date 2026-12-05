@@ -53,10 +53,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Imports have an untrusted-input boundary. An imported file or in-memory
   buffer above 64 MiB is refused before it is read or parsed. DXF, PDF, and
   PostScript stop collecting at 50,000 paths, so a compact file cannot
-  allocate millions before rejection. The desktop app and the CLI apply the
-  file limit to SVG, PSD, raster, and the vector importers; native `.rpsd`
-  projects are exempt so a large legitimate project still opens, including
-  when one is added as artwork to another project.
+  allocate millions before rejection. They also have a 20-second parser
+  deadline, checked between chunks of work. The desktop app and the CLI
+  apply the file limit to SVG, PSD, raster, and the vector importers;
+  native `.rpsd` projects are exempt so a large legitimate project still
+  opens, including when one is added as artwork to another project.
+- A deterministic malformed-input corpus feeds fixed framing mistakes and
+  256 seeded mutations into the DXF, PDF, and PostScript entry points. A
+  parser must return a result or an error, never panic.
 - The CutBear panel shows a recent-job ledger of up to 50 finished, failed,
   and cancelled jobs with path counts and messages. The ledger is restored
   with the queue and survives a project switch.

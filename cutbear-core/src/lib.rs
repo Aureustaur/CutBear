@@ -46,8 +46,9 @@ pub use error::PlotterError;
 pub use geometry::{Bounds, polyline_length};
 pub use import::{DxfImport, PdfImport, import_dxf_str, import_pdf_bytes, load_dxf, load_pdf};
 pub use limits::{
-    MAX_IMPORT_BYTES, MAX_IMPORT_PATHS, check_import_byte_len, check_import_file,
-    check_import_size, import_path_limit_error, is_native_project_path, push_import_path,
+    IMPORT_TIMEOUT, ImportTimer, MAX_IMPORT_BYTES, MAX_IMPORT_PATHS, check_import_byte_len,
+    check_import_file, check_import_size, import_path_limit_error, is_native_project_path,
+    push_import_path,
 };
 pub use machine_file::{
     MACHINES_DIR_ENV, MAX_MACHINES, MachineFileError, MachineProfile, load_machine_profiles,

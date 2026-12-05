@@ -27,7 +27,9 @@ use editor_core::{
     VectorFill, VectorPath, VectorSubpath,
 };
 
-use crate::limits::{check_import_byte_len, check_import_size, import_path_limit_error};
+use crate::limits::{
+    ImportTimer, check_import_byte_len, check_import_size, import_path_limit_error,
+};
 
 /// PostScript points per millimetre: the format measures in 1/72 inch.
 const MM_PER_POINT: f32 = 25.4 / 72.0;
@@ -78,8 +80,9 @@ pub fn import_eps_str(text: &str, name: &str) -> Result<EpsImport, String> {
         return Err("the file does not start with a PostScript header".to_string());
     }
     let page = page_bounds(text);
+    let timer = ImportTimer::new("PostScript");
     let mut parser = Parser::new();
-    parser.run(text);
+    parser.run(text, &timer)?;
     if parser.limit_hit {
         return Err(import_path_limit_error("PostScript"));
     }
@@ -169,13 +172,16 @@ impl Parser {
         }
     }
 
-    fn run(&mut self, text: &str) {
-        let tokens = tokenize(text);
+    fn run(&mut self, text: &str, timer: &ImportTimer) -> Result<(), String> {
+        let tokens = tokenize(text, timer)?;
         self.collect_aliases(&tokens);
         let mut stack: Vec<f32> = Vec::new();
-        for token in &tokens {
+        for (step, token) in tokens.iter().enumerate() {
+            if step.is_multiple_of(4096) {
+                timer.check()?;
+            }
             if self.limit_hit {
-                return;
+                return Ok(());
             }
             match token {
                 Token::Number(value) => stack.push(*value),
@@ -198,11 +204,12 @@ impl Parser {
                         .unwrap_or_else(|| word.clone());
                     self.operator(&operator, &mut stack);
                     if self.limit_hit {
-                        return;
+                        return Ok(());
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// Records `/m { moveto } bind def` style aliases. Illustrator writes
@@ -1002,11 +1009,17 @@ fn finish_glyph(
 }
 
 /// Splits PostScript source into tokens, skipping comments and dictionaries.
-fn tokenize(text: &str) -> Vec<Token> {
+fn tokenize(text: &str, timer: &ImportTimer) -> Result<Vec<Token>, String> {
+    timer.check()?;
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut index = 0;
+    let mut steps = 0usize;
     while index < bytes.len() {
+        steps += 1;
+        if steps.is_multiple_of(4096) {
+            timer.check()?;
+        }
         let byte = bytes[index];
         match byte {
             b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00 => index += 1,
@@ -1075,7 +1088,7 @@ fn tokenize(text: &str) -> Vec<Token> {
             }
         }
     }
-    tokens
+    Ok(tokens)
 }
 
 /// Decodes a PostScript string starting after its opening parenthesis and
@@ -1316,7 +1329,11 @@ fill
 
     #[test]
     fn strings_decode_escapes_and_hex() {
-        let tokens = tokenize("(a\\(b\\)c\\\\d\\101) <41 42>");
+        let tokens = tokenize(
+            "(a\\(b\\)c\\\\d\\101) <41 42>",
+            &ImportTimer::new("PostScript"),
+        )
+        .expect("the PostScript tokenizes");
 
         assert_eq!(
             tokens,
@@ -1442,6 +1459,18 @@ fill
         let scale = MM_PER_POINT;
         assert_close(points[0].pos, [50.0 * scale, 10.0 * scale]);
         assert_close(points[1].pos, [90.0 * scale, 50.0 * scale]);
+    }
+
+    #[test]
+    fn an_expired_postscript_timer_stops_the_parser() {
+        let timer = ImportTimer::with_timeout("PostScript", std::time::Duration::ZERO);
+        let mut parser = Parser::new();
+
+        let error = parser
+            .run("%!PS\n0 0 moveto 1 1 lineto stroke", &timer)
+            .expect_err("the deadline has passed");
+
+        assert!(error.contains("longer than"), "{error}");
     }
 
     #[test]

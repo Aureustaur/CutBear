@@ -265,7 +265,9 @@ Implemented in this repository:
   `.rpsd` projects are not imports and do not get this cap. The in-memory
   importers refuse an oversized buffer. DXF, PDF, and PostScript stop
   collecting at 50,000 paths, so a compact file cannot allocate millions
-  before rejection.
+  before rejection, and a 20-second parser deadline stops a slow parse
+  between chunks of work. A deterministic malformed-input corpus checks
+  that those parsers return a result or an error instead of panicking.
 - Fail-closed sending. Every job starts with a pen-up, cancellation and
   transport failures make a best-effort `PU;` plus flush, and dropping a
   running job lifts the blade before the worker exits.

@@ -8,6 +8,10 @@
 //! geometry is collected, before the extra path is inserted.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// Longest a single parser may run before it is stopped: 20 seconds.
+pub const IMPORT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Largest file, or in-memory buffer, accepted by an importer: 64 MiB.
 ///
@@ -67,6 +71,42 @@ pub fn import_path_limit_error(format: &str) -> String {
     )
 }
 
+/// A cooperative deadline for a synchronous format parser.
+///
+/// Parsers call [`ImportTimer::check`] between chunks of work. A parser
+/// cannot be preempted, so this bounds its wall-clock time without spawning
+/// a thread that would keep running after a timeout.
+pub struct ImportTimer {
+    format: &'static str,
+    started: Instant,
+    timeout: Duration,
+}
+
+impl ImportTimer {
+    pub fn new(format: &'static str) -> Self {
+        Self::with_timeout(format, IMPORT_TIMEOUT)
+    }
+
+    pub fn with_timeout(format: &'static str, timeout: Duration) -> Self {
+        Self {
+            format,
+            started: Instant::now(),
+            timeout,
+        }
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.timeout.is_zero() || self.started.elapsed() > self.timeout {
+            return Err(format!(
+                "the {} import took longer than {} s",
+                self.format,
+                self.timeout.as_secs()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Adds one collected path, refusing it before the vector grows past the cap.
 pub fn push_import_path<T>(paths: &mut Vec<T>, path: T, format: &str) -> Result<(), String> {
     if paths.len() >= MAX_IMPORT_PATHS {
@@ -121,6 +161,15 @@ mod tests {
         assert!(is_native_project_path(Path::new("SHOP-SIGN.RPSD")));
         assert!(!is_native_project_path(Path::new("shop-sign.svg")));
         assert!(!is_native_project_path(Path::new("shop-sign.psd")));
+    }
+
+    #[test]
+    fn an_expired_import_timer_is_an_error() {
+        let timer = ImportTimer::with_timeout("DXF", Duration::ZERO);
+
+        let error = timer.check().expect_err("the deadline has passed");
+
+        assert!(error.contains("longer than"), "{error}");
     }
 
     #[test]

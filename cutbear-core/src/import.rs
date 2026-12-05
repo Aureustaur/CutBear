@@ -12,7 +12,8 @@ use std::path::Path;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 
 use crate::limits::{
-    check_import_byte_len, check_import_size, import_path_limit_error, push_import_path,
+    ImportTimer, check_import_byte_len, check_import_size, import_path_limit_error,
+    push_import_path,
 };
 
 use editor_core::{
@@ -79,7 +80,8 @@ pub fn import_pdf_bytes(bytes: &[u8], name: &str) -> Result<PdfImport, String> {
     if !bytes.starts_with(b"%PDF-") {
         return Err("the file does not start with a PDF header".to_string());
     }
-    let (streams, skipped_streams) = pdf_content_streams(bytes);
+    let timer = ImportTimer::new("PDF");
+    let (streams, skipped_streams) = pdf_content_streams(bytes, &timer)?;
     let mut warnings = Vec::new();
     if skipped_streams > 0 {
         warnings.push(format!(
@@ -98,7 +100,7 @@ pub fn import_pdf_bytes(bytes: &[u8], name: &str) -> Result<PdfImport, String> {
     let mut form_seen = false;
     for content in streams {
         let remaining = crate::limits::MAX_IMPORT_PATHS.saturating_sub(paths.len());
-        let parsed = parse_pdf_content(&content, remaining)?;
+        let parsed = parse_pdf_content(&content, remaining, &timer)?;
         paths.extend(parsed.paths);
         text_seen |= parsed.text;
         image_seen |= parsed.images;
@@ -146,9 +148,11 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
     {
         return Err("binary DXF is not supported; export an ASCII DXF".to_string());
     }
-    let pairs = read_pairs(text)?;
+    let timer = ImportTimer::new("DXF");
+    timer.check()?;
+    let pairs = read_pairs(text, &timer)?;
     let (unit_scale, unit_warning) = dxf_unit_scale(&pairs);
-    let entities = entities_in_section(&pairs);
+    let entities = entities_in_section(&pairs, &timer)?;
 
     let mut warnings = Vec::new();
     if let Some(warning) = unit_warning {
@@ -160,6 +164,9 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
 
     let mut index = 0;
     while index < entities.len() {
+        if index.is_multiple_of(1024) {
+            timer.check()?;
+        }
         let entity = &entities[index];
         match entity.kind.as_str() {
             "LINE" => {
@@ -435,13 +442,16 @@ impl Bounds2 {
     }
 }
 
-fn read_pairs(text: &str) -> Result<Vec<Pair>, String> {
+fn read_pairs(text: &str, timer: &ImportTimer) -> Result<Vec<Pair>, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines();
     let mut pairs = Vec::new();
     let mut line_number = 0usize;
     while let Some(code_line) = lines.next() {
         line_number += 1;
+        if line_number.is_multiple_of(1024) {
+            timer.check()?;
+        }
         let code_line = code_line.trim();
         if code_line.is_empty() {
             continue;
@@ -487,11 +497,14 @@ fn dxf_unit_scale(pairs: &[Pair]) -> (f32, Option<String>) {
     (scale, warning)
 }
 
-fn entities_in_section(pairs: &[Pair]) -> Vec<Entity> {
+fn entities_in_section(pairs: &[Pair], timer: &ImportTimer) -> Result<Vec<Entity>, String> {
     let mut entities = Vec::new();
     let mut in_entities = false;
     let mut index = 0;
     while index < pairs.len() {
+        if index.is_multiple_of(1024) {
+            timer.check()?;
+        }
         if pairs[index].code == 0
             && pairs[index].value == "SECTION"
             && pairs.get(index + 1).is_some_and(|pair| {
@@ -522,7 +535,7 @@ fn entities_in_section(pairs: &[Pair]) -> Vec<Entity> {
         }
         index += 1;
     }
-    entities
+    Ok(entities)
 }
 
 fn number(fields: &[Pair], code: i32) -> Option<f32> {
@@ -696,11 +709,12 @@ fn ellipse_points(center: P, major: P, ratio: f32, start: f32, end: f32, steps: 
     points
 }
 
-fn pdf_content_streams(bytes: &[u8]) -> (Vec<Vec<u8>>, usize) {
+fn pdf_content_streams(bytes: &[u8], timer: &ImportTimer) -> Result<(Vec<Vec<u8>>, usize), String> {
     let mut streams = Vec::new();
     let mut skipped = 0usize;
     let mut index = 0usize;
     while let Some(position) = find_bytes(bytes, b"stream", index) {
+        timer.check()?;
         if position >= 3 && &bytes[position - 3..position] == b"end" {
             index = position + 6;
             continue;
@@ -737,7 +751,7 @@ fn pdf_content_streams(bytes: &[u8]) -> (Vec<Vec<u8>>, usize) {
             streams.push(decoded);
         }
     }
-    (streams, skipped)
+    Ok((streams, skipped))
 }
 
 fn decode_flate(raw: &[u8]) -> Option<Vec<u8>> {
@@ -845,6 +859,7 @@ impl PdfMatrix {
     }
 }
 
+#[derive(Debug)]
 struct PdfParsed {
     paths: Vec<PathShape>,
     max_paths: usize,
@@ -958,14 +973,24 @@ impl PdfPathState {
     }
 }
 
-fn parse_pdf_content(content: &[u8], max_paths: usize) -> Result<PdfParsed, String> {
+fn parse_pdf_content(
+    content: &[u8],
+    max_paths: usize,
+    timer: &ImportTimer,
+) -> Result<PdfParsed, String> {
+    timer.check()?;
     let mut parsed = PdfParsed::new(max_paths);
     let mut path = PdfPathState::new(max_paths);
     let mut operands = Vec::new();
     let mut ctm = PdfMatrix::identity();
     let mut stack = Vec::new();
     let mut index = 0usize;
+    let mut steps = 0usize;
     while index < content.len() {
+        steps += 1;
+        if steps.is_multiple_of(4096) {
+            timer.check()?;
+        }
         let byte = content[index];
         match byte {
             b'\0' | b'\t' | b'\n' | b'\r' | b' ' | b'\x0c' => index += 1,
@@ -1050,7 +1075,7 @@ fn parse_pdf_content(content: &[u8], max_paths: usize) -> Result<PdfParsed, Stri
         }
     }
     parsed.paths = path.take();
-    outline_pdf_text(content, &mut parsed);
+    outline_pdf_text(content, &mut parsed, timer)?;
     if parsed.limit_hit {
         return Err(import_path_limit_error("PDF"));
     }
@@ -1090,7 +1115,11 @@ impl PdfTextState {
     }
 }
 
-fn outline_pdf_text(content: &[u8], parsed: &mut PdfParsed) {
+fn outline_pdf_text(
+    content: &[u8],
+    parsed: &mut PdfParsed,
+    timer: &ImportTimer,
+) -> Result<(), String> {
     let mut numbers = Vec::new();
     let mut names = Vec::new();
     let mut strings = Vec::new();
@@ -1099,8 +1128,13 @@ fn outline_pdf_text(content: &[u8], parsed: &mut PdfParsed) {
     let mut text = PdfTextState::default();
     let mut font = "Helvetica".to_string();
     let mut index = 0usize;
+    let mut steps = 0usize;
 
     while index < content.len() {
+        steps += 1;
+        if steps.is_multiple_of(4096) {
+            timer.check()?;
+        }
         let byte = content[index];
         match byte {
             b'\0' | b'\t' | b'\n' | b'\r' | b' ' | b'\x0c' => index += 1,
@@ -1167,7 +1201,7 @@ fn outline_pdf_text(content: &[u8], parsed: &mut PdfParsed) {
                     &mut stack, parsed,
                 );
                 if parsed.limit_hit {
-                    return;
+                    return Ok(());
                 }
                 numbers.clear();
                 names.clear();
@@ -1176,6 +1210,7 @@ fn outline_pdf_text(content: &[u8], parsed: &mut PdfParsed) {
             _ => index += 1,
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1849,8 +1884,9 @@ mod tests {
             b"\xff\xfe\x00garbage",
             b"<< /Filter /FlateDecode >> stream not-zlib endstream",
         ];
+        let timer = ImportTimer::new("PDF");
         for content in cases {
-            let _ = parse_pdf_content(content, crate::limits::MAX_IMPORT_PATHS);
+            let _ = parse_pdf_content(content, crate::limits::MAX_IMPORT_PATHS, &timer);
             let pdf = pdf_with_stream(&format!("<< /Length {} >>", content.len()), content);
             let _ = import_pdf_bytes(&pdf, "fuzz.pdf");
         }
@@ -1870,6 +1906,16 @@ mod tests {
         let error = import_dxf_str(&text, "many.dxf").expect_err("the path limit stops the import");
 
         assert!(error.contains("path import limit"), "{error}");
+    }
+
+    #[test]
+    fn an_expired_pdf_timer_stops_the_parser() {
+        let timer = ImportTimer::with_timeout("PDF", std::time::Duration::ZERO);
+
+        let error = parse_pdf_content(b"0 0 m 1 1 l S", crate::limits::MAX_IMPORT_PATHS, &timer)
+            .expect_err("the deadline has passed");
+
+        assert!(error.contains("longer than"), "{error}");
     }
 
     #[test]
