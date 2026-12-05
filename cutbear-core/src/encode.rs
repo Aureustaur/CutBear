@@ -10,9 +10,10 @@ use crate::transport::{Transport, pen_up_command};
 
 /// Encodes one job as an absolute CAMM-GL command stream.
 ///
-/// The stream initializes the plotter, selects tool 1, sets force with `!FS`,
-/// sets speed with `VS` in centimetres per second, switches to absolute mode,
-/// and emits `PU`/`PD` moves in plotter units.
+/// The stream initializes the plotter, selects the job's tool station with
+/// `SP`, sets force with `!FS`, sets speed with `VS` in centimetres per
+/// second, switches to absolute mode, and emits `PU`/`PD` moves in plotter
+/// units.
 pub fn encode_job(profile: &CutterProfile, job: &CutJob) -> Result<String, PlotterError> {
     Ok(encode_job_chunks(profile, job)?.concat())
 }
@@ -31,10 +32,16 @@ pub fn encode_job_chunks(
     }
     validate_force(profile, job.settings.force_gf)?;
     let speed_cm_s = validate_speed(profile, job.settings.speed_mm_s)?;
+    if job.tool_station == 0 || job.tool_station > profile.tool_stations {
+        return Err(PlotterError::ToolStationOutOfRange {
+            station: job.tool_station,
+            max: profile.tool_stations,
+        });
+    }
 
     let header = format!(
-        "IN;PU;SP1;!FS{};VS{};PA;",
-        job.settings.force_gf, speed_cm_s
+        "IN;PU;SP{};!FS{};VS{};PA;",
+        job.tool_station, job.settings.force_gf, speed_cm_s
     );
     let passes = job.passes.clamp(1, 10) as usize;
     let mut chunks = Vec::with_capacity(job.polylines.len().saturating_mul(passes) + 1);
@@ -191,6 +198,33 @@ mod tests {
         assert_eq!(
             stream,
             "IN;PU;SP1;!FS80;VS10;PA;PU400,400;PD800,400;PD800,800;PD400,800;PD400,400;PU;"
+        );
+    }
+
+    #[test]
+    fn a_job_selects_its_tool_station_in_the_header() {
+        let profile = CutterProfile {
+            limits: crate::CutterLimits {
+                tool_stations: 2,
+                ..CAMM1_CM24.limits
+            },
+            ..CAMM1_CM24
+        };
+        let job = square_job().with_tool_station(2);
+
+        let stream = encode_job(&profile, &job).expect("station 2 should encode");
+
+        assert!(stream.starts_with("IN;PU;SP2;!FS80;"));
+    }
+
+    #[test]
+    fn rejects_a_tool_station_outside_the_profile() {
+        let job = square_job().with_tool_station(2);
+        let error = encode_job(&CAMM1_CM24, &job).expect_err("station 2 should fail");
+
+        assert_eq!(
+            error,
+            PlotterError::ToolStationOutOfRange { station: 2, max: 1 }
         );
     }
 

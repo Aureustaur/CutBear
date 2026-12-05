@@ -1310,6 +1310,12 @@ impl CutBearState {
         let (Some(score), Some(cut)) = (flow.score, flow.cut) else {
             return Ok(None);
         };
+        let automatic_tool = self.profile().tool_stations >= 2;
+        let cut_label = if automatic_tool {
+            format!("Tool 2 · cut {} path(s)", cut.path_count)
+        } else {
+            format!("Change tool · cut {} path(s)", cut.path_count)
+        };
         let sheets = vec![
             BatchSheet {
                 index: 1,
@@ -1325,7 +1331,7 @@ impl CutBearState {
                 index: 2,
                 column: 1,
                 row: 2,
-                label: format!("Change tool · cut {} path(s)", cut.path_count),
+                label: cut_label,
                 height_mm: cut.height_mm,
                 job: cut.job,
                 status: BatchSheetStatus::Pending,
@@ -1867,8 +1873,13 @@ impl CutBearState {
         if let (Some(correction), Some(plan)) = (correction, flow.score.as_mut()) {
             correction.apply(&mut plan.job.polylines);
         }
-        if let Some(plan) = flow.cut.as_mut() {
-            self.apply_production_to_plan(plan);
+        let automatic_tool = self.profile().tool_stations >= 2 && flow.score.is_some();
+        if let Some(score) = flow.score.as_mut() {
+            score.job.tool_station = 1;
+        }
+        if let Some(cut) = flow.cut.as_mut() {
+            cut.job.tool_station = if automatic_tool { 2 } else { 1 };
+            self.apply_production_to_plan(cut);
         }
         Ok(flow)
     }
@@ -3052,6 +3063,22 @@ fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
                             .changed();
                     }
                 });
+                ui.end_row();
+
+                ui.label("Tool stations");
+                changed |= ui
+                    .add_enabled(
+                        custom.protocol == Protocol::Hpgl,
+                        egui::DragValue::new(&mut custom.tool_stations)
+                            .range(
+                                CustomCutter::MIN_TOOL_STATIONS..=CustomCutter::MAX_TOOL_STATIONS,
+                            )
+                            .speed(1.0)
+                            .update_while_editing(false)
+                            .suffix(" stations"),
+                    )
+                    .on_disabled_hover_text("Only HP-GL / CAMM-GL selects tool stations")
+                    .changed();
                 ui.end_row();
 
                 ui.label("Min force");
@@ -4710,18 +4737,21 @@ fn show_job(
                 .preflight
                 .as_ref()
                 .is_some_and(PreflightReport::has_errors);
+        let has_score = state
+            .layer_roles
+            .values()
+            .any(|role| *role == LayerRole::Score);
+        let automatic_tool = state.profile().tool_stations >= 2;
         let send_label = if let Some(tiling) = &state.tiling {
             format!(
                 "Send sheet {} of {}",
                 state.sheet_index.min(tiling.sheets.len().saturating_sub(1)) + 1,
                 tiling.sheets.len()
             )
-        } else if state
-            .layer_roles
-            .values()
-            .any(|role| *role == LayerRole::Score)
-        {
-            "Score + Send Cut".to_string()
+        } else if has_score && automatic_tool {
+            "Score + Cut (auto tool)".to_string()
+        } else if has_score {
+            "Score, then change tool...".to_string()
         } else {
             "Send Cut".to_string()
         };
@@ -4735,10 +4765,6 @@ fn show_job(
         {
             *action = CutBearAction::OpenInCutBear;
         }
-        let has_score = state
-            .layer_roles
-            .values()
-            .any(|role| *role == LayerRole::Score);
         let has_through = !state.selected_ids(doc).is_empty();
         let can_queue_tools = has_score
             && has_through
@@ -4780,6 +4806,19 @@ fn show_job(
                             profile: state.profile(),
                             job,
                         };
+                    }
+                } else if has_score && !automatic_tool {
+                    match state.start_flow_batch(doc) {
+                        Ok(Some(job)) => {
+                            *action = CutBearAction::Resume {
+                                port,
+                                profile: state.profile(),
+                                job,
+                                completed_paths: 0,
+                            };
+                        }
+                        Ok(None) => {}
+                        Err(error) => state.preview_error = Some(error.to_string()),
                     }
                 } else {
                     let layout = state.layout;
@@ -4981,7 +5020,7 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
         if state.batch_confirm {
             ui.label(
                 RichText::new(format!(
-                    "Cut {sheet_count} sheets one at a time. Load each sheet and confirm before it is sent."
+                    "Cut {sheet_count} jobs one at a time. Load new media or change the tool, then confirm before the next job is sent."
                 ))
                 .small()
                 .color(CS6_TEXT_MUTED),
@@ -5955,6 +5994,40 @@ mod tests {
         );
         assert!(state.batch.is_none());
         assert!(state.tiling.is_some());
+    }
+
+    #[test]
+    fn a_two_station_cutter_uses_automatic_tools_for_score_and_cut() {
+        let mut doc = CanvasDoc::new_blank("Auto tools", 20, 20, None);
+        doc.add_vector_layer(
+            "Outline",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let fold = doc.add_vector_layer(
+            "Fold",
+            VectorContent::Path {
+                path: VectorPath::rectangle(10.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState::default();
+        state.set_layer_role(fold, LayerRole::Score);
+        state.custom_mut().tool_stations = 2;
+        state.select_custom();
+
+        let flow = state
+            .build_flow_for_layout(&doc, state.layout)
+            .expect("the flow should build");
+
+        assert_eq!(flow.score.as_ref().unwrap().job.tool_station, 1);
+        assert_eq!(flow.cut.as_ref().unwrap().job.tool_station, 2);
     }
 
     #[test]

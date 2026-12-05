@@ -213,6 +213,8 @@ where
 /// Encodes `jobs` and sends them in order on one worker thread and one
 /// transport. This is what a mixed sign needs: the score job runs first and
 /// the outline is cut on the same loaded media without reopening the port.
+/// Each job's tool station is selected by its own header, so a profile with
+/// two or more stations changes tools inline.
 ///
 /// Every job is encoded before the worker starts, so an invalid later job
 /// refuses the whole flow instead of cutting the first job and stopping.
@@ -387,8 +389,8 @@ fn send_failure<E: fmt::Display>(tx: &Sender<JobEvent>, error: E, progress: JobP
 mod tests {
     use super::*;
     use crate::{
-        CAMM1_CM24, CutterProfile, CutterSettings, Point, Polyline, Protocol, encode_job,
-        encode_job_chunks, encode_protocol, encode_protocol_chunks,
+        CAMM1_CM24, CutterLimits, CutterProfile, CutterSettings, Point, Polyline, Protocol,
+        encode_job, encode_job_chunks, encode_protocol, encode_protocol_chunks,
     };
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
@@ -445,6 +447,39 @@ mod tests {
             }
         }
         events
+    }
+
+    #[test]
+    fn sends_a_score_and_cut_flow_with_automatic_tool_stations() {
+        let profile = CutterProfile {
+            limits: CutterLimits {
+                tool_stations: 2,
+                ..CAMM1_CM24.limits
+            },
+            ..CAMM1_CM24
+        };
+        let score = two_path_job().with_tool_station(1);
+        let cut = two_path_job().with_tool_station(2);
+        let expected = format!(
+            "{}{}",
+            encode_job(&profile, &score).expect("score should encode"),
+            encode_job(&profile, &cut).expect("cut should encode")
+        );
+        let transport = RecordingTransport::default();
+        let written = Arc::clone(&transport.written);
+        let flush_count = Arc::clone(&transport.flush_count);
+
+        let handle = spawn_flow(profile, vec![score, cut], transport).expect("flow should start");
+        let events = collect_events(&handle);
+        handle.join().expect("flow should exit cleanly");
+
+        let bytes = written.lock().expect("recording lock poisoned");
+        let stream = String::from_utf8_lossy(&bytes);
+        assert_eq!(bytes.as_slice(), expected.as_bytes());
+        assert!(stream.contains("IN;PU;SP1;"));
+        assert!(stream.contains("IN;PU;SP2;"));
+        assert_eq!(flush_count.load(Ordering::SeqCst), 4);
+        assert!(matches!(events.last(), Some(JobEvent::Finished(_))));
     }
 
     #[test]

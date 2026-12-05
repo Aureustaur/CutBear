@@ -50,13 +50,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   visible through-cut layers by fill or stroke colour and builds one
   operator-confirmed job per colour, so changing vinyl waits for a click.
   A mixed score/cut job can also be queued as two steps: score first, then
-  wait for the blade or tool change before cutting the outline. Each colour
-  can request 1–50 copies and shows that colour with its copies in the
-  large preview before the job is queued. Colour queues are unavailable
-  while oversized artwork is tiled, because one colour cannot fit the media
-  as a single sheet; the tiled queue is used instead. Job labels are saved
-  with the queue, and older queues without labels still load. Automatic
-  inline tool changes remain.
+  wait for the blade or tool change before cutting the outline. An HP-GL
+  profile with two or more tool stations instead changes tools inline: the
+  score uses station 1 and the outline station 2 in one automatic send, and
+  the stream carries `SP1` then `SP2`. A one-station profile keeps the
+  confirmed tool change. Custom HP-GL profiles can declare 2–8 stations;
+  GP-GL and DMPL stay at one. Each colour can request 1–50 copies and
+  shows that colour with its copies in the large preview before the job is
+  queued. Colour queues are unavailable while oversized artwork is tiled,
+  because one colour cannot fit the media as a single sheet; the tiled
+  queue is used instead. Job labels are saved with the queue, and older
+  queues without labels still load. Real media and color tests remain
+  hardware validation.
 - True-shape copy nesting. A "True-shape copies" layout switch places
   copies by their actual cut segments instead of their bounding boxes and
   tries 0/90/180/270 degree rotations. The pass is capped at 100 parts and

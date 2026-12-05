@@ -136,6 +136,17 @@ pub fn encode_protocol_chunks(
     if job.polylines.is_empty() {
         return Err(ProtocolError::EmptyJob);
     }
+    if job.tool_station == 0 {
+        return Err(ProtocolError::Encode(
+            "tool stations start at 1".to_string(),
+        ));
+    }
+    if protocol != Protocol::Hpgl && job.tool_station != 1 {
+        return Err(ProtocolError::Encode(format!(
+            "{} does not send a tool-station change",
+            protocol.short_label()
+        )));
+    }
     match protocol {
         Protocol::Hpgl => encode_job_chunks(profile, job)
             .map_err(|error| ProtocolError::Encode(error.to_string())),

@@ -258,8 +258,11 @@ Implemented in this repository:
   operator-confirmed job per colour, with a vinyl swap between jobs, while
   oversized artwork stays with its tiled sheets instead. Each colour can
   request 1–50 copies and be previewed before its job is queued. A mixed
-  score/cut job can also be queued as two steps with a blade or tool
-  change before the outline. Nesting is
+  score/cut job uses its own force and speed. An HP-GL profile with two or
+  more tool stations sends the score on station 1 and the outline on station
+  2 in one automatic stream; a one-station profile queues the tool change and
+  waits for confirmation. Custom HP-GL profiles declare 2–8 tool stations.
+  Nesting is
   capped at 100 parts and 20,000 points, and a part can nest inside a
   larger closed hole. The panel tracks the loaded roll's width, remaining
   length, and consumption, persists it with the queue, and stops the

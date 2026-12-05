@@ -136,7 +136,7 @@ item with a newly proposed extension.
 | 4 | True-shape nesting plus media and roll-utilization tracking | **Existing + new; shipped** | True-shape copy nesting is in the layout and the CutBear panel: copies are placed by their actual cut segments with 0/90/180/270 rotations instead of a bounding-box grid, capped at 100 parts and 20,000 points. A part can nest inside a larger closed hole. The loaded roll's width, remaining length, and consumption are tracked in the panel, saved with the queue, and restored after a restart; an empty roll stops the preview. A stock of separate rolls, offcut inventory, and common-line cutting remain. Material is the recurring cost, so those remaining pieces still matter. |
 | 5 | Virtual cutter or print-to-CutBear endpoint | **New; shipped** | The desktop app watches a local spool folder and opens stable RPSD, SVG, PDF, AI, DXF, EPS, PS, and PSD files when the current project is clean, moving handled files to `processed` or `failed`. A loopback IPP endpoint also accepts PDF, PostScript, and SVG print jobs and writes them atomically into that spool; `CUTBEAR_SPOOL` and `CUTBEAR_IPP_ADDR` override the defaults. Automatic CUPS queue registration, discovery, and raster handoffs remain. |
 | 6 | Native USB discovery, cutter status, and reconnect | **Existing + new; software half shipped** | Linux USB-serial identity, a two-second port rescan, missing-port status, and three bounded reopen attempts on a connection worker are in place. A batch sheet that loses its port after a flushed path automatically reopens and resumes from the saved queue checkpoint, up to two times. The CAMM-1 profiles query `ESC.O` and `ESC.E` for ready, cutting, or fault state, and unsupported profiles say so. Serial, TCP, CUPS, IPP, and the watched spool still carry jobs. A direct USB bulk transport remains hardware-gated, and the status query needs a real cutter run. |
-| 7 | Color-separated and multi-tool production flows | **Existing + new; first slice shipped** | Visible through-cut layers are grouped by fill or stroke colour into one operator-confirmed job per colour, and a mixed score/cut job is queued as score, then a tool-change confirmation, then outline. Colour queues are rejected while oversized artwork is tiled. Each colour can request 1–50 copies and preview that colour with its copies before queueing. Automatic inline tool changes and real media/color tests remain. |
+| 7 | Color-separated and multi-tool production flows | **Existing + new; shipped** | Visible through-cut layers are grouped by fill or stroke colour into one operator-confirmed job per colour, and a mixed score/cut job uses its own force and speed. An HP-GL profile with two or more tool stations changes tools inline, sending the score on station 1 and the outline on station 2; a one-station profile keeps the confirmed tool change. Colour queues are rejected while oversized artwork is tiled. Each colour can request 1–50 copies and preview that colour with its copies before queueing. Real media and color validation remains part of the physical cutter acceptance work. |
 | 8 | Camera or scan-assisted print-and-cut | **Existing** | Manual two-mark registration is the remaining print-and-cut friction. This is hardware-gated but closes a complete workflow. |
 | 9 | SVG fidelity beyond path extraction | **Existing + new** | CSS and external fonts are known gaps; `<use>`, patterns, paint servers, and clip-path flattening are additional real-world failures not yet listed. |
 | 10 | Code signing and macOS notarization | **New** | The macOS build is explicitly unsigned and the release workflow has no OS signing/notarization step. Signing improves trust and install completion. SBOM and signed release artifacts are tracked separately. |
@@ -251,7 +251,9 @@ status notes below track what has shipped.
   registration crosses, sheet navigation, and selected-sheet sending.
 - An operator-confirmed batch queue for tiled sheets, color-separated jobs,
   and score-to-cut tool changes, with per-job labels and status, retry for a
-  failed job, and cancellation of the whole queue.
+  failed job, and cancellation of the whole queue. Multi-station HP-GL
+  profiles change score and cut tools automatically; one-station profiles
+  require the operator's tool-change confirmation.
 - Direct cutting of imported SVG layers, preserving curves, holes, multiple
   subpaths, and layer and group transforms, with warnings for unsupported text,
   clip paths, masks, filters, and embedded images.
@@ -492,7 +494,7 @@ still planned.
 
 ### 9. Color-separated jobs
 
-**Status:** Existing + new; first slice shipped. **Effort:** Medium.
+**Status:** Shipped. **Effort:** Medium.
 
 **Gap:** The Colors section is informational only. Layered-vinyl work needs
 separate jobs or sheet sets per color.
@@ -513,8 +515,13 @@ because one colour cannot fit the media as a single sheet; the tiled queue is
 used instead. Each colour can request 1–50 copies, and a Preview button
 shows that colour with its copies in the large canvas before the job is
 queued. The queue saves colour labels and per-job progress, and retry,
-cancel, and automatic port resume still apply. Score layers stay in the
-separate score-then-cut flow; automatic inline tool changes remain.
+cancel, and automatic port resume still apply. A score layer and outline
+also use their own force and speed. An HP-GL profile with two or more tool
+stations selects them inline: score on station 1 and outline on station 2 in
+one send, with `SP1` and `SP2` in the stream. A one-station profile keeps
+the operator-confirmed tool change. Custom HP-GL profiles declare 2–8
+stations; GP-GL and DMPL stay at one. Real media and color validation is
+tracked with physical cutter acceptance.
 
 ### 10. Print-and-cut alignment
 

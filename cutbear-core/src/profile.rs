@@ -42,6 +42,14 @@ pub struct CutterLimits {
     pub default_force_gf: u16,
     /// Conservative initial speed for a new job.
     pub default_speed_mm_s: u16,
+    /// Tool stations the cutter can select with `SP`.
+    #[serde(default = "default_tool_stations")]
+    pub tool_stations: u8,
+}
+
+/// Tool stations used by a profile when none was saved.
+pub const fn default_tool_stations() -> u8 {
+    1
 }
 
 impl Default for CutterLimits {
@@ -170,6 +178,8 @@ impl CustomCutter {
     pub const MAX_FORCE_GF: u16 = 1_000;
     pub const MIN_SPEED_MM_S: u16 = 10;
     pub const MAX_SPEED_MM_S: u16 = 2_000;
+    pub const MIN_TOOL_STATIONS: u8 = 1;
+    pub const MAX_TOOL_STATIONS: u8 = 8;
     pub const MIN_BAUD_RATE: u32 = 300;
     pub const MAX_BAUD_RATE: u32 = 1_000_000;
 
@@ -206,6 +216,12 @@ impl CustomCutter {
             .default_speed_mm_s
             .clamp(Self::MIN_SPEED_MM_S, self.max_speed_mm_s);
         self.default_speed_mm_s -= self.default_speed_mm_s % 10;
+        self.tool_stations = self
+            .tool_stations
+            .clamp(Self::MIN_TOOL_STATIONS, Self::MAX_TOOL_STATIONS);
+        if self.protocol != Protocol::Hpgl {
+            self.tool_stations = 1;
+        }
 
         self.serial.baud_rate = self
             .serial
@@ -269,6 +285,7 @@ pub const CAMM1_CM12: CutterProfile = CutterProfile {
         max_speed_mm_s: 400,
         default_force_gf: 80,
         default_speed_mm_s: 100,
+        tool_stations: 1,
     },
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
@@ -293,6 +310,7 @@ pub const CAMM1_CM24: CutterProfile = CutterProfile {
         max_speed_mm_s: 400,
         default_force_gf: 80,
         default_speed_mm_s: 100,
+        tool_stations: 1,
     },
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
@@ -318,6 +336,7 @@ pub const CAMM1_GX24: CutterProfile = CutterProfile {
         max_speed_mm_s: 500,
         default_force_gf: 80,
         default_speed_mm_s: 100,
+        tool_stations: 1,
     },
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
@@ -495,6 +514,7 @@ mod tests {
                 max_speed_mm_s: 600,
                 default_force_gf: 120,
                 default_speed_mm_s: 250,
+                tool_stations: 2,
             },
             serial: SerialConfig {
                 baud_rate: 19_200,
@@ -511,6 +531,7 @@ mod tests {
         assert_eq!(profile.max_media_width_mm, 610.0);
         assert_eq!(profile.max_media_length_mm, 1_500.0);
         assert_eq!(profile.default_settings(), CutterSettings::new(120, 250));
+        assert_eq!(profile.tool_stations, 1);
         assert_eq!(profile.serial.baud_rate, 19_200);
     }
 
@@ -527,6 +548,36 @@ mod tests {
 
         assert_eq!(lenient("gpgl"), Protocol::Gpgl);
         assert_eq!(lenient("not-a-dialect"), Protocol::Hpgl);
+    }
+
+    #[test]
+    fn an_hpgl_custom_cutter_keeps_its_tool_stations() {
+        let custom = CustomCutter {
+            limits: CutterLimits {
+                tool_stations: 4,
+                ..CutterLimits::default()
+            },
+            protocol: Protocol::Hpgl,
+            ..CustomCutter::default()
+        };
+
+        assert_eq!(custom.profile().tool_stations, 4);
+    }
+
+    #[test]
+    fn a_non_hpgl_custom_cutter_uses_one_tool_station() {
+        let mut custom = CustomCutter {
+            limits: CutterLimits {
+                tool_stations: 4,
+                ..CutterLimits::default()
+            },
+            protocol: Protocol::Gpgl,
+            ..CustomCutter::default()
+        };
+
+        custom.sanitize();
+
+        assert_eq!(custom.tool_stations, 1);
     }
 
     #[test]
@@ -558,6 +609,7 @@ mod tests {
                 max_speed_mm_s: 0,
                 default_force_gf: 1_000,
                 default_speed_mm_s: 995,
+                tool_stations: 0,
             },
             ..CustomCutter::default()
         };
@@ -572,6 +624,7 @@ mod tests {
         assert_eq!(custom.default_force_gf, 100);
         assert_eq!(custom.max_speed_mm_s, CustomCutter::MIN_SPEED_MM_S);
         assert_eq!(custom.default_speed_mm_s, CustomCutter::MIN_SPEED_MM_S);
+        assert_eq!(custom.tool_stations, CustomCutter::MIN_TOOL_STATIONS);
     }
 
     #[test]

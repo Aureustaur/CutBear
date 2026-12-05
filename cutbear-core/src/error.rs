@@ -35,6 +35,13 @@ pub enum PlotterError {
         /// Requested speed in millimetres per second.
         speed_mm_s: u16,
     },
+    /// The requested tool station is outside the profile.
+    ToolStationOutOfRange {
+        /// Requested tool station, starting at 1.
+        station: u8,
+        /// Number of stations the profile supports.
+        max: u8,
+    },
     /// A transport write or flush failed.
     Transport(String),
     /// A non-HP-GL protocol encoder rejected the job.
@@ -128,6 +135,10 @@ impl fmt::Display for PlotterError {
             Self::SpeedNotWholeCm { speed_mm_s } => write!(
                 f,
                 "speed {speed_mm_s} mm/s is not a whole number of centimetres per second"
+            ),
+            Self::ToolStationOutOfRange { station, max } => write!(
+                f,
+                "tool station {station} is outside the supported range 1..={max}"
             ),
             Self::Transport(message) => write!(f, "transport error: {message}"),
             Self::Protocol(message) => write!(f, "protocol error: {message}"),

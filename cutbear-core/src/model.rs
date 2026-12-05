@@ -46,6 +46,14 @@ pub struct CutJob {
     pub settings: CutterSettings,
     /// Number of times each path is cut.
     pub passes: u8,
+    /// Tool station this job selects, starting at 1.
+    #[serde(default = "default_tool_station")]
+    pub tool_station: u8,
+}
+
+/// Tool station used by a job when none was saved.
+pub const fn default_tool_station() -> u8 {
+    1
 }
 
 impl CutJob {
@@ -55,7 +63,14 @@ impl CutJob {
             polylines,
             settings,
             passes: 1,
+            tool_station: default_tool_station(),
         }
+    }
+
+    /// Selects a tool station for this job.
+    pub fn with_tool_station(mut self, station: u8) -> Self {
+        self.tool_station = station.max(1);
+        self
     }
 
     /// Sets the number of times each path is cut.
