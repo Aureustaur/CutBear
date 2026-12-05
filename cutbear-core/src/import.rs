@@ -1357,6 +1357,43 @@ mod tests {
     }
 
     #[test]
+    fn malformed_pdf_streams_are_skipped_without_panicking() {
+        let cases: &[&[u8]] = &[
+            b"(unterminated string",
+            b"<00ff",
+            b"[1 2 3",
+            b"<< /Length 4 /Kids [1 0 R",
+            b"BT (unterminated) Tj",
+            b"0 0 m 1 1 l 2 2 l S",
+            b"\xff\xfe\x00garbage",
+            b"<< /Filter /FlateDecode >> stream not-zlib endstream",
+        ];
+        for content in cases {
+            let _ = parse_pdf_content(content);
+            let pdf = pdf_with_stream(&format!("<< /Length {} >>", content.len()), content);
+            let _ = import_pdf_bytes(&pdf, "fuzz.pdf");
+        }
+
+        let truncated = b"%PDF-1.4\n4 0 obj\n<< /Length 999 >>\nstream\n(truncated".to_vec();
+        assert!(import_pdf_bytes(&truncated, "truncated.pdf").is_err());
+    }
+
+    #[test]
+    fn malformed_dxf_inputs_are_rejected_without_panicking() {
+        let cases = [
+            "",
+            "0\n",
+            "0\nSECTION\n",
+            "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\nnot-a-number\n",
+            "0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n40\n-5\n0\nENDSEC\n",
+            "0\nSECTION\n2\nENTITIES\n0\nARC\n50\n0\n51\n0\n0\nENDSEC\n",
+        ];
+        for dxf in cases {
+            let _ = import_dxf_str(dxf, "fuzz.dxf");
+        }
+    }
+
+    #[test]
     fn reads_pdf_path_operators_and_converts_points_to_millimetres() {
         let pdf = pdf_with_stream("<< /Length 34 >>", b"0 0 m 100 0 l 100 50 l 0 50 l h S");
         let imported = import_pdf_bytes(&pdf, "square.pdf").expect("import");

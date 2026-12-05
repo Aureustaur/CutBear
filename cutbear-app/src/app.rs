@@ -1724,6 +1724,24 @@ mod tests {
     }
 
     #[test]
+    fn malformed_svg_is_rejected_without_panicking() {
+        let cases = [
+            "<svg",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M",
+            "<svg><path d=\"M0 0 L",
+            "<svg><rect width=\"-1\" height=\"0\" fill=\"url(#missing)\"/></svg>",
+            "<svg><g><path d=\"Z\"/></g></svg>",
+        ];
+        for (index, source) in cases.iter().enumerate() {
+            let artwork = TempArtwork::svg(&format!("fuzz-{index}"), source);
+            let mut target = CanvasDoc::new_blank("Project", 300, 100, None);
+            target.dpi = 25.4;
+
+            let _ = add_artwork_to_doc(&mut target, &artwork.path);
+        }
+    }
+
+    #[test]
     fn add_artwork_rejects_unsupported_files_without_changing_the_project() {
         let mut target = CanvasDoc::new_blank("Project", 300, 100, None);
         let before = target.layers.len();
