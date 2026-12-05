@@ -21,6 +21,7 @@ pub mod import_worker;
 pub mod limits;
 pub mod machine_file;
 pub mod materials;
+pub mod media;
 pub mod model;
 pub mod nesting;
 pub mod offset;
@@ -58,6 +59,7 @@ pub use machine_file::{
     machines_directory,
 };
 pub use materials::{MATERIAL_PRESETS, MaterialPreset, material};
+pub use media::{MAX_ROLL_LENGTH_MM, RollError, RollStock, RollUse};
 pub use model::{CutJob, Point, Polyline};
 pub use nesting::{
     MAX_NEST_PARTS, MAX_NEST_POINTS, NestError, NestOptions, NestResult, NestedPart, nest_copies,

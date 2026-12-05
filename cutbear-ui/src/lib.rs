@@ -11,8 +11,8 @@ use cutbear_core::{
     Bounds, CUSTOM_CUTTER_ID, CUTTER_PROFILES, Calibration as CutBearCalibration, CustomCutter,
     CutJob, CutterProfile, CutterSelection, CutterSettings, MATERIAL_PRESETS, MachineProfile,
     MaterialPreset, PlotterError, Point, Polyline, PreflightOptions, PreflightReport,
-    PrintCutCorrection, ProductionSettings, Protocol, SerialFlowControl, SerialParity, Severity,
-    apply_production, cutter_profile, inspect, material, polyline_length,
+    PrintCutCorrection, ProductionSettings, Protocol, RollStock, SerialFlowControl, SerialParity,
+    Severity, apply_production, cutter_profile, inspect, material, polyline_length,
 };
 use cutbear_plotter::{
     CutFlow, CutLayerInfo, CutLayout, CutPlan, JobEvent, JobHandle, JobProgress, LayerRole,
@@ -28,7 +28,7 @@ use crate::theme::{CS6_BORDER, CS6_TEXT, CS6_TEXT_MUTED, CS6_WELL_BG};
 mod queue;
 pub use queue::{
     JobLedgerEntry, LedgerStatus, MAX_LEDGER_ENTRIES, SEND_QUEUE_VERSION, SavedBatch, SavedProfile,
-    SavedQueue, SavedSheet,
+    SavedQueue, SavedRoll, SavedSheet,
 };
 
 pub use cutbear_core::CutUnits;
@@ -268,6 +268,8 @@ pub struct BatchSheet {
     pub row: u32,
     /// Geometry captured when the batch started.
     pub job: CutJob,
+    /// Sheet length along the roll, in millimetres.
+    pub height_mm: f32,
     /// Current send status.
     pub status: BatchSheetStatus,
     /// Paths the worker flushed before the current attempt stopped.
@@ -352,6 +354,10 @@ pub struct CutBearState {
     pub vinyl_width_mm: f32,
     /// Physical vinyl length, which bounds the usable cut length.
     pub vinyl_length_mm: f32,
+    /// Vinyl left on the loaded roll, in millimetres.
+    pub roll_remaining_mm: f32,
+    /// Vinyl consumed by finished jobs, in millimetres.
+    pub roll_used_mm: f32,
     /// Units used by the linear controls and readouts.
     pub units: CutUnits,
     /// Blade, pass, cleanup, and weeding settings for the next job.
@@ -455,6 +461,8 @@ impl Default for CutBearState {
             layout: CutLayout::default(),
             vinyl_width_mm: selection.profile().max_media_width_mm,
             vinyl_length_mm: 24_998.0,
+            roll_remaining_mm: 24_998.0,
+            roll_used_mm: 0.0,
             units: CutUnits::Millimeters,
             production: ProductionSettings::default(),
             material_id: String::new(),
@@ -511,6 +519,12 @@ impl CutBearState {
         let ledger = std::mem::take(&mut self.ledger);
         let dirty = self.queue_dirty;
         let checkpoint = self.last_queue_checkpoint;
+        let roll = (
+            self.vinyl_width_mm,
+            self.vinyl_length_mm,
+            self.roll_remaining_mm,
+            self.roll_used_mm,
+        );
         *self = Self::default();
         if let Some(mut batch) = batch {
             if let Some(position) = batch.current.take()
@@ -523,6 +537,12 @@ impl CutBearState {
         self.ledger = ledger;
         self.queue_dirty = dirty;
         self.last_queue_checkpoint = checkpoint;
+        (
+            self.vinyl_width_mm,
+            self.vinyl_length_mm,
+            self.roll_remaining_mm,
+            self.roll_used_mm,
+        ) = roll;
     }
 
     /// Restores an unfinished batch and the recent-job ledger. A `Sending`
@@ -531,6 +551,15 @@ impl CutBearState {
         self.ledger = saved.ledger;
         self.ledger.truncate(MAX_LEDGER_ENTRIES);
         self.queue_dirty = false;
+        if let Some(roll) = saved.roll {
+            let length_mm = (roll.remaining_mm + roll.used_mm).clamp(1.0, MAX_VINYL_LENGTH_MM);
+            self.vinyl_width_mm = roll.width_mm.clamp(1.0, MAX_VINYL_WIDTH_MM);
+            self.vinyl_length_mm = length_mm;
+            self.roll_remaining_mm = roll.remaining_mm.clamp(0.0, length_mm);
+            self.roll_used_mm = roll.used_mm.clamp(0.0, length_mm);
+            self.clamp_layout_to_profile();
+            self.preview_dirty = true;
+        }
         let batch = saved.batch?.into_batch();
         if batch.is_finished() {
             return None;
@@ -554,6 +583,11 @@ impl CutBearState {
             version: SEND_QUEUE_VERSION,
             batch: self.batch.as_ref().map(CutBatch::saved),
             ledger: self.ledger.clone(),
+            roll: Some(SavedRoll {
+                width_mm: self.vinyl_width_mm,
+                remaining_mm: self.roll_remaining_mm,
+                used_mm: self.roll_used_mm,
+            }),
         }
     }
 
@@ -885,7 +919,10 @@ impl CutBearState {
         self.vinyl_length_mm = finite_dimension(self.vinyl_length_mm, profile.max_media_length_mm)
             .clamp(1.0, MAX_VINYL_LENGTH_MM);
         let max_cut_width = profile.max_media_width_mm.min(self.vinyl_width_mm);
-        let max_cut_length = profile.max_media_length_mm.min(self.vinyl_length_mm);
+        let max_cut_length = profile
+            .max_media_length_mm
+            .min(self.vinyl_length_mm)
+            .min(self.roll_remaining_mm);
         self.layout.media_width_mm = self
             .layout
             .media_width_mm
@@ -980,6 +1017,7 @@ impl CutBearState {
                 column: sheet.column,
                 row: sheet.row,
                 job: sheet.job.clone(),
+                height_mm: sheet.height_mm,
                 status: BatchSheetStatus::Pending,
                 completed_paths: 0,
             })
@@ -1219,6 +1257,10 @@ impl CutBearState {
             outcome = Some(BatchOutcome::Failed);
             terminal = true;
         }
+        if matches!(outcome, Some(BatchOutcome::Finished)) {
+            let height_mm = self.active_cut_height_mm();
+            self.consume_roll(height_mm);
+        }
         if let Some(outcome) = outcome {
             if self.batch.is_some() {
                 self.finish_batch_sheet(outcome);
@@ -1231,6 +1273,37 @@ impl CutBearState {
         }
         if terminal {
             self.job = None;
+        }
+    }
+
+    fn active_cut_height_mm(&self) -> f32 {
+        if let Some(batch) = &self.batch
+            && let Some(position) = batch.current
+            && let Some(sheet) = batch.sheets.get(position)
+        {
+            return sheet.height_mm;
+        }
+        if let Some(tiling) = &self.tiling
+            && let Some(sheet) = tiling.sheets.get(self.sheet_index)
+        {
+            return sheet.height_mm;
+        }
+        self.preview.as_ref().map_or(0.0, |plan| plan.height_mm)
+    }
+
+    fn consume_roll(&mut self, height_mm: f32) {
+        let Ok(mut roll) = RollStock::with_used(
+            self.vinyl_width_mm,
+            self.roll_remaining_mm,
+            self.roll_used_mm,
+        ) else {
+            return;
+        };
+        if roll.consume(self.layout.media_width_mm, height_mm).is_ok() {
+            self.roll_remaining_mm = roll.remaining_mm;
+            self.roll_used_mm = roll.used_mm;
+            self.preview_dirty = true;
+            self.queue_dirty = true;
         }
     }
 
@@ -1281,6 +1354,11 @@ impl CutBearState {
             }
             self.vinyl_width_mm = profile.max_media_width_mm;
             self.vinyl_length_mm = self.layout.media_height_mm.max(1_000.0);
+            self.roll_remaining_mm = self.roll_remaining_mm.min(self.vinyl_length_mm);
+            self.layout.media_height_mm = self
+                .layout
+                .media_height_mm
+                .min(self.roll_remaining_mm.max(1.0));
             self.source = CutSourceMode::SelectedArtwork;
             // Captured batch jobs are self-contained, so keep the queue when the
             // operator switches tabs. Only the start confirmation is tied to the
@@ -1423,6 +1501,16 @@ impl CutBearState {
     }
 
     fn refresh_preview(&mut self, doc: &CanvasDoc) {
+        if self.roll_remaining_mm <= 1.0e-4 {
+            self.preview = None;
+            self.tiling = None;
+            self.preview_error =
+                Some("No vinyl remains on the roll; load a new roll to cut.".into());
+            self.preview_dirty = false;
+            self.reset_simulation();
+            self.refresh_preflight();
+            return;
+        }
         let result = self.build_for_layout(doc, self.layout);
         match result {
             Ok(mut plan) => {
@@ -3302,6 +3390,20 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
                 changed = true;
             }
             ui.end_row();
+
+            ui.label("Roll remaining");
+            if dimension_drag(
+                ui,
+                &mut state.roll_remaining_mm,
+                0.0..=MAX_VINYL_LENGTH_MM,
+                10.0,
+                units,
+            )
+            .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
         });
     if state.vinyl_width_mm != previous_vinyl_width
         || state.vinyl_length_mm != previous_vinyl_length
@@ -3311,6 +3413,9 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
         state.vinyl_length_mm =
             finite_dimension(state.vinyl_length_mm, profile.max_media_length_mm)
                 .clamp(1.0, MAX_VINYL_LENGTH_MM);
+        state.roll_remaining_mm = finite_dimension(state.roll_remaining_mm, state.vinyl_length_mm)
+            .clamp(0.0, state.vinyl_length_mm);
+        state.roll_used_mm = finite_dimension(state.roll_used_mm, 0.0).max(0.0);
         state.layout.media_width_mm = state.vinyl_width_mm.min(profile.max_media_width_mm);
         state.layout.media_height_mm = state.vinyl_length_mm.min(profile.max_media_length_mm);
         changed = true;
@@ -3322,7 +3427,31 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
     let max_cut_length = profile
         .max_media_length_mm
         .min(state.vinyl_length_mm)
-        .max(1.0);
+        .min(state.roll_remaining_mm)
+        .max(0.0);
+    if max_cut_length < 1.0 {
+        ui.label(
+            RichText::new("No vinyl remains on the roll; load a new roll to cut.")
+                .small()
+                .color(Color32::from_rgb(225, 120, 120)),
+        );
+    } else {
+        let total_mm = state.roll_used_mm + state.roll_remaining_mm;
+        let percent = if total_mm > 1.0e-4 {
+            state.roll_used_mm / total_mm * 100.0
+        } else {
+            0.0
+        };
+        ui.label(
+            RichText::new(format!(
+                "Roll use: {} used, {} left ({percent:.0}%)",
+                format_dimension(state.roll_used_mm, units),
+                format_dimension(state.roll_remaining_mm, units)
+            ))
+            .small()
+            .color(CS6_TEXT_MUTED),
+        );
+    }
     ui.label(
         RichText::new(format!(
             "Cut area {}",
@@ -3343,6 +3472,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
     }
     let previous_width_mm = state.layout.media_width_mm;
     let previous_length_mm = state.layout.media_height_mm;
+    let max_cut_length = max_cut_length.max(1.0);
     let mut width_changed = false;
     let mut length_changed = false;
     egui::Grid::new("cutbear_placement")
@@ -4608,6 +4738,62 @@ mod tests {
             state.batch.as_ref().expect("batch").sheets[0].status,
             BatchSheetStatus::Sent
         );
+    }
+
+    #[test]
+    fn a_finished_job_deducts_the_roll() {
+        let mut state = CutBearState {
+            vinyl_width_mm: 600.0,
+            vinyl_length_mm: 1_000.0,
+            roll_remaining_mm: 1_000.0,
+            layout: CutLayout {
+                media_width_mm: 500.0,
+                media_height_mm: 400.0,
+                ..CutLayout::default()
+            },
+            ..CutBearState::default()
+        };
+
+        state.consume_roll(250.0);
+
+        assert!((state.roll_remaining_mm - 750.0).abs() < 1e-4);
+        assert!((state.roll_used_mm - 250.0).abs() < 1e-4);
+        assert!(state.take_queue_dirty());
+
+        let saved = state.queue_snapshot();
+        let mut restored = CutBearState::default();
+        assert_eq!(restored.restore_queue(saved), None);
+        assert!((restored.roll_remaining_mm - 750.0).abs() < 1e-4);
+        assert!((restored.roll_used_mm - 250.0).abs() < 1e-4);
+        assert!((restored.vinyl_length_mm - 1_000.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn opening_another_project_keeps_the_loaded_roll() {
+        let mut state = CutBearState {
+            roll_remaining_mm: 500.0,
+            roll_used_mm: 100.0,
+            ..CutBearState::default()
+        };
+
+        state.reset_for_document();
+
+        assert!((state.roll_remaining_mm - 500.0).abs() < 1e-4);
+        assert!((state.roll_used_mm - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn an_empty_roll_stops_the_preview() {
+        let mut state = CutBearState {
+            roll_remaining_mm: 0.0,
+            ..CutBearState::default()
+        };
+        let doc = CanvasDoc::new_blank("Roll", 100, 100, None);
+
+        state.refresh_preview(&doc);
+
+        assert!(state.preview.is_none());
+        assert!(state.preview_error.is_some());
     }
 
     #[test]

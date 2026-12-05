@@ -2014,6 +2014,7 @@ mod tests {
                     column: 1,
                     row: 1,
                     job: job.clone(),
+                    height_mm: 10.0,
                     status: cutbear_ui::BatchSheetStatus::Sending,
                     completed_paths: 1,
                 }],
@@ -2030,6 +2031,7 @@ mod tests {
                 2,
                 None,
             )],
+            roll: None,
         };
         store.save(&saved).expect("save the queue");
 

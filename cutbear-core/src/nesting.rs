@@ -332,19 +332,22 @@ pub fn parts_overlap(a: &[Polyline], b: &[Polyline], gap_mm: f32) -> bool {
         return false;
     }
 
-    for outer in a.iter().filter(|polyline| polyline.closed) {
-        for inner in b.iter().filter(|polyline| polyline.closed) {
-            if inner
-                .points
-                .iter()
-                .all(|point| point_in_polygon(*point, outer))
-                || outer
-                    .points
-                    .iter()
-                    .all(|point| point_in_polygon(*point, inner))
-            {
-                return true;
-            }
+    for polyline in a {
+        if polyline
+            .points
+            .iter()
+            .any(|point| material_contains(b, *point))
+        {
+            return true;
+        }
+    }
+    for polyline in b {
+        if polyline
+            .points
+            .iter()
+            .any(|point| material_contains(a, *point))
+        {
+            return true;
         }
     }
 
@@ -373,6 +376,15 @@ pub fn parts_overlap(a: &[Polyline], b: &[Polyline], gap_mm: f32) -> bool {
         }
     }
     false
+}
+
+fn material_contains(polylines: &[Polyline], point: Point) -> bool {
+    let containing = polylines
+        .iter()
+        .filter(|polyline| polyline.closed)
+        .filter(|polyline| point_in_polygon(point, polyline))
+        .count();
+    !containing.is_multiple_of(2)
 }
 
 fn segments(polylines: &[Polyline]) -> Vec<(Point, Point)> {
@@ -472,6 +484,54 @@ mod tests {
         assert_eq!(result.parts.len(), 2);
         assert!(result.width_mm <= 5.0 + 1e-4);
         assert!(result.length_mm <= 5.0 + 1e-4);
+    }
+
+    #[test]
+    fn a_square_nests_inside_a_ring_hole() {
+        let ring = vec![
+            square(10.0).remove(0),
+            Polyline {
+                points: vec![
+                    Point::new(3.0, 3.0),
+                    Point::new(3.0, 7.0),
+                    Point::new(7.0, 7.0),
+                    Point::new(7.0, 3.0),
+                ],
+                closed: true,
+            },
+        ];
+        let options = NestOptions {
+            media_width_mm: 10.0,
+            media_length_mm: 10.0,
+            gap_mm: 0.5,
+            rotate: false,
+        };
+        let result = nest_parts(&[ring, square(3.0)], options).expect("the hole fits the square");
+
+        let bounds = Bounds::from_polylines(&result.parts[1].polylines).expect("square bounds");
+        assert!((bounds.min_x - 3.5).abs() < 1e-4, "{bounds:?}");
+        assert!((bounds.min_y - 3.5).abs() < 1e-4, "{bounds:?}");
+    }
+
+    #[test]
+    fn a_ring_hole_is_not_material_but_its_wall_is() {
+        let ring = vec![
+            square(10.0).remove(0),
+            Polyline {
+                points: vec![
+                    Point::new(3.0, 3.0),
+                    Point::new(3.0, 7.0),
+                    Point::new(7.0, 7.0),
+                    Point::new(7.0, 3.0),
+                ],
+                closed: true,
+            },
+        ];
+        let inside_hole = shift_part(&square(3.0), Point::new(3.5, 3.5));
+        let on_wall = shift_part(&square(3.0), Point::new(1.0, 1.0));
+
+        assert!(!parts_overlap(&ring, &inside_hole, 0.5));
+        assert!(parts_overlap(&ring, &on_wall, 0.5));
     }
 
     #[test]

@@ -138,6 +138,7 @@ mod tests {
                     column: 1,
                     row: 1,
                     job,
+                    height_mm: 10.0,
                     status: BatchSheetStatus::Sending,
                     completed_paths: 3,
                 }],
@@ -154,6 +155,7 @@ mod tests {
                 4,
                 None,
             )],
+            roll: None,
         }
     }
 

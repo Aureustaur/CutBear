@@ -1,0 +1,224 @@
+//! Vinyl roll accounting for repeated cut jobs.
+//!
+//! A roll is tracked by its width, the length left on it, and the length
+//! already consumed. Placement still owns the cut layout; this module only
+//! answers whether a job fits, what it will leave, and how much of the roll it
+//! used. It does not track offcuts or a stock of separate rolls.
+
+use std::fmt;
+
+/// Largest roll length accepted by the media tracker, in millimetres.
+pub const MAX_ROLL_LENGTH_MM: f32 = 200_000.0;
+
+const EPSILON_MM: f32 = 1.0e-4;
+
+/// One loaded vinyl roll.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RollStock {
+    /// Usable width across the roll, in millimetres.
+    pub width_mm: f32,
+    /// Vinyl left on the roll, in millimetres.
+    pub remaining_mm: f32,
+    /// Vinyl consumed by finished jobs, in millimetres.
+    pub used_mm: f32,
+}
+
+/// What a planned job consumes from a roll.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RollUse {
+    /// Job length along the roll, in millimetres.
+    pub job_length_mm: f32,
+    /// Vinyl left after the job, in millimetres.
+    pub remaining_mm: f32,
+    /// Vinyl consumed after the job, in millimetres.
+    pub used_mm: f32,
+    /// Share of the roll's original length consumed after the job, in percent.
+    pub utilization_percent: f32,
+}
+
+/// Why a job cannot use a roll.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RollError {
+    /// The roll width or remaining length is not a positive finite number.
+    InvalidRoll,
+    /// The job width or length is not a positive finite number.
+    InvalidJob,
+    /// The job is wider than the roll.
+    TooWide {
+        /// Job width, in millimetres.
+        job_width_mm: f32,
+        /// Roll width, in millimetres.
+        roll_width_mm: f32,
+    },
+    /// The roll does not have enough vinyl left.
+    TooShort {
+        /// Job length, in millimetres.
+        job_length_mm: f32,
+        /// Vinyl left on the roll, in millimetres.
+        remaining_mm: f32,
+    },
+}
+
+impl RollStock {
+    /// A full roll with the given usable width and remaining length.
+    pub fn new(width_mm: f32, remaining_mm: f32) -> Result<Self, RollError> {
+        Self::with_used(width_mm, remaining_mm, 0.0)
+    }
+
+    /// A roll with its already consumed length, for restoring a saved counter.
+    pub fn with_used(width_mm: f32, remaining_mm: f32, used_mm: f32) -> Result<Self, RollError> {
+        if !width_mm.is_finite()
+            || width_mm <= 0.0
+            || !remaining_mm.is_finite()
+            || remaining_mm < 0.0
+            || !used_mm.is_finite()
+            || used_mm < 0.0
+        {
+            return Err(RollError::InvalidRoll);
+        }
+        Ok(Self {
+            width_mm,
+            remaining_mm,
+            used_mm,
+        })
+    }
+
+    /// Plans a job without changing the roll.
+    pub fn plan(&self, job_width_mm: f32, job_length_mm: f32) -> Result<RollUse, RollError> {
+        if !job_width_mm.is_finite()
+            || job_width_mm <= 0.0
+            || !job_length_mm.is_finite()
+            || job_length_mm <= 0.0
+        {
+            return Err(RollError::InvalidJob);
+        }
+        if job_width_mm > self.width_mm + EPSILON_MM {
+            return Err(RollError::TooWide {
+                job_width_mm,
+                roll_width_mm: self.width_mm,
+            });
+        }
+        if job_length_mm > self.remaining_mm + EPSILON_MM {
+            return Err(RollError::TooShort {
+                job_length_mm,
+                remaining_mm: self.remaining_mm,
+            });
+        }
+        let remaining_mm = (self.remaining_mm - job_length_mm).max(0.0);
+        let used_mm = self.used_mm + job_length_mm;
+        let total_mm = used_mm + remaining_mm;
+        let utilization_percent = if total_mm > EPSILON_MM {
+            used_mm / total_mm * 100.0
+        } else {
+            0.0
+        };
+        Ok(RollUse {
+            job_length_mm,
+            remaining_mm,
+            used_mm,
+            utilization_percent,
+        })
+    }
+
+    /// Plans a job and subtracts its length from the roll.
+    pub fn consume(&mut self, job_width_mm: f32, job_length_mm: f32) -> Result<RollUse, RollError> {
+        let plan = self.plan(job_width_mm, job_length_mm)?;
+        self.remaining_mm = plan.remaining_mm;
+        self.used_mm = plan.used_mm;
+        Ok(plan)
+    }
+
+    /// Share of the roll's original length already consumed, in percent.
+    pub fn utilization_percent(&self) -> f32 {
+        let total_mm = self.used_mm + self.remaining_mm;
+        if total_mm > EPSILON_MM {
+            self.used_mm / total_mm * 100.0
+        } else {
+            0.0
+        }
+    }
+}
+
+impl fmt::Display for RollError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRoll => {
+                write!(f, "roll width and remaining length must be positive")
+            }
+            Self::InvalidJob => write!(f, "job width and length must be positive"),
+            Self::TooWide {
+                job_width_mm,
+                roll_width_mm,
+            } => write!(
+                f,
+                "the job is {job_width_mm:.1} mm wide but the roll is {roll_width_mm:.1} mm"
+            ),
+            Self::TooShort {
+                job_length_mm,
+                remaining_mm,
+            } => write!(
+                f,
+                "the job needs {job_length_mm:.1} mm but only {remaining_mm:.1} mm is left"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RollError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_deducts_its_length_and_reports_use() {
+        let mut roll = RollStock::new(600.0, 1_000.0).expect("roll");
+        let used = roll.consume(500.0, 250.0).expect("job fits");
+
+        assert!((used.remaining_mm - 750.0).abs() < 1e-4);
+        assert!((roll.remaining_mm - 750.0).abs() < 1e-4);
+        assert!((roll.used_mm - 250.0).abs() < 1e-4);
+        assert!((roll.utilization_percent() - 25.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_job_narrower_than_the_roll_still_fits() {
+        let roll = RollStock::new(600.0, 500.0).expect("roll");
+
+        assert!(roll.plan(300.0, 500.0).is_ok());
+    }
+
+    #[test]
+    fn a_wide_job_is_rejected() {
+        let roll = RollStock::new(600.0, 500.0).expect("roll");
+
+        assert!(matches!(
+            roll.plan(601.0, 100.0),
+            Err(RollError::TooWide { .. })
+        ));
+    }
+
+    #[test]
+    fn a_short_roll_is_rejected_without_changing_it() {
+        let mut roll = RollStock::new(600.0, 100.0).expect("roll");
+
+        assert!(matches!(
+            roll.consume(300.0, 101.0),
+            Err(RollError::TooShort { .. })
+        ));
+        assert!((roll.remaining_mm - 100.0).abs() < 1e-4);
+        assert!(roll.used_mm.abs() < 1e-4);
+    }
+
+    #[test]
+    fn an_empty_roll_cannot_take_another_job() {
+        let mut roll = RollStock::new(600.0, 10.0).expect("roll");
+        roll.consume(300.0, 10.0).expect("last job");
+
+        assert!(matches!(
+            roll.plan(300.0, 1.0),
+            Err(RollError::TooShort { .. })
+        ));
+        assert!((roll.utilization_percent() - 100.0).abs() < 1e-4);
+    }
+}

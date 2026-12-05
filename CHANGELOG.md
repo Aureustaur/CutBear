@@ -9,12 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Loaded-roll tracking. The CutBear panel records the physical vinyl
+  length, the remaining length, and the consumed length. A cut length is
+  limited to what is left, an empty roll stops the preview, and a finished
+  job deducts its sheet length. The roll, its use, and the remaining length
+  are saved with the send queue and restored after a restart. A stock of
+  separate rolls and offcut inventory are not tracked yet.
 - True-shape copy nesting. A "True-shape copies" layout switch places
   copies by their actual cut segments instead of their bounding boxes and
   tries 0/90/180/270 degree rotations. The pass is capped at 100 parts and
   20,000 points and reports a nesting error rather than placing a partial
-  job. Roll inventory, part-in-hole placement, and common-line cutting
-  remain.
+  job. A part can also sit inside a larger closed hole; even-odd contour
+  filling keeps the hole empty while the surrounding material still
+  collides. A stock of separate rolls, offcut inventory, and common-line
+  cutting remain.
 - A declared command dialect for every cutter profile. Built-in cutters and
   the custom cutter default to HP-GL / CAMM-GL, and a machine profile can set
   `protocol = hpgl`, `gpgl`, or `dmpl`. A profile file without the key keeps

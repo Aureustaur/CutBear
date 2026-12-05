@@ -229,8 +229,11 @@ Implemented in this repository:
 - Direct SVG cutting, raster tracing, selection cuts, grid copies,
   true-shape nested copies with quarter-turn rotations, mirroring, tiling,
   registration crosses, and the operator-confirmed batch queue. Nesting is
-  capped at 100 parts and 20,000 points; roll inventory and part-in-hole
-  placement are not implemented yet.
+  capped at 100 parts and 20,000 points, and a part can nest inside a
+  larger closed hole. The panel tracks the loaded roll's width, remaining
+  length, and consumption, persists it with the queue, and stops the
+  preview when the roll is empty; a stock of separate rolls and offcut
+  inventory are not implemented yet.
 - Smart cleanup, blade offset, overcut, inside-out ordering, weeding box and
   split lines, material presets, preflight, and multi-pass output.
 - Boolean weld, subtract, intersect, and exclude of overlapping closed paths.

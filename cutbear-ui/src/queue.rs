@@ -40,6 +40,17 @@ pub struct SavedQueue {
     /// Most recent terminal jobs, newest first.
     #[serde(default)]
     pub ledger: Vec<JobLedgerEntry>,
+    /// The loaded roll, when one was tracked.
+    #[serde(default)]
+    pub roll: Option<SavedRoll>,
+}
+
+/// A loaded roll copied into the queue file.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedRoll {
+    pub width_mm: f32,
+    pub remaining_mm: f32,
+    pub used_mm: f32,
 }
 
 impl Default for SavedQueue {
@@ -48,6 +59,7 @@ impl Default for SavedQueue {
             version: SEND_QUEUE_VERSION,
             batch: None,
             ledger: Vec::new(),
+            roll: None,
         }
     }
 }
@@ -115,6 +127,8 @@ pub struct SavedSheet {
     pub column: u32,
     pub row: u32,
     pub job: cutbear_core::CutJob,
+    #[serde(default)]
+    pub height_mm: f32,
     pub status: BatchSheetStatus,
     #[serde(default)]
     pub completed_paths: usize,
@@ -142,6 +156,7 @@ impl CutBatch {
                     column: sheet.column,
                     row: sheet.row,
                     job: sheet.job.clone(),
+                    height_mm: sheet.height_mm,
                     status: sheet.status,
                     completed_paths: sheet.completed_paths,
                 })
@@ -166,6 +181,7 @@ impl SavedBatch {
                     column: sheet.column,
                     row: sheet.row,
                     job: sheet.job,
+                    height_mm: sheet.height_mm,
                     status: match sheet.status {
                         BatchSheetStatus::Sending => BatchSheetStatus::Pending,
                         other => other,
