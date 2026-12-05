@@ -87,7 +87,17 @@ pub fn compensate(polylines: &[Polyline], settings: BladeSettings) -> (Vec<Polyl
     (out, warnings)
 }
 
-fn offset_closed(polyline: &Polyline, distance_mm: f32, miter_limit: f32) -> Option<Polyline> {
+/// Offsets one closed contour by `distance_mm` and keeps sharp corners.
+///
+/// The winding decides which side is outward, so a positive distance always
+/// grows the contour and a negative distance always shrinks it. Sharp corners
+/// are mitered until they reach `miter_limit` times the distance, then the
+/// averaged normal is used instead so the corner cannot spike.
+pub(crate) fn offset_closed(
+    polyline: &Polyline,
+    distance_mm: f32,
+    miter_limit: f32,
+) -> Option<Polyline> {
     let points = &polyline.points;
     if points.len() < 3 {
         return None;
@@ -140,7 +150,7 @@ fn offset_closed(polyline: &Polyline, distance_mm: f32, miter_limit: f32) -> Opt
         };
 
         let miter = distance(current, candidate);
-        let limit = distance_mm * miter_limit;
+        let limit = distance_mm.abs() * miter_limit;
         let point = if !candidate.x.is_finite() || !candidate.y.is_finite() || miter > limit {
             let mut normal = Point::new(
                 previous_normal.x + next_normal.x,
