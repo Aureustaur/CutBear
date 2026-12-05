@@ -1,10 +1,18 @@
 //! Geometry primitives shared by the production pipeline.
 
+use std::collections::HashMap;
+
 use crate::model::{Point, Polyline};
 
 /// Distance below which two cutter points are treated as the same point, in
 /// millimetres.
 pub const EPSILON_MM: f32 = 1.0e-4;
+
+/// Perpendicular distance below which a point counts as lying on a segment, in
+/// millimetres. Orientation tests compare a cross product, whose units are
+/// square millimetres, so this value is multiplied by the segment length
+/// before the comparison.
+pub const ON_SEGMENT_MM: f32 = 1.0e-3;
 
 /// An axis-aligned rectangle in cutter millimetres.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -188,21 +196,47 @@ pub fn segments_intersect(a: Point, b: Point, c: Point, d: Point) -> bool {
     let o2 = orientation(a, b, d);
     let o3 = orientation(c, d, a);
     let o4 = orientation(c, d, b);
+    let scale = distance(a, b).max(distance(c, d)).max(EPSILON_MM);
+    let tolerance = ON_SEGMENT_MM * scale;
 
-    if o1.abs() <= EPSILON_MM && point_on_segment(c, a, b) {
+    if o1.abs() <= tolerance && point_on_segment(c, a, b) {
         return true;
     }
-    if o2.abs() <= EPSILON_MM && point_on_segment(d, a, b) {
+    if o2.abs() <= tolerance && point_on_segment(d, a, b) {
         return true;
     }
-    if o3.abs() <= EPSILON_MM && point_on_segment(a, c, d) {
+    if o3.abs() <= tolerance && point_on_segment(a, c, d) {
         return true;
     }
-    if o4.abs() <= EPSILON_MM && point_on_segment(b, c, d) {
+    if o4.abs() <= tolerance && point_on_segment(b, c, d) {
         return true;
     }
 
     (o1 > 0.0) != (o2 > 0.0) && (o3 > 0.0) != (o4 > 0.0)
+}
+
+/// Shortest distance between a point and a segment, in millimetres.
+pub fn point_segment_distance(point: Point, a: Point, b: Point) -> f32 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let length_squared = dx * dx + dy * dy;
+    if length_squared <= EPSILON_MM * EPSILON_MM {
+        return distance(point, a);
+    }
+    let t = (((point.x - a.x) * dx + (point.y - a.y) * dy) / length_squared).clamp(0.0, 1.0);
+    distance(point, Point::new(a.x + dx * t, a.y + dy * t))
+}
+
+/// Shortest distance between two segments, in millimetres. Crossing or
+/// touching segments are zero apart.
+pub fn segment_distance(a: Point, b: Point, c: Point, d: Point) -> f32 {
+    if segments_intersect(a, b, c, d) {
+        return 0.0;
+    }
+    point_segment_distance(a, c, d)
+        .min(point_segment_distance(b, c, d))
+        .min(point_segment_distance(c, a, b))
+        .min(point_segment_distance(d, a, b))
 }
 
 fn orientation(a: Point, b: Point, c: Point) -> f32 {
@@ -376,6 +410,179 @@ fn points_sequence_equal(a: &[Point], b: &[Point]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| points_approx_eq(*a, *b))
 }
 
+/// Whether two paths describe the same cut within `tolerance_mm`, ignoring
+/// direction and, for closed paths, the starting vertex. This is the tolerance
+/// form of [`paths_equal`] for near-duplicate imports, and it compares paths
+/// with the same point count only.
+pub fn paths_within(a: &Polyline, b: &Polyline, tolerance_mm: f32) -> bool {
+    let tolerance = tolerance_mm.max(EPSILON_MM);
+    if a.closed != b.closed || a.points.len() != b.points.len() || a.points.len() < 2 {
+        return false;
+    }
+    if sequences_within(&a.points, &b.points, tolerance) {
+        return true;
+    }
+    let reversed_points: Vec<Point> = a.points.iter().rev().copied().collect();
+    if sequences_within(&reversed_points, &b.points, tolerance) {
+        return true;
+    }
+    if !a.closed {
+        return false;
+    }
+    let count = a.points.len();
+    for offset in 1..count {
+        let rotated: Vec<Point> = (0..count)
+            .map(|index| a.points[(index + offset) % count])
+            .collect();
+        if sequences_within(&rotated, &b.points, tolerance) {
+            return true;
+        }
+        let reversed: Vec<Point> = (0..count)
+            .map(|index| a.points[(offset + count - index) % count])
+            .collect();
+        if sequences_within(&reversed, &b.points, tolerance) {
+            return true;
+        }
+    }
+    false
+}
+
+fn sequences_within(a: &[Point], b: &[Point], tolerance_mm: f32) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| distance(*a, *b) <= tolerance_mm)
+}
+
+/// Bounds of one segment, or `None` when an endpoint is not finite.
+pub fn segment_bounds(a: Point, b: Point) -> Option<Bounds> {
+    Bounds::from_points([a, b])
+}
+
+fn bucket_index(value: f32, cell_mm: f32) -> i32 {
+    let index = (value / cell_mm).floor();
+    if index.is_finite() {
+        index.clamp(-1.0e9, 1.0e9) as i32
+    } else {
+        0
+    }
+}
+
+/// A coarse bucket index over path bounds, used to compare only nearby paths
+/// when looking for duplicates. A query checks the eight neighbouring buckets
+/// as well, so two nearly equal paths land in comparable buckets even when
+/// their corners straddle a bucket edge.
+#[derive(Clone, Debug)]
+pub struct BoundsGrid {
+    cell_mm: f32,
+    cells: HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl Default for BoundsGrid {
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
+
+impl BoundsGrid {
+    /// Creates an index with buckets of `cell_mm` millimetres.
+    pub fn new(cell_mm: f32) -> Self {
+        Self {
+            cell_mm: cell_mm.max(EPSILON_MM),
+            cells: HashMap::new(),
+        }
+    }
+
+    /// Records `index` under the bucket holding its lower-left corner.
+    pub fn insert(&mut self, index: usize, bounds: Bounds) {
+        let key = self.key(bounds.min_x, bounds.min_y);
+        self.cells.entry(key).or_default().push(index);
+    }
+
+    /// Returns sorted candidate indices whose buckets touch `bounds`.
+    pub fn candidates(&self, bounds: Bounds) -> Vec<usize> {
+        let base = self.key(bounds.min_x, bounds.min_y);
+        let mut found = Vec::new();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(indices) = self.cells.get(&(base.0 + dx, base.1 + dy)) {
+                    found.extend_from_slice(indices);
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    fn key(&self, x: f32, y: f32) -> (i32, i32) {
+        (bucket_index(x, self.cell_mm), bucket_index(y, self.cell_mm))
+    }
+}
+
+/// A coarse bucket index over segment bounding boxes. It limits pairwise
+/// intersection and clearance checks to segments that share a bucket, so a long
+/// path is not compared against every other segment in the job.
+#[derive(Clone, Debug)]
+pub struct SegmentGrid {
+    cell_mm: f32,
+    cells: HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl SegmentGrid {
+    /// Creates a grid sized so a typical segment covers a few buckets.
+    pub fn new(width_mm: f32, height_mm: f32, count: usize) -> Self {
+        let span = width_mm.max(height_mm).max(1.0);
+        let cell_mm = (span / (count.max(1) as f32).sqrt()).max(0.5);
+        Self {
+            cell_mm,
+            cells: HashMap::new(),
+        }
+    }
+
+    /// Records `index` under every bucket its bounding box touches.
+    pub fn insert(&mut self, index: usize, a: Point, b: Point) {
+        if let Some(bounds) = segment_bounds(a, b) {
+            for key in self.keys(bounds) {
+                self.cells.entry(key).or_default().push(index);
+            }
+        }
+    }
+
+    /// Returns sorted indices whose buckets overlap `bounds`. A caller that is
+    /// looking for clearance must expand `bounds` by that clearance first.
+    pub fn candidates(&self, bounds: Bounds) -> Vec<usize> {
+        let mut found = Vec::new();
+        for key in self.keys(bounds) {
+            if let Some(indices) = self.cells.get(&key) {
+                found.extend_from_slice(indices);
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    fn keys(&self, bounds: Bounds) -> Vec<(i32, i32)> {
+        let min_x = bucket_index(bounds.min_x, self.cell_mm);
+        let min_y = bucket_index(bounds.min_y, self.cell_mm);
+        let max_x = bucket_index(bounds.max_x, self.cell_mm);
+        let max_y = bucket_index(bounds.max_y, self.cell_mm);
+        let span = (i64::from(max_x) - i64::from(min_x) + 1)
+            .saturating_mul(i64::from(max_y) - i64::from(min_y) + 1);
+        if span > 4096 {
+            return vec![(min_x, min_y)];
+        }
+        let mut keys = Vec::new();
+        for x in min_x..=max_x {
+            for y in min_y..=max_y {
+                keys.push((x, y));
+            }
+        }
+        keys
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,5 +638,77 @@ mod tests {
         let square = square(10.0);
         let rotated = rotate_closed_to_nearest(&square, Point::new(11.0, 11.0));
         assert_eq!(rotated.points[0], Point::new(10.0, 10.0));
+    }
+
+    #[test]
+    fn near_duplicate_paths_match_within_a_tolerance() {
+        let a = square(10.0);
+        let mut b = square(10.0);
+        for point in &mut b.points {
+            point.x += 0.02;
+        }
+        assert!(!paths_equal(&a, &b));
+        assert!(paths_within(&a, &b, 0.05));
+        assert!(!paths_within(&a, &b, 0.01));
+    }
+
+    #[test]
+    fn segment_distance_reports_gaps_and_contacts() {
+        let a = Point::new(0.0, 0.0);
+        let b = Point::new(10.0, 0.0);
+        assert_eq!(
+            segment_distance(a, b, Point::new(0.0, 2.0), Point::new(10.0, 2.0)),
+            2.0
+        );
+        assert_eq!(
+            segment_distance(a, b, Point::new(5.0, -1.0), Point::new(5.0, 1.0)),
+            0.0
+        );
+    }
+
+    #[test]
+    fn bounds_grid_returns_only_nearby_paths() {
+        let mut grid = BoundsGrid::new(1.0);
+        grid.insert(
+            0,
+            Bounds {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 10.0,
+                max_y: 10.0,
+            },
+        );
+        grid.insert(
+            1,
+            Bounds {
+                min_x: 200.0,
+                min_y: 200.0,
+                max_x: 210.0,
+                max_y: 210.0,
+            },
+        );
+        let nearby = grid.candidates(Bounds {
+            min_x: 0.02,
+            min_y: 0.0,
+            max_x: 10.02,
+            max_y: 10.0,
+        });
+        assert_eq!(nearby, vec![0]);
+    }
+
+    #[test]
+    fn segment_grid_returns_only_overlapping_segments() {
+        let mut grid = SegmentGrid::new(10.0, 10.0, 4);
+        grid.insert(0, Point::new(0.0, 0.0), Point::new(10.0, 0.0));
+        grid.insert(1, Point::new(0.0, 5.0), Point::new(10.0, 5.0));
+        let bounds = Bounds {
+            min_x: 4.0,
+            min_y: -1.0,
+            max_x: 6.0,
+            max_y: 6.0,
+        };
+        let candidates = grid.candidates(bounds);
+        assert!(candidates.contains(&0));
+        assert!(candidates.contains(&1));
     }
 }
