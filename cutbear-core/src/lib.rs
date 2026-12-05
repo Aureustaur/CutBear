@@ -21,6 +21,7 @@ pub mod materials;
 pub mod model;
 pub mod offset;
 pub mod order;
+pub mod print_cut;
 pub mod preflight;
 pub mod production;
 pub mod profile;
@@ -49,6 +50,10 @@ pub use materials::{MATERIAL_PRESETS, MaterialPreset, material};
 pub use model::{CutJob, Point, Polyline};
 pub use offset::{MAX_OFFSET_DISTANCE, OffsetError, OffsetResult, offset_polylines};
 pub use order::{CutOrder, OrderReport};
+pub use print_cut::{
+    DEFAULT_MARK_INSET_MM, DEFAULT_MARK_MM, PrintCutCorrection, PrintCutError,
+    registration_marks,
+};
 pub use preflight::{PreflightIssue, PreflightOptions, PreflightReport, Severity, inspect};
 pub use production::{CleanupOptions, ProductionReport, ProductionSettings, apply_production};
 pub use profile::{
