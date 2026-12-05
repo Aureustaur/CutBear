@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cutbear_core::{
-    CutJob, CutterProfile, Point, Polyline, Protocol, encode_protocol, load_dxf, load_eps, load_pdf,
-    load_machine_profiles, machines_directory, polyline_length,
+    CutJob, CutterProfile, Point, Polyline, Protocol, encode_protocol, load_dxf, load_eps,
+    load_machine_profiles, load_pdf, machines_directory, polyline_length,
 };
 use cutbear_plotter::{
     RasterTraceMode, RasterTraceSettings, SerialTransport, cut_layers, spawn_flow, spawn_job,
@@ -585,7 +585,9 @@ impl CutBearApp {
             }),
             _ => load_image_file(path),
         };
-        if is_raster_path(path) && let Some(companion) = vector_companion(path) {
+        if is_raster_path(path)
+            && let Some(companion) = vector_companion(path)
+        {
             import_warnings.push(format!(
                 "{} has a vector companion; open {} to cut its true curves",
                 path.display(),

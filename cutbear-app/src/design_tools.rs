@@ -13,8 +13,8 @@
 
 use cutbear_core::{Bounds, offset_polylines, registration_marks};
 use cutbear_plotter::flatten_path;
-use cutbear_plotter::{build_cut_plan, cut_layers};
 use cutbear_plotter::text_outline::outline_paths;
+use cutbear_plotter::{build_cut_plan, cut_layers};
 use cutbear_ui::CutBearState;
 use editor_core::{
     Affine2D, CanvasDoc, ColorRgba8, LayerId, LayerKind, StrokeCap, StrokeJoin, TextAlign,
@@ -427,7 +427,9 @@ fn add_print_marks(doc: &mut CanvasDoc, cut: &mut CutBearState) -> Result<usize,
         .map(|layer| layer.id)
         .collect();
     if selected.is_empty() {
-        return Err("The project has no visible vector, type, or traced artwork to mark".to_string());
+        return Err(
+            "The project has no visible vector, type, or traced artwork to mark".to_string(),
+        );
     }
     let bounds = {
         let plan = build_cut_plan(doc, &selected, cut.layout, cut.settings)
@@ -539,7 +541,11 @@ fn convert_to_outlines(doc: &mut CanvasDoc, id: LayerId) -> Result<(usize, usize
         return Err("This font has no cutter outline for the text".to_string());
     }
     let contours = path.subpaths.len();
-    let subpaths = path.subpaths.iter().filter(|sp| sp.points.len() >= 2).count();
+    let subpaths = path
+        .subpaths
+        .iter()
+        .filter(|sp| sp.points.len() >= 2)
+        .count();
     doc.add_vector_layer(
         format!("{name} (outlines)"),
         VectorContent::Path {
@@ -583,8 +589,8 @@ fn offset_active_layer(
     let distance = mm_to_px(distance_mm, mm) * sign.signum();
     let tolerance = mm_to_px(0.05, mm).max(0.01);
     let polylines = flatten_path(&path, transform, tolerance);
-    let result =
-        offset_polylines(&polylines, distance, OFFSET_MITER_LIMIT).map_err(|error| error.to_string())?;
+    let result = offset_polylines(&polylines, distance, OFFSET_MITER_LIMIT)
+        .map_err(|error| error.to_string())?;
     let new_path = polylines_to_vector_path(&result.polylines);
     let contours = new_path.subpaths.len();
     if contours == 0 {
@@ -676,7 +682,9 @@ mod tests {
         tool.size_mm = 18.0;
         tool.apply_live(&mut doc, id);
         assert_eq!(
-            doc.layer(id).and_then(|layer| layer.as_text()).map(|text| text.text.as_str()),
+            doc.layer(id)
+                .and_then(|layer| layer.as_text())
+                .map(|text| text.text.as_str()),
             Some("AaBb")
         );
 
@@ -698,8 +706,7 @@ mod tests {
         }
         let id = add_text_layer(&mut doc, "O", "Sans-Serif", 40.0, 0.0).expect("type added");
 
-        let (contours, subpaths) =
-            convert_to_outlines(&mut doc, id).expect("the type converts");
+        let (contours, subpaths) = convert_to_outlines(&mut doc, id).expect("the type converts");
 
         assert!(contours >= 1);
         assert!(subpaths >= 1);

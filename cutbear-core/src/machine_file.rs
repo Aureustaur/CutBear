@@ -29,7 +29,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::profile::{CUSTOM_CUTTER_ID, CutterLimits, CustomCutter};
+use crate::profile::{CUSTOM_CUTTER_ID, CustomCutter, CutterLimits};
 use crate::serial::{CM24_SERIAL_CONFIG, SerialConfig, SerialFlowControl, SerialParity};
 
 /// Most machine profiles loaded from the machines directory.
@@ -72,9 +72,7 @@ impl MachineProfile {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
-                return Err(MachineFileError::Malformed {
-                    line: line_number,
-                });
+                return Err(MachineFileError::Malformed { line: line_number });
             };
             let key = key.trim().to_ascii_lowercase();
             let value = value.trim();
@@ -91,21 +89,15 @@ impl MachineProfile {
             match key.as_str() {
                 "id" => id = Some(value.to_string()),
                 "name" => name = Some(value.to_string()),
-                "units_per_mm" => {
-                    limits.units_per_mm = unsigned(key.as_str(), value, line_number)?
-                }
+                "units_per_mm" => limits.units_per_mm = unsigned(key.as_str(), value, line_number)?,
                 "max_media_width_mm" => {
                     limits.max_media_width_mm = number(key.as_str(), value, line_number)?
                 }
                 "max_media_length_mm" => {
                     limits.max_media_length_mm = number(key.as_str(), value, line_number)?
                 }
-                "min_force_gf" => {
-                    limits.min_force_gf = unsigned(key.as_str(), value, line_number)?
-                }
-                "max_force_gf" => {
-                    limits.max_force_gf = unsigned(key.as_str(), value, line_number)?
-                }
+                "min_force_gf" => limits.min_force_gf = unsigned(key.as_str(), value, line_number)?,
+                "max_force_gf" => limits.max_force_gf = unsigned(key.as_str(), value, line_number)?,
                 "max_speed_mm_s" => {
                     limits.max_speed_mm_s = unsigned(key.as_str(), value, line_number)?
                 }
@@ -334,9 +326,7 @@ pub fn machines_directory() -> Option<PathBuf> {
     }
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
-        })?;
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
     Some(config.join("cutbear").join("machines"))
 }
 
@@ -396,7 +386,10 @@ impl std::fmt::Display for MachineFileError {
             Self::MissingId => write!(out, "the profile has no id"),
             Self::MissingName => write!(out, "the profile has no name"),
             Self::ReservedId => {
-                write!(out, "the id {CUSTOM_CUTTER_ID} is reserved for the custom cutter")
+                write!(
+                    out,
+                    "the id {CUSTOM_CUTTER_ID} is reserved for the custom cutter"
+                )
             }
             Self::OutOfRange { key } => write!(out, "{key} is outside the usable range"),
         }

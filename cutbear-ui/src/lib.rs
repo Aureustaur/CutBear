@@ -483,9 +483,7 @@ impl CutBearState {
     /// Replaces the loaded machines, keeping the active one when it is still
     /// installed. A directory problem is shown in Setup.
     pub fn set_machines(&mut self, machines: Vec<MachineProfile>, warning: Option<String>) {
-        self.active_machine = self
-            .active_machine
-            .filter(|index| *index < machines.len());
+        self.active_machine = self.active_machine.filter(|index| *index < machines.len());
         self.machines = machines;
         self.machines_warning = warning;
     }
@@ -1149,13 +1147,9 @@ impl CutBearState {
         if !self.print_cut_enabled {
             return None;
         }
-        if self.layout.copies_x > 1
-            || self.layout.copies_y > 1
-            || self.layout.mirror_horizontal
-        {
-            self.print_cut_error = Some(
-                "Print and cut aligns one sheet, so use one copy and no mirror".to_string(),
-            );
+        if self.layout.copies_x > 1 || self.layout.copies_y > 1 || self.layout.mirror_horizontal {
+            self.print_cut_error =
+                Some("Print and cut aligns one sheet, so use one copy and no mirror".to_string());
             return None;
         }
         let bounds = Bounds::from_polylines(&plan.job.polylines)?;
@@ -1987,7 +1981,11 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
                 }
                 if !state.machines.is_empty() {
                     ui.separator();
-                    ui.label(RichText::new("Installed profiles").small().color(CS6_TEXT_MUTED));
+                    ui.label(
+                        RichText::new("Installed profiles")
+                            .small()
+                            .color(CS6_TEXT_MUTED),
+                    );
                     for (index, machine) in state.machines.iter().enumerate() {
                         if ui
                             .selectable_label(state.active_machine == Some(index), &machine.name)

@@ -9,8 +9,7 @@ use cutbear_core::{
     Bounds, CAMM1_CM24, CutUnits, CutterProfile, CutterSettings, MATERIAL_PRESETS,
     PreflightOptions, ProductionSettings, Protocol, TcpTransport, Transport, apply_production,
     calibration_pattern, encode_protocol, inspect, load_dxf, load_eps, load_pdf, material,
-    send_cups_raw,
-    write_protocol_file,
+    send_cups_raw, write_protocol_file,
 };
 use cutbear_plotter::{CutLayout, CutPlan, SerialTransport, build_cut_plan, cut_layers};
 use editor_core::{CanvasDoc, load_image_file, load_psd_file, load_rpsd_file, open_svg_file};

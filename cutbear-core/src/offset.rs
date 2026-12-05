@@ -79,10 +79,7 @@ pub fn offset_polylines(
         let path = dedupe_points(polyline);
         if !path.closed || path.points.len() < 3 {
             out.push(path);
-            warnings.push(format!(
-                "Path {} is open, so it was not offset",
-                index + 1
-            ));
+            warnings.push(format!("Path {} is open, so it was not offset", index + 1));
             continue;
         }
         let Some(offset) = offset_closed(&path, distance, miter_limit) else {
@@ -112,7 +109,10 @@ pub fn offset_polylines(
     if out.is_empty() {
         return Err(OffsetError::NothingLeft);
     }
-    Ok(OffsetResult { polylines: out, warnings })
+    Ok(OffsetResult {
+        polylines: out,
+        warnings,
+    })
 }
 
 /// Whether any edge of `offset` runs against the matching edge of `path`,

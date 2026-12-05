@@ -215,7 +215,11 @@ mod tests {
         let marks = registration_marks(bounds, 3.0, 5.0);
 
         assert_eq!(marks.len(), 8);
-        assert!(marks.iter().all(|mark| !mark.closed && mark.points.len() == 2));
+        assert!(
+            marks
+                .iter()
+                .all(|mark| !mark.closed && mark.points.len() == 2)
+        );
         assert!(close(marks[0].points[0].x, 2.0));
         assert!(close(marks[0].points[1].x, 8.0));
         assert!(close(marks[0].points[0].y, 5.0));

@@ -18,8 +18,8 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use cosmic_text::{
-    Attrs, Buffer, Command as GlyphCommand, Family, FontSystem, Metrics, Shaping, Style, SwashCache,
-    Weight,
+    Attrs, Buffer, Command as GlyphCommand, Family, FontSystem, Metrics, Shaping, Style,
+    SwashCache, Weight,
 };
 
 use editor_core::{
@@ -376,7 +376,11 @@ impl Parser {
                     let mut sweep = values[4] - values[3];
                     // An end angle past the start angle adds a turn the
                     // other way; an equal angle is a full circle.
-                    if if clockwise { sweep >= 0.0 } else { sweep <= 0.0 } {
+                    if if clockwise {
+                        sweep >= 0.0
+                    } else {
+                        sweep <= 0.0
+                    } {
                         sweep += if clockwise { -360.0 } else { 360.0 };
                     }
                     self.draw_arc([values[0], values[1]], values[2], values[3], sweep);
@@ -384,11 +388,8 @@ impl Parser {
             }
             "arct" | "arcto" => {
                 if let Some(values) = take(stack, 5) {
-                    let tangents = self.arct_arc(
-                        [values[0], values[1]],
-                        [values[2], values[3]],
-                        values[4],
-                    );
+                    let tangents =
+                        self.arct_arc([values[0], values[1]], [values[2], values[3]], values[4]);
                     if name == "arcto"
                         && let Some((first, second)) = tangents
                     {
@@ -858,11 +859,11 @@ fn outline_text(text: &str, family_name: &str, size: f32) -> Option<(Vec<VectorS
 /// match and falling back to the generic style of the standard fonts.
 fn font_family<'a>(engine: &GlyphEngine, name: &'a str) -> Family<'a> {
     let base = name.split(['-', ',']).next().unwrap_or(name);
-    let installed = engine
-        .font_system
-        .db()
-        .faces()
-        .any(|face| face.families.iter().any(|(family, _)| family.eq_ignore_ascii_case(base)));
+    let installed = engine.font_system.db().faces().any(|face| {
+        face.families
+            .iter()
+            .any(|(family, _)| family.eq_ignore_ascii_case(base))
+    });
     if installed {
         return Family::Name(base);
     }
@@ -914,7 +915,10 @@ fn append_glyph(subpaths: &mut Vec<VectorSubpath>, commands: &[GlyphCommand], x:
                     from[0] + (q[0] - from[0]) * (2.0 / 3.0),
                     from[1] + (q[1] - from[1]) * (2.0 / 3.0),
                 ];
-                let handle_in = [e[0] + (q[0] - e[0]) * (2.0 / 3.0), e[1] + (q[1] - e[1]) * (2.0 / 3.0)];
+                let handle_in = [
+                    e[0] + (q[0] - e[0]) * (2.0 / 3.0),
+                    e[1] + (q[1] - e[1]) * (2.0 / 3.0),
+                ];
                 if let Some(last) = points.last_mut() {
                     last.handle_out = out;
                 }
@@ -938,7 +942,11 @@ fn append_glyph(subpaths: &mut Vec<VectorSubpath>, commands: &[GlyphCommand], x:
     finish_glyph(subpaths, &mut points, &mut closed);
 }
 
-fn finish_glyph(subpaths: &mut Vec<VectorSubpath>, points: &mut Vec<AnchorPoint>, closed: &mut bool) {
+fn finish_glyph(
+    subpaths: &mut Vec<VectorSubpath>,
+    points: &mut Vec<AnchorPoint>,
+    closed: &mut bool,
+) {
     if points.len() >= 2 {
         subpaths.push(VectorSubpath {
             points: std::mem::take(points),
@@ -1135,14 +1143,16 @@ fn is_number_start(byte: u8) -> bool {
 }
 
 fn is_number_byte(byte: u8) -> bool {
-    byte.is_ascii_digit()
-        || matches!(byte, b'.' | b'-' | b'+' | b'e' | b'E')
+    byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'+' | b'e' | b'E')
 }
 
 fn parse_number(text: &str) -> Option<f32> {
     text.parse::<f32>()
         .ok()
-        .or_else(|| text.strip_suffix('.').and_then(|text| text.parse::<f32>().ok()))
+        .or_else(|| {
+            text.strip_suffix('.')
+                .and_then(|text| text.parse::<f32>().ok())
+        })
         .filter(|value| value.is_finite())
 }
 
@@ -1197,14 +1207,10 @@ fill
 
     #[test]
     fn fill_closes_open_subpaths_and_stroke_leaves_them_open() {
-        let filled = import(
-            "%!PS\n0 0 moveto 10 0 lineto 10 10 lineto fill\n",
-        );
+        let filled = import("%!PS\n0 0 moveto 10 0 lineto 10 10 lineto fill\n");
         assert!(path(&filled.doc).subpaths[0].closed);
 
-        let stroked = import(
-            "%!PS\n0 0 moveto 10 0 lineto 10 10 lineto stroke\n",
-        );
+        let stroked = import("%!PS\n0 0 moveto 10 0 lineto 10 10 lineto stroke\n");
         assert!(!path(&stroked.doc).subpaths[0].closed);
     }
 
@@ -1224,9 +1230,8 @@ fill
 
     #[test]
     fn transforms_apply_to_every_later_point_and_gsave_restores_them() {
-        let scaled = import(
-            "%!PS\n%%BoundingBox: 0 0 100 100\n2 2 scale 0 0 moveto 10 0 lineto fill\n",
-        );
+        let scaled =
+            import("%!PS\n%%BoundingBox: 0 0 100 100\n2 2 scale 0 0 moveto 10 0 lineto fill\n");
         let points = &path(&scaled.doc).subpaths[0].points;
         assert!((points[1].pos[0] - 20.0 * MM_PER_POINT).abs() < 1.0e-3);
 
@@ -1241,9 +1246,8 @@ fill
 
     #[test]
     fn a_rotation_turns_the_axis() {
-        let imported = import(
-            "%!PS\n%%BoundingBox: 0 0 100 100\n90 rotate 0 0 moveto 10 0 lineto fill\n",
-        );
+        let imported =
+            import("%!PS\n%%BoundingBox: 0 0 100 100\n90 rotate 0 0 moveto 10 0 lineto fill\n");
 
         let points = &path(&imported.doc).subpaths[0].points;
         assert!(points[1].pos[0].abs() < 1.0e-3);
@@ -1387,9 +1391,7 @@ fill
 
     #[test]
     fn a_clockwise_arc_sweeps_the_short_way() {
-        let imported = import(
-            "%!PS\n%%BoundingBox: 0 0 100 100\n50 50 40 90 0 arcn fill\n",
-        );
+        let imported = import("%!PS\n%%BoundingBox: 0 0 100 100\n50 50 40 90 0 arcn fill\n");
 
         assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
         let points = &path(&imported.doc).subpaths[0].points;
@@ -1401,13 +1403,16 @@ fill
 
     #[test]
     fn a_tangent_arc_rounds_a_corner() {
-        let imported = import(
-            "%!PS\n%%BoundingBox: 0 0 100 100\n10 60 moveto 60 60 60 10 10 arct fill\n",
-        );
+        let imported =
+            import("%!PS\n%%BoundingBox: 0 0 100 100\n10 60 moveto 60 60 60 10 10 arct fill\n");
 
         assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
         let points = &path(&imported.doc).subpaths[0].points;
-        assert_eq!(points.len(), 3, "the start, the tangent point, and the arc end");
+        assert_eq!(
+            points.len(),
+            3,
+            "the start, the tangent point, and the arc end"
+        );
         let scale = MM_PER_POINT;
         assert_close(points[0].pos, [10.0 * scale, 40.0 * scale]);
         assert_close(points[1].pos, [50.0 * scale, 40.0 * scale]);
