@@ -389,6 +389,10 @@ pub struct CutBearState {
     pub status: CutStatus,
     /// Latest worker progress.
     pub progress: Option<JobProgress>,
+    /// Distance already drawn by the cut simulation, in millimetres.
+    pub simulation_mm: f32,
+    /// Whether the cut simulation is advancing on each frame.
+    pub simulating: bool,
     /// The active worker, if a job is running.
     job: Option<JobHandle>,
 }
@@ -443,6 +447,8 @@ impl Default for CutBearState {
             batch_confirm: false,
             status: CutStatus::Idle,
             progress: None,
+            simulation_mm: 0.0,
+            simulating: false,
             job: None,
         }
     }
@@ -1245,6 +1251,7 @@ impl CutBearState {
             }
         }
         self.preview_dirty = false;
+        self.reset_simulation();
         self.refresh_preflight();
     }
 
@@ -1312,6 +1319,53 @@ impl CutBearState {
         )?;
         tiled.warnings = full.warnings;
         Ok(tiled)
+    }
+
+    /// Total cutting distance of the selected job, in millimetres.
+    pub fn simulation_total_mm(&self) -> f32 {
+        self.selected_job()
+            .map_or(0.0, |job| job.polylines.iter().map(polyline_length).sum())
+    }
+
+    /// Estimated time to cut the whole selected job at its speed.
+    pub fn simulation_total_seconds(&self) -> f32 {
+        let Some(job) = self.selected_job() else {
+            return 0.0;
+        };
+        self.simulation_total_mm() * f32::from(job.passes.max(1))
+            / f32::from(job.settings.speed_mm_s.max(1))
+    }
+
+    /// Advances the cut simulation by `dt` seconds at the selected job's
+    /// speed. It stops at the end of the job and returns whether it moved.
+    pub fn advance_simulation(&mut self, dt: f32) -> bool {
+        if !self.simulating {
+            return false;
+        }
+        let total = self.simulation_total_mm();
+        if total <= 0.0 {
+            self.simulating = false;
+            return false;
+        }
+        let speed_mm_s = self
+            .selected_job()
+            .map_or(0.0, |job| f32::from(job.settings.speed_mm_s.max(1)));
+        let step = dt.max(0.0) * speed_mm_s;
+        if step <= 0.0 {
+            return false;
+        }
+        self.simulation_mm = (self.simulation_mm + step).min(total);
+        if self.simulation_mm >= total - 0.001 {
+            self.simulation_mm = total;
+            self.simulating = false;
+        }
+        true
+    }
+
+    /// Returns the cutter to the start of the job and pauses the simulation.
+    pub fn reset_simulation(&mut self) {
+        self.simulation_mm = 0.0;
+        self.simulating = false;
     }
 
     /// The job for the selected sheet, or the single-sheet preview job.
@@ -3307,6 +3361,7 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
         });
     }
     if selected != state.sheet_index {
+        state.reset_simulation();
         state.sheet_index = selected;
     }
 
@@ -3477,6 +3532,47 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
     }
 }
 
+fn show_simulation(ui: &mut egui::Ui, state: &mut CutBearState) {
+    let total = state.simulation_total_mm();
+    if total <= 0.0 {
+        return;
+    }
+
+    ui.add_space(4.0);
+    section(ui, "Cut simulation");
+    let total_seconds = state.simulation_total_seconds();
+    ui.horizontal_wrapped(|ui| {
+        let label = if state.simulating {
+            "Pause"
+        } else if state.simulation_mm >= total {
+            "Replay"
+        } else {
+            "Simulate"
+        };
+        if ui.button(label).clicked() {
+            if state.simulation_mm >= total {
+                state.simulation_mm = 0.0;
+            }
+            state.simulating = !state.simulating;
+        }
+        if ui.small_button("Reset").clicked() {
+            state.reset_simulation();
+        }
+        let elapsed = total_seconds * state.simulation_mm / total;
+        ui.label(
+            RichText::new(format!("{elapsed:.0} / {total_seconds:.0} s"))
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+    });
+    let slider = egui::Slider::new(&mut state.simulation_mm, 0.0..=total)
+        .show_value(false)
+        .text("Cutter position");
+    if ui.add(slider).changed() {
+        state.simulation_mm = state.simulation_mm.clamp(0.0, total);
+    }
+}
+
 fn show_job(
     ui: &mut egui::Ui,
     doc: &CanvasDoc,
@@ -3603,6 +3699,8 @@ fn show_job(
             .color(CS6_TEXT_MUTED),
         );
     }
+
+    show_simulation(ui, state);
 
     if state.is_running()
         && let Some(progress) = state.progress
@@ -4564,6 +4662,45 @@ mod tests {
 
         assert!(layer.is_text());
         assert!(!layer_is_traceable(layer));
+    }
+
+    #[test]
+    fn simulation_advances_at_the_job_speed_and_stops_at_the_end() {
+        let mut doc = CanvasDoc::new_blank("Sim", 20, 20, None);
+        doc.dpi = 25.4;
+        let size = 10.0;
+        doc.add_vector_layer(
+            "Square",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, size, size, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState {
+            settings: CutterSettings::new(80, 100),
+            ..CutBearState::default()
+        };
+
+        state.refresh_preview(&doc);
+
+        assert!(state.preview.is_some(), "{:?}", state.preview_error);
+        let total = state.simulation_total_mm();
+        assert!((total - 40.0).abs() < 0.1, "total: {total}");
+        assert_eq!(state.simulation_mm, 0.0);
+
+        state.simulating = true;
+        assert!(state.advance_simulation(0.1));
+        assert!((state.simulation_mm - 10.0).abs() < 0.01);
+        assert!(state.simulating);
+
+        assert!(state.advance_simulation(total));
+        assert!((state.simulation_mm - total).abs() < 0.01);
+        assert!(!state.simulating);
+
+        state.reset_simulation();
+        assert_eq!(state.simulation_mm, 0.0);
     }
 
     #[test]

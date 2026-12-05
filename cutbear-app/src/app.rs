@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use cutbear_core::{
     CutJob, CutterProfile, Point, Polyline, Protocol, encode_protocol, load_dxf, load_eps, load_pdf,
-    load_machine_profiles, machines_directory,
+    load_machine_profiles, machines_directory, polyline_length,
 };
 use cutbear_plotter::{
     RasterTraceMode, RasterTraceSettings, SerialTransport, cut_layers, spawn_flow, spawn_job,
@@ -859,6 +859,13 @@ impl eframe::App for CutBearApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.cut.poll();
+        if self.cut.simulating {
+            self.cut
+                .advance_simulation(ctx.input(|input| input.stable_dt.min(0.25)));
+            if self.cut.simulating {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        }
         if self.cut.is_running() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -1265,18 +1272,40 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
     }
 
     if let Some(polylines) = paths {
-        let stroke = Stroke::new(1.6, Color32::from_rgb(30, 30, 28));
+        let project = |point: &Point| {
+            pos2(
+                sheet_rect.min.x + sheet_rect.width() * (point.x / sheet_width),
+                sheet_rect.max.y - sheet_rect.height() * (point.y / sheet_height),
+            )
+        };
+        let simulating = cut.simulating || cut.simulation_mm > 0.0;
+        let base_stroke = if simulating {
+            Stroke::new(1.3, Color32::from_rgb(165, 162, 150))
+        } else {
+            Stroke::new(1.6, Color32::from_rgb(30, 30, 28))
+        };
         for polyline in polylines {
-            let points: Vec<egui::Pos2> = display_points(polyline)
-                .iter()
-                .map(|point: &Point| {
-                    pos2(
-                        sheet_rect.min.x + sheet_rect.width() * (point.x / sheet_width),
-                        sheet_rect.max.y - sheet_rect.height() * (point.y / sheet_height),
-                    )
-                })
-                .collect();
-            painter.add(egui::Shape::line(points, stroke));
+            let points: Vec<egui::Pos2> = display_points(polyline).iter().map(project).collect();
+            if points.len() >= 2 {
+                painter.add(egui::Shape::line(points, base_stroke));
+            }
+        }
+
+        if simulating {
+            let cutter = Color32::from_rgb(232, 146, 74);
+            let done_stroke = Stroke::new(2.0, cutter);
+            let mut remaining = cut.simulation_mm.max(0.0);
+            for polyline in polylines {
+                let (prefix, head) = polyline_prefix(polyline, remaining);
+                if prefix.len() >= 2 {
+                    let points: Vec<egui::Pos2> = prefix.iter().map(project).collect();
+                    painter.add(egui::Shape::line(points, done_stroke));
+                }
+                if let Some(head) = head {
+                    painter.circle_filled(project(&head), 4.0, cutter);
+                }
+                remaining -= polyline_length(polyline);
+            }
         }
     }
 
@@ -1316,6 +1345,42 @@ fn display_points(polyline: &Polyline) -> Vec<Point> {
         points.push(points[0]);
     }
     points
+}
+
+/// The part of `polyline` reached by `distance_mm` of cutting, plus the cutter
+/// head when it stops inside the path. Closed loops include their closing edge.
+fn polyline_prefix(polyline: &Polyline, distance_mm: f32) -> (Vec<Point>, Option<Point>) {
+    let points = &polyline.points;
+    if distance_mm <= 0.0 || points.len() < 2 {
+        return (Vec::new(), None);
+    }
+
+    let mut done = vec![points[0]];
+    let mut travelled = 0.0_f32;
+    let segments = if polyline.closed {
+        points.len()
+    } else {
+        points.len() - 1
+    };
+    for index in 0..segments {
+        let a = points[index];
+        let b = points[(index + 1) % points.len()];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let length = (dx * dx + dy * dy).sqrt();
+        if travelled + length <= distance_mm {
+            done.push(b);
+            travelled += length;
+            continue;
+        }
+        let t = ((distance_mm - travelled) / length.max(1.0e-6)).clamp(0.0, 1.0);
+        let head = Point::new(a.x + dx * t, a.y + dy * t);
+        if t > 0.0 {
+            done.push(head);
+        }
+        return (done, Some(head));
+    }
+    (done, None)
 }
 
 /// Fits `width_mm` by `height_mm` inside `available`, preserving the aspect.
@@ -1397,6 +1462,49 @@ mod tests {
 
         assert_eq!(points.len(), 5);
         assert_eq!(points.first(), points.last());
+    }
+
+    #[test]
+    fn simulation_prefix_stops_at_the_cutter_head() {
+        let line = Polyline {
+            points: vec![
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(10.0, 10.0),
+            ],
+            closed: false,
+        };
+
+        let (done, head) = polyline_prefix(&line, 15.0);
+
+        assert_eq!(
+            done,
+            vec![
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(10.0, 5.0)
+            ]
+        );
+        assert_eq!(head, Some(Point::new(10.0, 5.0)));
+    }
+
+    #[test]
+    fn completed_simulation_reaches_the_end_of_closed_paths() {
+        let square = Polyline {
+            points: vec![
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(10.0, 10.0),
+                Point::new(0.0, 10.0),
+            ],
+            closed: true,
+        };
+
+        let (done, head) = polyline_prefix(&square, 40.0);
+
+        assert_eq!(head, None);
+        assert_eq!(done.first(), done.last());
+        assert_eq!(done.len(), 5);
     }
 
     #[test]
