@@ -53,6 +53,14 @@ No release has been cut for these yet, so they are in `main` and covered by
 - The standalone app's Save Capture... action writes the same format from the
   send panel. It records the selected sheet or score flow the Send action
   would use, without opening the port or touching the cutter.
+- The send queue and ledger are durable. A batch writes its captured sheets,
+  machine, port, and per-sheet completed-path checkpoint to `queue.json` in
+  the per-user state directory. A restart restores the unfinished batch as
+  waiting, and the next send writes the header and resumes after the flushed
+  paths. A corrupt queue is quarantined instead of blocking launch.
+- The CutBear panel lists the newest 50 finished, failed, and cancelled jobs
+  with their path counts and messages. The ledger is restored with the queue
+  and kept when a different project is opened.
 
 ## Shipped in 0.1.5
 
@@ -105,7 +113,7 @@ item with a newly proposed extension.
 | Rank | Candidate | Status | Why it matters |
 | ---: | :--- | :--- | :--- |
 | 1 | Physical cutter acceptance plus a real-device capture/replay corpus | **Existing + new; software half shipped** | The capture format, CLI capture/replay, and corpus tests have shipped. Hardware behavior is still unverified, and the corpus still needs real HP-GL/GP-GL/DMPL sessions from a cutter before force, speed, parking, and score/through regressions are meaningful. |
-| 2 | Resumable, persistent send queue and job ledger | **Existing + new** | The batch queue is in memory and a mid-job failure loses position. Persistence, path-level resume, and a recent-job ledger avoid re-cutting long or expensive jobs. |
+| 2 | Resumable, persistent send queue and job ledger | **Existing + new; shipped** | The queue now saves its captured sheets, machine, port, and per-sheet path checkpoint to `queue.json`, restores an unfinished batch after a restart, and resumes after the paths already flushed. The CutBear panel shows a recent-job ledger. Physical resume behavior still needs a cutter run. |
 | 3 | Import boundary hardening plus a real-world compatibility corpus | **Existing + new** | Import is the largest untrusted-input surface. Size/path caps, timeouts, fuzzing, and a corpus of real SVG/PDF/AI/EPS/DXF/PSD files reduce crashes and silently wrong geometry. |
 | 4 | True-shape nesting plus media and roll-utilization tracking | **Existing + new** | Material is the recurring cost. Efficient nesting and remaining-roll tracking prevent waste and jobs that cannot finish on the loaded media. |
 | 5 | Virtual cutter or print-to-CutBear endpoint | **New** | A local CUPS/IPP or watched spool endpoint would remove export/import friction and let existing design apps send jobs directly while staying local-first. |

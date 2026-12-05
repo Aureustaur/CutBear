@@ -25,6 +25,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::{CS6_BORDER, CS6_TEXT, CS6_TEXT_MUTED, CS6_WELL_BG};
 
+mod queue;
+pub use queue::{
+    JobLedgerEntry, LedgerStatus, MAX_LEDGER_ENTRIES, SEND_QUEUE_VERSION, SavedBatch, SavedProfile,
+    SavedQueue, SavedSheet,
+};
+
 pub use cutbear_core::CutUnits;
 
 /// Largest physical vinyl width accepted by the CutBear controls, in millimetres.
@@ -129,6 +135,17 @@ pub enum CutBearAction {
         /// Score settings when the first job scores before the outline.
         score: Option<CutterSettings>,
     },
+    /// Resume a batch sheet after the listed number of flushed paths.
+    Resume {
+        /// Native serial port path.
+        port: PathBuf,
+        /// Machine captured when the batch started.
+        profile: CutterProfile,
+        /// Sheet geometry from the saved queue.
+        job: CutJob,
+        /// Paths the worker already flushed before the checkpoint.
+        completed_paths: usize,
+    },
     /// Stop after the path currently being written.
     Cancel,
     /// Cancel every remaining sheet in the active batch.
@@ -208,7 +225,7 @@ impl CutStatus {
 }
 
 /// Status of one sheet in an operator-confirmed batch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatchSheetStatus {
     /// Waiting for the operator to load the next sheet and confirm.
     #[default]
@@ -253,6 +270,15 @@ pub struct BatchSheet {
     pub job: CutJob,
     /// Current send status.
     pub status: BatchSheetStatus,
+    /// Paths the worker flushed before the current attempt stopped.
+    pub completed_paths: usize,
+}
+
+impl BatchSheet {
+    /// Paths the worker will send, including every pass.
+    pub fn total_paths(&self) -> usize {
+        self.job.polylines.len() * usize::from(self.job.passes.max(1))
+    }
 }
 
 /// A tiled job sent one sheet at a time, with an explicit confirmation
@@ -405,6 +431,12 @@ pub struct CutBearState {
     pub simulating: bool,
     /// Whether the preview draws path order, starts, and travel moves.
     pub show_cut_order: bool,
+    /// Most recent terminal jobs, newest first.
+    pub ledger: Vec<JobLedgerEntry>,
+    /// Set when the queue or ledger changed and should be persisted.
+    queue_dirty: bool,
+    /// Last progress checkpoint write, which throttles persistence.
+    last_queue_checkpoint: std::time::Instant,
     /// The active worker, if a job is running.
     job: Option<JobHandle>,
 }
@@ -462,12 +494,133 @@ impl Default for CutBearState {
             simulation_mm: 0.0,
             simulating: false,
             show_cut_order: false,
+            ledger: Vec::new(),
+            queue_dirty: false,
+            last_queue_checkpoint: std::time::Instant::now(),
             job: None,
         }
     }
 }
 
 impl CutBearState {
+    /// Clears document-specific state while keeping the send queue and ledger.
+    /// Opening another project must not discard a parked queue; a sheet that
+    /// was sending is marked failed so its checkpoint can be retried.
+    pub fn reset_for_document(&mut self) {
+        let batch = self.batch.take();
+        let ledger = std::mem::take(&mut self.ledger);
+        let dirty = self.queue_dirty;
+        let checkpoint = self.last_queue_checkpoint;
+        *self = Self::default();
+        if let Some(mut batch) = batch {
+            if let Some(position) = batch.current.take()
+                && let Some(sheet) = batch.sheets.get_mut(position)
+            {
+                sheet.status = BatchSheetStatus::Failed;
+            }
+            self.batch = Some(batch);
+        }
+        self.ledger = ledger;
+        self.queue_dirty = dirty;
+        self.last_queue_checkpoint = checkpoint;
+    }
+
+    /// Restores an unfinished batch and the recent-job ledger. A `Sending`
+    /// sheet becomes pending again, and its saved path checkpoint is kept.
+    pub fn restore_queue(&mut self, saved: SavedQueue) -> Option<usize> {
+        self.ledger = saved.ledger;
+        self.ledger.truncate(MAX_LEDGER_ENTRIES);
+        self.queue_dirty = false;
+        let batch = saved.batch?.into_batch();
+        if batch.is_finished() {
+            return None;
+        }
+        let pending = batch
+            .sheets
+            .iter()
+            .filter(|sheet| sheet.status == BatchSheetStatus::Pending)
+            .count();
+        self.batch = Some(batch);
+        self.batch_confirm = false;
+        self.status = CutStatus::Working(format!(
+            "Restored {pending} pending sheet(s); confirm the next sheet"
+        ));
+        Some(pending)
+    }
+
+    /// The persistent queue and ledger record for this state.
+    pub fn queue_snapshot(&self) -> SavedQueue {
+        SavedQueue {
+            version: SEND_QUEUE_VERSION,
+            batch: self.batch.as_ref().map(CutBatch::saved),
+            ledger: self.ledger.clone(),
+        }
+    }
+
+    /// Returns whether the queue or ledger changed since the last save.
+    pub fn take_queue_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.queue_dirty)
+    }
+
+    /// Number of paths already flushed for the sheet the batch is sending.
+    pub fn batch_resume_from(&self) -> usize {
+        self.batch
+            .as_ref()
+            .and_then(|batch| {
+                batch
+                    .current
+                    .and_then(|position| batch.sheets.get(position))
+            })
+            .map_or(0, |sheet| sheet.completed_paths)
+    }
+
+    fn push_ledger(&mut self, entry: JobLedgerEntry) {
+        self.ledger.insert(0, entry);
+        self.ledger.truncate(MAX_LEDGER_ENTRIES);
+        self.queue_dirty = true;
+    }
+
+    fn update_batch_progress(&mut self, completed_paths: usize, terminal: bool) {
+        let Some(batch) = self.batch.as_mut() else {
+            return;
+        };
+        let Some(position) = batch.current else {
+            return;
+        };
+        let Some(sheet) = batch.sheets.get_mut(position) else {
+            return;
+        };
+        sheet.completed_paths = completed_paths.min(sheet.total_paths());
+        if terminal || self.last_queue_checkpoint.elapsed() >= std::time::Duration::from_millis(500)
+        {
+            self.last_queue_checkpoint = std::time::Instant::now();
+            self.queue_dirty = true;
+        }
+    }
+
+    fn record_single_job(&mut self, outcome: BatchOutcome) {
+        let Some(progress) = self.progress else {
+            return;
+        };
+        let status = match outcome {
+            BatchOutcome::Finished => LedgerStatus::Finished,
+            BatchOutcome::Failed => LedgerStatus::Failed,
+            BatchOutcome::Cancelled => LedgerStatus::Cancelled,
+        };
+        let message = match &self.status {
+            CutStatus::Failed(message) | CutStatus::Cancelled(message) => Some(message.clone()),
+            _ => None,
+        };
+        self.push_ledger(JobLedgerEntry::new(
+            "Cut job",
+            self.profile().display_name,
+            status,
+            progress.completed_paths,
+            progress.total_paths,
+            message,
+        ));
+    }
+
     /// The active cutter profile, derived from the current selection.
     pub fn profile(&self) -> CutterProfile {
         self.selection.profile()
@@ -771,12 +924,32 @@ impl CutBearState {
 
     /// Reports a failure that happened before a worker could start.
     pub fn set_error(&mut self, message: impl Into<String>) {
-        self.status = CutStatus::Failed(message.into());
-        if let Some(batch) = self.batch.as_mut()
-            && let Some(position) = batch.current.take()
-            && let Some(sheet) = batch.sheets.get_mut(position)
-        {
-            sheet.status = BatchSheetStatus::Failed;
+        let message = message.into();
+        self.status = CutStatus::Failed(message.clone());
+        let entry = if let Some(batch) = self.batch.as_mut() {
+            let total = batch.sheets.len();
+            if let Some(position) = batch.current.take()
+                && let Some(sheet) = batch.sheets.get_mut(position)
+            {
+                sheet.status = BatchSheetStatus::Failed;
+                Some(JobLedgerEntry::new(
+                    format!("Sheet {} of {total}", position + 1),
+                    batch.profile.display_name,
+                    LedgerStatus::Failed,
+                    sheet.completed_paths,
+                    sheet.total_paths(),
+                    Some(message),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(entry) = entry {
+            self.push_ledger(entry);
+        } else {
+            self.queue_dirty = true;
         }
     }
 
@@ -808,6 +981,7 @@ impl CutBearState {
                 row: sheet.row,
                 job: sheet.job.clone(),
                 status: BatchSheetStatus::Pending,
+                completed_paths: 0,
             })
             .collect();
         self.batch = Some(CutBatch {
@@ -818,6 +992,7 @@ impl CutBearState {
             port: self.effective_port(),
         });
         self.batch_confirm = false;
+        self.queue_dirty = true;
         self.send_batch_sheet(0)
     }
 
@@ -827,6 +1002,7 @@ impl CutBearState {
             return None;
         }
         let position = self.batch.as_ref()?.next_pending()?;
+        self.queue_dirty = true;
         self.send_batch_sheet(position)
     }
 
@@ -844,6 +1020,7 @@ impl CutBearState {
             return None;
         }
         sheet.status = BatchSheetStatus::Pending;
+        self.queue_dirty = true;
         self.send_batch_sheet(position)
     }
 
@@ -856,6 +1033,7 @@ impl CutBearState {
             return;
         }
         batch.cancelled = true;
+        self.queue_dirty = true;
         let cancelling_sheet = batch.current.is_some();
         for sheet in &mut batch.sheets {
             if !sheet.status.is_terminal() {
@@ -886,6 +1064,7 @@ impl CutBearState {
         sheet.status = BatchSheetStatus::Sending;
         batch.current = Some(position);
         let job = sheet.job.clone();
+        self.queue_dirty = true;
         self.status = CutStatus::Working(format!("Sending sheet {} of {total}", position + 1));
         Some(job)
     }
@@ -906,6 +1085,9 @@ impl CutBearState {
                 BatchOutcome::Failed => BatchSheetStatus::Failed,
                 BatchOutcome::Cancelled => BatchSheetStatus::Cancelled,
             };
+            if outcome == BatchOutcome::Finished {
+                sheet.completed_paths = sheet.total_paths();
+            }
         }
         let total = batch.sheets.len();
         let sent = batch.sent_count();
@@ -940,6 +1122,30 @@ impl CutBearState {
             }
             BatchOutcome::Failed => {}
         }
+
+        let message = match &self.status {
+            CutStatus::Failed(message) | CutStatus::Cancelled(message) => Some(message.clone()),
+            _ => None,
+        };
+        let entry = self.batch.as_ref().and_then(|batch| {
+            batch.sheets.get(position).map(|sheet| {
+                JobLedgerEntry::new(
+                    format!("Sheet {} of {}", position + 1, batch.sheets.len()),
+                    batch.profile.display_name,
+                    match outcome {
+                        BatchOutcome::Finished => LedgerStatus::Finished,
+                        BatchOutcome::Failed => LedgerStatus::Failed,
+                        BatchOutcome::Cancelled => LedgerStatus::Cancelled,
+                    },
+                    sheet.completed_paths,
+                    sheet.total_paths(),
+                    message,
+                )
+            })
+        });
+        if let Some(entry) = entry {
+            self.push_ledger(entry);
+        }
     }
 
     /// Drains worker events. Called once per frame by the application shell.
@@ -968,7 +1174,15 @@ impl CutBearState {
         let mut terminal = false;
         let mut outcome = None;
         for event in events {
-            terminal |= event.is_terminal();
+            let event_terminal = event.is_terminal();
+            terminal |= event_terminal;
+            let progress = match &event {
+                JobEvent::Progress(progress)
+                | JobEvent::Finished(progress)
+                | JobEvent::Cancelled(progress)
+                | JobEvent::Failed { progress, .. } => progress,
+            };
+            self.update_batch_progress(progress.completed_paths, event_terminal);
             match event {
                 JobEvent::Progress(progress) => {
                     self.progress = Some(progress);
@@ -1006,7 +1220,11 @@ impl CutBearState {
             terminal = true;
         }
         if let Some(outcome) = outcome {
-            self.finish_batch_sheet(outcome);
+            if self.batch.is_some() {
+                self.finish_batch_sheet(outcome);
+            } else {
+                self.record_single_job(outcome);
+            }
         }
         if terminal && self.batch.as_ref().is_some_and(|batch| batch.cancelled) {
             self.status = CutStatus::Cancelled("Batch cancelled".to_string());
@@ -3779,6 +3997,8 @@ fn show_job(
             .color(status_color),
     );
 
+    show_ledger(ui, state);
+
     if state.tiling.is_some() || state.batch.is_some() {
         ui.add_space(4.0);
         show_batch(ui, state, action);
@@ -3940,6 +4160,50 @@ fn show_job(
     );
 }
 
+fn show_ledger(ui: &mut egui::Ui, state: &CutBearState) {
+    if state.ledger.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    egui::CollapsingHeader::new(format!("Recent jobs ({})", state.ledger.len()))
+        .id_salt("cutbear_recent_jobs")
+        .show(ui, |ui| {
+            for entry in state.ledger.iter().take(8) {
+                let color = match entry.status {
+                    LedgerStatus::Finished => Color32::from_rgb(130, 205, 135),
+                    LedgerStatus::Failed => Color32::from_rgb(225, 120, 120),
+                    LedgerStatus::Cancelled => CS6_TEXT_MUTED,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&entry.label).small().color(CS6_TEXT));
+                    ui.label(RichText::new(entry.status.label()).small().color(color));
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {} paths",
+                            entry.completed_paths, entry.total_paths
+                        ))
+                        .small()
+                        .color(CS6_TEXT_MUTED),
+                    );
+                });
+                if let Some(message) = &entry.message {
+                    ui.label(
+                        RichText::new(message)
+                            .small()
+                            .color(Color32::from_rgb(225, 120, 120)),
+                    );
+                }
+            }
+            if state.ledger.len() > 8 {
+                ui.label(
+                    RichText::new(format!("...and {} more", state.ledger.len() - 8))
+                        .small()
+                        .color(CS6_TEXT_MUTED),
+                );
+            }
+        });
+}
+
 /// Small copy of the batch used while its widgets mutate the queue.
 struct BatchSnapshot {
     total: usize,
@@ -4013,10 +4277,11 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
                     && let Some(job) = state.start_batch()
                     && let Some(port) = port.clone()
                 {
-                    *action = CutBearAction::Send {
+                    *action = CutBearAction::Resume {
                         port,
                         profile: state.profile(),
                         job,
+                        completed_paths: state.batch_resume_from(),
                     };
                 }
                 if ui.button("Cancel").clicked() {
@@ -4083,10 +4348,11 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
                     && ui.small_button("Retry").clicked()
                     && let Some(job) = state.retry_batch_sheet(position)
                 {
-                    *action = CutBearAction::Send {
+                    *action = CutBearAction::Resume {
                         port,
                         profile: batch.profile,
                         job,
+                        completed_paths: state.batch_resume_from(),
                     };
                 }
                 ui.end_row();
@@ -4113,10 +4379,11 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
                 && let Some(port) = port.clone()
                 && let Some(job) = state.continue_batch()
             {
-                *action = CutBearAction::Send {
+                *action = CutBearAction::Resume {
                     port,
                     profile: batch.profile,
                     job,
+                    completed_paths: state.batch_resume_from(),
                 };
             }
         }
@@ -4130,10 +4397,11 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
             && let Some(port) = port.clone()
             && let Some(job) = state.retry_batch_sheet(failed)
         {
-            *action = CutBearAction::Send {
+            *action = CutBearAction::Resume {
                 port,
                 profile: batch.profile,
                 job,
+                completed_paths: state.batch_resume_from(),
             };
         }
         if ui
@@ -4309,6 +4577,51 @@ mod tests {
         assert!(
             matches!(state.status, CutStatus::Cancelled(message) if message == "Batch cancelled")
         );
+    }
+
+    #[test]
+    fn opening_another_project_keeps_the_queue_and_ledger() {
+        let mut state = tiled_state();
+        assert!(state.start_batch().is_some());
+        state.finish_batch_sheet(BatchOutcome::Finished);
+        let ledger_entries = state.ledger.len();
+
+        state.reset_for_document();
+
+        assert_eq!(state.batch.as_ref().expect("batch").sheets.len(), 2);
+        assert_eq!(state.ledger.len(), ledger_entries);
+        assert_eq!(
+            state.batch.as_ref().expect("batch").sheets[0].status,
+            BatchSheetStatus::Sent
+        );
+    }
+
+    #[test]
+    fn a_saved_batch_restores_its_pending_sheet_and_checkpoint() {
+        let mut state = tiled_state();
+        assert!(state.start_batch().is_some());
+        state.finish_batch_sheet(BatchOutcome::Finished);
+        assert!(state.continue_batch().is_some());
+        state.batch.as_mut().expect("batch").sheets[1].completed_paths = 1;
+
+        let saved = state.queue_snapshot();
+        let mut restored = CutBearState::default();
+
+        assert_eq!(restored.restore_queue(saved), Some(1));
+        assert_eq!(
+            restored.batch.as_ref().expect("batch").sheets[1].status,
+            BatchSheetStatus::Pending
+        );
+        assert_eq!(
+            restored.batch.as_ref().expect("batch").sheets[1].completed_paths,
+            1
+        );
+        assert_eq!(restored.batch_resume_from(), 0);
+        assert!(restored.continue_batch().is_some());
+        assert_eq!(restored.batch_resume_from(), 1);
+        assert_eq!(restored.ledger.len(), 1);
+        assert_eq!(restored.ledger[0].label, "Sheet 1 of 2");
+        assert_eq!(restored.ledger[0].status, LedgerStatus::Finished);
     }
 
     #[test]

@@ -165,6 +165,24 @@ pub fn spawn_job<T>(
 where
     T: Transport + Send + 'static,
 {
+    spawn_job_from(profile, job, 0, transport)
+}
+
+/// Encodes `job` and sends it from the path after `completed_paths`.
+///
+/// The header is written again so the cutter is in a known state, then the
+/// already-flushed paths are skipped. This is what a resumed batch sheet uses
+/// after a failure; the checkpoint counts only paths the worker reported as
+/// flushed. Pass `0` for a fresh job.
+pub fn spawn_job_from<T>(
+    profile: CutterProfile,
+    job: CutJob,
+    completed_paths: usize,
+    transport: T,
+) -> Result<JobHandle, JobStartError>
+where
+    T: Transport + Send + 'static,
+{
     let chunks = encode_protocol_chunks(profile.protocol, &profile, &job)
         .map_err(JobStartError::Protocol)?;
     let pen_up = pen_up_command(profile.protocol);
@@ -173,7 +191,16 @@ where
     let (tx, rx) = mpsc::channel();
     let thread = thread::Builder::new()
         .name("imagebear-cut".to_string())
-        .spawn(move || run_job(chunks, transport, pen_up, worker_cancel, tx))
+        .spawn(move || {
+            run_job(
+                chunks,
+                transport,
+                pen_up,
+                worker_cancel,
+                tx,
+                completed_paths,
+            )
+        })
         .map_err(JobStartError::Spawn)?;
 
     Ok(JobHandle {
@@ -290,11 +317,13 @@ fn run_job<T: Transport>(
     pen_up: Option<&'static [u8]>,
     cancel: Arc<AtomicBool>,
     tx: Sender<JobEvent>,
+    completed_paths: usize,
 ) {
     let total_bytes = chunks.iter().map(String::len).sum();
     let total_paths = chunks.len().saturating_sub(1);
+    let completed_paths = completed_paths.min(total_paths);
     let mut progress = JobProgress {
-        completed_paths: 0,
+        completed_paths,
         total_paths,
         bytes_written: 0,
         total_bytes,
@@ -315,7 +344,7 @@ fn run_job<T: Transport>(
     }
     progress.bytes_written += header.len();
 
-    for chunk in chunks {
+    for chunk in chunks.skip(completed_paths) {
         if cancel.load(Ordering::SeqCst) {
             park(&mut transport, pen_up);
             let _ = tx.send(JobEvent::Cancelled(progress));
@@ -459,6 +488,39 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn resume_skips_the_paths_that_were_already_flushed() {
+        let job = two_path_job();
+        let chunks = encode_job_chunks(&CAMM1_CM24, &job).expect("job should encode");
+        let expected = format!("{}{}", chunks[0], chunks[2]);
+        let transport = RecordingTransport::default();
+        let written = Arc::clone(&transport.written);
+        let flush_count = Arc::clone(&transport.flush_count);
+
+        let handle =
+            spawn_job_from(CAMM1_CM24, job, 1, transport).expect("resumed worker should start");
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        assert_eq!(
+            written.lock().expect("recording lock poisoned").as_slice(),
+            expected.as_bytes()
+        );
+        assert_eq!(flush_count.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            &events[0],
+            JobEvent::Progress(progress)
+                if progress.completed_paths == 2
+                    && progress.total_paths == 2
+                    && progress.bytes_written == expected.len()
+        ));
+        assert!(matches!(
+            events.last(),
+            Some(JobEvent::Finished(progress))
+                if progress.completed_paths == 2 && progress.total_paths == 2
+        ));
     }
 
     struct GatedTransport {

@@ -46,6 +46,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Send action would use, including a score-then-cut flow, without opening the
   port. It shares the capture format and corpus, so a saved session can be
   replayed byte-for-byte.
+- The send queue is durable. A batch's captured sheets, machine, port, and
+  per-sheet completed-path checkpoint are saved to `queue.json`; a restart
+  restores the unfinished batch and resumes after the paths already flushed.
+  A corrupt queue is quarantined so it cannot block launch.
+- The CutBear panel shows a recent-job ledger of up to 50 finished, failed,
+  and cancelled jobs with path counts and messages. The ledger is restored
+  with the queue and survives a project switch.
 
 ## [0.1.5] - 2026-12-05
 

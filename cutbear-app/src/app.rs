@@ -11,13 +11,14 @@ use cutbear_core::{
     polyline_length,
 };
 use cutbear_plotter::{
-    RasterTraceMode, RasterTraceSettings, SerialTransport, cut_layers, spawn_flow, spawn_job,
+    RasterTraceMode, RasterTraceSettings, SerialTransport, cut_layers, spawn_flow, spawn_job_from,
     trace_layer_pixels,
 };
 use cutbear_ui::{CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, show_cutbear_panel};
 
 use crate::autosave::AutosaveState;
 use crate::design_tools::DesignTools;
+use crate::queue_store::QueueStore;
 use editor_core::{
     Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, LayerId, LayerKind, StrokeCap, StrokeJoin,
     VectorContent, VectorFill, VectorPath, VectorStroke, VectorSubpath, load_image_file,
@@ -102,6 +103,7 @@ pub struct CutBearApp {
     new_project: NewProjectDialog,
     raster_import: RasterImportDialog,
     design: DesignTools,
+    queue: QueueStore,
 }
 
 impl CutBearApp {
@@ -138,13 +140,28 @@ impl CutBearApp {
             new_project: NewProjectDialog::default(),
             raster_import: RasterImportDialog::default(),
             design: DesignTools::default(),
+            queue: QueueStore::system(),
         };
         if let Some(path) = initial_files.first() {
             app.open_path(path);
         } else {
             app.restore_recovery();
         }
+        app.restore_send_queue();
         app
+    }
+
+    /// Restores the persisted batch checkpoint and recent-job ledger. A
+    /// `Sending` sheet returns as `Pending`, so its saved path count is the
+    /// point the next send resumes from.
+    fn restore_send_queue(&mut self) {
+        match self.queue.load() {
+            Ok(Some(saved)) => {
+                self.cut.restore_queue(saved);
+            }
+            Ok(None) => {}
+            Err(error) => self.status = Some(error),
+        }
     }
 
     /// Restores an autosave left by an unclean shutdown.
@@ -163,7 +180,7 @@ impl CutBearApp {
         self.doc = Some(snapshot.doc);
         self.doc_path = snapshot.source_path;
         self.doc_sequence = self.doc_sequence.saturating_add(1);
-        self.cut = CutBearState::default();
+        self.cut.reset_for_document();
         self.cut.host_is_imagebear = false;
         if let Some(doc) = self.doc.as_mut() {
             self.autosave.begin_recovered();
@@ -486,7 +503,7 @@ impl CutBearApp {
         self.doc_sequence = self.doc_sequence.saturating_add(1);
         self.autosave
             .begin_new(self.doc.as_ref().expect("new project"));
-        self.cut = CutBearState::default();
+        self.cut.reset_for_document();
         self.cut.host_is_imagebear = false;
         self.new_project.open = false;
         self.new_project.error = None;
@@ -637,7 +654,7 @@ impl CutBearApp {
                 self.doc_sequence = self.doc_sequence.saturating_add(1);
                 self.autosave
                     .begin_saved(self.doc.as_mut().expect("opened document"));
-                self.cut = CutBearState::default();
+                self.cut.reset_for_document();
                 self.cut.host_is_imagebear = false;
                 self.status = Some(if import_warnings.is_empty() {
                     format!("Opened {}", path.display())
@@ -662,7 +679,13 @@ impl CutBearApp {
         }
     }
 
-    fn start_cut_job(&mut self, port: PathBuf, profile: CutterProfile, job: CutJob) {
+    fn start_cut_job(
+        &mut self,
+        port: PathBuf,
+        profile: CutterProfile,
+        job: CutJob,
+        completed_paths: usize,
+    ) {
         if self.cut.is_running() {
             self.status = Some("A cut is already running".to_string());
             return;
@@ -677,7 +700,7 @@ impl CutBearApp {
                 return;
             }
         };
-        match spawn_job(profile, job, transport) {
+        match spawn_job_from(profile, job, completed_paths, transport) {
             Ok(handle) => {
                 self.cut.set_job(handle);
                 self.status = Some(format!("Sending cut to {port_label}"));
@@ -801,7 +824,15 @@ impl CutBearApp {
         match action {
             CutBearAction::None | CutBearAction::OpenInCutBear => {}
             CutBearAction::Send { port, profile, job } => {
-                self.start_cut_job(port, profile, job);
+                self.start_cut_job(port, profile, job, 0);
+            }
+            CutBearAction::Resume {
+                port,
+                profile,
+                job,
+                completed_paths,
+            } => {
+                self.start_cut_job(port, profile, job, completed_paths);
             }
             CutBearAction::SendFlow {
                 port,
@@ -955,6 +986,11 @@ impl eframe::App for CutBearApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.cut.poll();
+        if self.cut.take_queue_dirty()
+            && let Err(error) = self.queue.save(&self.cut.queue_snapshot())
+        {
+            self.status = Some(error);
+        }
         if self.cut.simulating {
             self.cut
                 .advance_simulation(ctx.input(|input| input.stable_dt.min(0.25)));
@@ -1090,6 +1126,7 @@ impl eframe::App for CutBearApp {
 
     fn on_exit(&mut self) {
         self.autosave.shutdown();
+        self.queue.save_quietly(&self.cut.queue_snapshot());
     }
 }
 
@@ -1572,6 +1609,7 @@ mod tests {
             },
             raster_import: RasterImportDialog::default(),
             design: DesignTools::default(),
+            queue: QueueStore::new(PathBuf::new()),
         }
     }
 
@@ -1881,6 +1919,68 @@ mod tests {
         assert_eq!(next_launch.doc_path.as_deref(), Some(source.as_path()));
         assert!(next_launch.autosave.is_dirty(recovered));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_persisted_batch_resumes_from_its_path_checkpoint_on_launch() {
+        let dir = std::env::temp_dir().join(format!("cutbear-app-queue-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = QueueStore::new(dir.clone());
+        let job = CutJob::new(
+            vec![
+                Polyline {
+                    points: vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0)],
+                    closed: false,
+                },
+                Polyline {
+                    points: vec![Point::new(10.0, 10.0), Point::new(20.0, 10.0)],
+                    closed: false,
+                },
+            ],
+            CutterSettings::new(80, 100),
+        );
+        let saved = cutbear_ui::SavedQueue {
+            version: cutbear_ui::SEND_QUEUE_VERSION,
+            batch: Some(cutbear_ui::SavedBatch {
+                sheets: vec![cutbear_ui::SavedSheet {
+                    index: 1,
+                    column: 1,
+                    row: 1,
+                    job: job.clone(),
+                    status: cutbear_ui::BatchSheetStatus::Sending,
+                    completed_paths: 1,
+                }],
+                current: Some(0),
+                cancelled: false,
+                profile: cutbear_core::CAMM1_CM24.into(),
+                port: Some(PathBuf::from("/dev/ttyUSB0")),
+            }),
+            ledger: vec![cutbear_ui::JobLedgerEntry::new(
+                "Earlier job",
+                "Roland CAMM-1 CM-24",
+                cutbear_ui::LedgerStatus::Finished,
+                2,
+                2,
+                None,
+            )],
+        };
+        store.save(&saved).expect("save the queue");
+
+        let mut app = app_for_new_project("Queue", 2.0, 2.0, CutUnits::Inches);
+        app.queue = store;
+        app.restore_send_queue();
+
+        let batch = app.cut.batch.as_ref().expect("restored batch");
+        assert_eq!(
+            batch.sheets[0].status,
+            cutbear_ui::BatchSheetStatus::Pending
+        );
+        assert_eq!(batch.sheets[0].completed_paths, 1);
+        assert_eq!(batch.sheets[0].job, job);
+        assert_eq!(app.cut.ledger.len(), 1);
+        assert!(app.cut.continue_batch().is_some());
+        assert_eq!(app.cut.batch_resume_from(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

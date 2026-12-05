@@ -1,12 +1,14 @@
 //! Cutter geometry and job types shared by the production pipeline, encoders,
 //! desktop app, and CLI.
 
+use serde::{Deserialize, Serialize};
+
 use crate::profile::CutterSettings;
 
 const POINT_EPSILON: f32 = 1.0e-4;
 
 /// A point in cutter coordinates, in millimetres.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Point {
     /// Horizontal coordinate.
     pub x: f32,
@@ -27,7 +29,7 @@ impl Point {
 }
 
 /// One open or closed cuttable polyline.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Polyline {
     /// Vertices in drawing order.
     pub points: Vec<Point>,
@@ -36,7 +38,7 @@ pub struct Polyline {
 }
 
 /// A flattened job in millimetres, plus the tool settings for the cut.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CutJob {
     /// Polylines in drawing order.
     pub polylines: Vec<Polyline>,

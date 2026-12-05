@@ -1,0 +1,192 @@
+//! Persistent send queue and job ledger.
+//!
+//! The queue lives in the per-user state directory next to the autosaves. A
+//! write goes to a temporary file, is synced, then renamed, so an interrupted
+//! save leaves the previous queue readable. A corrupt file is quarantined
+//! instead of blocking every launch.
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use cutbear_ui::{SEND_QUEUE_VERSION, SavedQueue};
+
+const QUEUE_FILE: &str = "queue.json";
+const QUEUE_TEMP_FILE: &str = "queue.json.tmp";
+const QUEUE_CORRUPT_FILE: &str = "queue.json.corrupt";
+
+/// On-disk location for the send queue.
+#[derive(Clone, Debug)]
+pub(crate) struct QueueStore {
+    root: PathBuf,
+}
+
+impl QueueStore {
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// The per-user state directory, honouring `XDG_STATE_HOME`.
+    pub(crate) fn system() -> Self {
+        let state = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|home| home.join(".local").join("state"))
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        Self::new(state.join("cutbear").join("send"))
+    }
+
+    fn queue_path(&self) -> PathBuf {
+        self.root.join(QUEUE_FILE)
+    }
+
+    /// Reads the last queue and ledger. A corrupt file is moved aside.
+    pub(crate) fn load(&self) -> Result<Option<SavedQueue>, String> {
+        let path = self.queue_path();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let source = match fs::read_to_string(&path) {
+            Ok(source) => source,
+            Err(error) => return Err(format!("could not read saved send queue: {error}")),
+        };
+        let saved: SavedQueue = match serde_json::from_str(&source) {
+            Ok(saved) => saved,
+            Err(_) => {
+                let _ = fs::rename(&path, self.root.join(QUEUE_CORRUPT_FILE));
+                return Ok(None);
+            }
+        };
+        if saved.version > SEND_QUEUE_VERSION {
+            return Err(format!(
+                "saved send queue version {} is newer than this build supports",
+                saved.version
+            ));
+        }
+        Ok(Some(saved))
+    }
+
+    /// Replaces the queue atomically enough that a crash keeps the previous
+    /// readable file.
+    pub(crate) fn save(&self, saved: &SavedQueue) -> Result<(), String> {
+        fs::create_dir_all(&self.root)
+            .map_err(|error| format!("could not create the send queue directory: {error}"))?;
+        let path = self.queue_path();
+        let pending = self.root.join(QUEUE_TEMP_FILE);
+        let source = serde_json::to_vec(saved)
+            .map_err(|error| format!("could not encode the send queue: {error}"))?;
+        let result = (|| -> Result<(), String> {
+            write_synced(&pending, &source)?;
+            fs::rename(&pending, &path)
+                .map_err(|error| format!("could not finish the send queue save: {error}"))?;
+            sync_parent(&path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&pending);
+        }
+        result
+    }
+
+    /// Writes a snapshot during shutdown, ignoring a missing queue directory.
+    pub(crate) fn save_quietly(&self, saved: &SavedQueue) {
+        let _ = self.save(saved);
+    }
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = File::create(path)
+        .map_err(|error| format!("could not create {}: {error}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    file.sync_all()
+        .map_err(|error| format!("could not sync {}: {error}", path.display()))
+}
+
+fn sync_parent(path: &Path) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    match File::open(parent).and_then(|file| file.sync_all()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        Err(error) => Err(format!("could not sync {}: {error}", parent.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cutbear_core::{CutJob, CutterSettings, Point, Polyline};
+    use cutbear_ui::{BatchSheetStatus, JobLedgerEntry, LedgerStatus, SavedBatch, SavedSheet};
+
+    fn saved_queue() -> SavedQueue {
+        let job = CutJob::new(
+            vec![Polyline {
+                points: vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0)],
+                closed: false,
+            }],
+            CutterSettings::new(80, 100),
+        );
+        SavedQueue {
+            version: SEND_QUEUE_VERSION,
+            batch: Some(SavedBatch {
+                sheets: vec![SavedSheet {
+                    index: 1,
+                    column: 1,
+                    row: 1,
+                    job,
+                    status: BatchSheetStatus::Sending,
+                    completed_paths: 3,
+                }],
+                current: Some(0),
+                cancelled: false,
+                profile: cutbear_core::CAMM1_CM24.into(),
+                port: Some(PathBuf::from("/dev/ttyUSB0")),
+            }),
+            ledger: vec![JobLedgerEntry::new(
+                "Sheet 1 of 2",
+                "Roland CAMM-1 CM-24",
+                LedgerStatus::Finished,
+                4,
+                4,
+                None,
+            )],
+        }
+    }
+
+    fn temp_root(label: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("cutbear-queue-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn a_queue_round_trips_with_its_checkpoint_and_ledger() {
+        let root = temp_root("round-trip");
+        let store = QueueStore::new(root.clone());
+        let expected = saved_queue();
+
+        store.save(&expected).expect("queue should save");
+        let loaded = store.load().expect("queue should load");
+
+        assert_eq!(loaded, Some(expected));
+        assert!(!root.join(QUEUE_TEMP_FILE).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_corrupt_queue_is_quarantined_instead_of_blocking_launch() {
+        let root = temp_root("corrupt");
+        fs::create_dir_all(&root).expect("queue directory");
+        fs::write(root.join(QUEUE_FILE), b"not a queue").expect("corrupt queue");
+        let store = QueueStore::new(root.clone());
+
+        assert_eq!(store.load().expect("corrupt queue is ignored"), None);
+        assert!(root.join(QUEUE_CORRUPT_FILE).is_file());
+        let _ = fs::remove_dir_all(root);
+    }
+}

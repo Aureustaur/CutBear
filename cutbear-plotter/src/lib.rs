@@ -45,4 +45,6 @@ pub use trace::{
     trace_raster_layer_in_selection, trace_selection,
 };
 pub use transport::{MockTransport, MockTransportError, Transport};
-pub use worker::{JobEvent, JobHandle, JobProgress, JobStartError, spawn_flow, spawn_job};
+pub use worker::{
+    JobEvent, JobHandle, JobProgress, JobStartError, spawn_flow, spawn_job, spawn_job_from,
+};

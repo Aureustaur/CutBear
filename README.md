@@ -251,6 +251,15 @@ Implemented in this repository:
   from the send panel. It encodes the exact stream the Send button would use,
   including a score-then-cut flow, without opening the port or touching the
   cutter.
+- A durable send queue. The captured batch, machine, port, and per-sheet
+  path checkpoint are saved as `queue.json` in the per-user state directory.
+  A restarted app restores the unfinished batch, turns a `Sending` sheet back
+  into a waiting sheet, and resumes after the flushed paths instead of
+  re-cutting the sheet. A corrupt queue is quarantined for diagnosis so it
+  cannot block launch.
+- A recent-job ledger in the CutBear panel. It records finished, failed, and
+  cancelled jobs with their path counts and messages, keeps the newest 50, and
+  survives a restart with the queue.
 - Fail-closed sending. Every job starts with a pen-up, cancellation and
   transport failures make a best-effort `PU;` plus flush, and dropping a
   running job lifts the blade before the worker exits.

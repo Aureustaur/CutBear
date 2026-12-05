@@ -3,6 +3,7 @@
 mod app;
 mod autosave;
 mod design_tools;
+mod queue_store;
 
 use std::path::PathBuf;
 
