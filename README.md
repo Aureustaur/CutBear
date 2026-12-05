@@ -228,8 +228,9 @@ Implemented in this repository:
 - Preflight that also measures the gap between non-adjacent segments, so a
   long thin sliver is caught, and that treats near-duplicate paths within a
   configurable tolerance as duplicates.
-- Serial HP-GL sending in the app; HP-GL, GP-GL, and DMPL export; TCP and CUPS
-  raw sending from the CLI.
+- Serial sending in the app uses the active machine's declared command
+  dialect: HP-GL / CAMM-GL, GP-GL, or DMPL. Export writes the same dialect,
+  and the CLI's `--protocol` overrides it for a one-off job.
 - Fail-closed sending. Every job starts with a pen-up, cancellation and
   transport failures make a best-effort `PU;` plus flush, and dropping a
   running job lifts the blade before the worker exits.

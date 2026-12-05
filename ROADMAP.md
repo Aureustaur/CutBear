@@ -16,6 +16,31 @@ verified on a physical cutter.
 - **Candidate:** recently discussed, not yet ranked.
 - **Later:** useful after the foundations above.
 
+## Shipped After 0.1.5
+
+No release has been cut for these yet, so they are in `main` and covered by
+`make gate` only.
+
+- Every cutter profile now declares its command dialect. The three built-in
+  Roland profiles and the custom cutter default to HP-GL / CAMM-GL, a profile
+  file can set `protocol = hpgl | gpgl | dmpl`, and an older file or saved
+  custom setting without the key keeps the previous HP-GL behavior.
+- Sending, the score flow, the batch, export, and the worker use the declared
+  dialect instead of always HP-GL. The CLI keeps `--protocol` as an explicit
+  override and reports when it replaced the profile's choice.
+- Every dialect encodes as a header plus one chunk per path, so cancel and
+  progress work the same way and concatenating the chunks stays byte-exact
+  with the single-stream encoder.
+- Fail-closed parking is dialect-aware: HP-GL parks with `PU;`, DMPL uses its
+  own park sequence, and GP-GL only lifts and flushes. A GP-GL stop no longer
+  writes a foreign HP-GL command.
+- Setup names the active dialect, installed machines show theirs, and the
+  custom cutter has a command selector. A dialect that cannot transmit force
+  or speed says so instead of letting the controls look effective.
+- The profile-file key is validated with its line number, and an unknown value
+  skips that file rather than silently choosing a stream. Saved custom settings
+  with an unknown value keep their limits and serial settings.
+
 ## Shipped in 0.1.5
 
 - Completed the branding rollout. The README header shows the primary logo,
@@ -87,10 +112,9 @@ path, then make a failed job resumable without wasting the sheet.
 
 Support order is a validation order, not a promise that every model in a family
 works. **Existing** means some profile or protocol support is already present;
-it does not mean the machine has been verified. The current machine-profile
-files describe limits and serial settings, but they do not select a command
-dialect. Generic and professional support therefore needs a per-machine
-protocol field before broad model lists are credible.
+it does not mean the machine has been verified. Machine-profile files now
+declare a command dialect, but the field only selects the stream; it does not
+verify a machine. Generic and professional support remains capture-led.
 
 | Support order | Machine family | Status | What is needed | Why it matters |
 | ---: | :--- | :--- | :--- | :--- |
@@ -156,16 +180,28 @@ status notes below track what has shipped.
 
 ### Phases
 
-1. Data model and serde compatibility. No behavior change, and every existing
-   conformance fixture stays byte-identical.
-2. Profile-file key, default, error, template, and docs. Inert until a sender
-   reads the field.
-3. Send, export, and worker dispatch plus dialect-aware parking and chunked
-   encoding.
-4. Setup readout, installed-profile label, custom cutter selector, force and
-   speed caveats, and the CLI override notice.
-5. Changelog and roadmap status. GP-GL and DMPL stay experimental and
-   capture-led; this field makes them addressable, not supported.
+1. **Shipped.** Data model and serde compatibility. No behavior change, and
+   every existing conformance fixture stays byte-identical.
+2. **Shipped.** Profile-file key, default, error, template, and docs. Inert
+   until a sender reads the field.
+3. **Shipped.** Send, export, and worker dispatch plus dialect-aware parking
+   and chunked encoding.
+4. **Shipped.** Setup readout, installed-profile label, custom cutter
+   selector, force and speed caveats, and the CLI override notice.
+5. **Shipped.** Changelog and roadmap status. GP-GL and DMPL stay
+   experimental and capture-led; this field makes them addressable, not
+   supported.
+
+### Migration Checks
+
+- Built-in profiles declare HP-GL and their encoded bytes are unchanged.
+- A legacy `*.ini` without the key loads as HP-GL and is not rewritten.
+- A file with `protocol = gpgl` or `GP-GL` loads as GP-GL; an unknown value
+  is skipped with its file name and line.
+- A saved `CustomCutter` without the key loads as HP-GL; an unknown value
+  keeps the other settings.
+- A saved job preset still resolves its dialect from the current machine.
+- A running job or batch keeps the dialect captured when it started.
 
 ## Already Shipped
 

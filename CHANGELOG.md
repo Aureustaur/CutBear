@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A declared command dialect for every cutter profile. Built-in cutters and
+  the custom cutter default to HP-GL / CAMM-GL, and a machine profile can set
+  `protocol = hpgl`, `gpgl`, or `dmpl`. A profile file without the key keeps
+  the previous HP-GL output, and an unknown value skips that file with its
+  name and line instead of guessing a stream.
+- Dialect-aware sending. The app send, score flow, batch, export, and worker
+  use the selected profile's dialect, and the CLI keeps `--protocol` as an
+  explicit override that reports when it replaced the profile's choice.
+- Per-path encoding chunks for GP-GL and DMPL, matching HP-GL's cancel and
+  progress behavior; the concatenated chunks stay byte-identical to the
+  single-stream encoder.
+- A command selector in the custom cutter, the dialect in the Setup readout
+  and installed-machine labels, and a caveat when a dialect cannot transmit
+  cutting force or speed.
+
+### Changed
+
+- Fail-closed parking is dialect-aware. HP-GL still sends `PU;`, DMPL sends
+  its own park sequence, and GP-GL only lifts and flushes, so a stopped GP-GL
+  job no longer writes a foreign HP-GL command.
+- `make gate` now also covers the dialect migration and the GP-GL and DMPL
+  per-path encoders. GP-GL and DMPL remain experimental until a real capture
+  verifies a machine.
+
 ## [0.1.5] - 2026-12-05
 
 ### Added
