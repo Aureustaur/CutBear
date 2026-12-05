@@ -27,9 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nodes are identified from sysfs by vendor, product, manufacturer, and
   serial number, and the port list rescans every two seconds. A selected
   port that disappears stays selected instead of switching to another
-  cutter, and starting a send retries it three times before reporting
-  failure. A direct USB bulk transport and live cutter state query remain
-  hardware-gated.
+  cutter, and a worker thread retries it three times before reporting
+  failure. The panel stays responsive and shows "Opening", "Waiting", or
+  "Reconnected" with the attempt number. A direct USB bulk transport and
+  live cutter state query remain hardware-gated.
 - Loaded-roll tracking. The CutBear panel records the physical vinyl
   length, the remaining length, and the consumed length. A cut length is
   limited to what is left, an empty roll stops the preview, and a finished

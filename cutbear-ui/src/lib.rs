@@ -963,6 +963,12 @@ impl CutBearState {
             .or_else(|| self.ports.first().cloned())
     }
 
+    /// Shows a connection attempt while a reopen retry is running on a
+    /// worker thread.
+    pub fn set_connecting(&mut self, message: impl Into<String>) {
+        self.status = CutStatus::Working(message.into());
+    }
+
     /// Records a started worker and resets progress.
     pub fn set_job(&mut self, job: JobHandle) {
         self.progress = Some(JobProgress::default());
@@ -5107,6 +5113,18 @@ mod tests {
         };
 
         assert_eq!(state.effective_port(), Some(PathBuf::from("/dev/ttyACM0")));
+    }
+
+    #[test]
+    fn a_connection_retry_is_visible_as_working_status() {
+        let mut state = CutBearState::default();
+
+        state.set_connecting("Waiting for /dev/ttyUSB0 (attempt 2 of 3)");
+
+        assert_eq!(
+            state.status.label(),
+            "Waiting for /dev/ttyUSB0 (attempt 2 of 3)"
+        );
     }
 
     #[test]

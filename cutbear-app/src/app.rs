@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use cutbear_core::{
@@ -11,8 +12,8 @@ use cutbear_core::{
     machines_directory, polyline_length,
 };
 use cutbear_plotter::{
-    RasterTraceMode, RasterTraceSettings, SerialTransport, cut_layers, spawn_flow, spawn_job_from,
-    trace_layer_pixels,
+    JobHandle, RasterTraceMode, RasterTraceSettings, SerialTransport, cut_layers, spawn_flow,
+    spawn_job_from, trace_layer_pixels,
 };
 use cutbear_ui::{CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, show_cutbear_panel};
 
@@ -110,6 +111,13 @@ pub struct CutBearApp {
     queue: QueueStore,
     spool: SpoolWatcher,
     print: PrintEndpoint,
+    connect: Option<Receiver<ConnectEvent>>,
+}
+
+enum ConnectEvent {
+    Status(String),
+    Connected(JobHandle, String),
+    Failed(String),
 }
 
 impl CutBearApp {
@@ -151,6 +159,7 @@ impl CutBearApp {
             queue: QueueStore::system(),
             spool,
             print,
+            connect: None,
         };
         if let Some(error) = app.spool.take_error() {
             app.status = Some(error);
@@ -762,40 +771,115 @@ impl CutBearApp {
         }
     }
 
-    /// Opens a serial cutter, retrying a disappearing device before the job
-    /// starts. This is a short bounded wait, not a background reconnect.
-    fn open_serial_with_retry(
-        &mut self,
-        port: &Path,
-        profile: &CutterProfile,
-    ) -> Option<SerialTransport> {
+    /// Retries a disappearing serial port on a worker thread, then starts
+    /// the encoded job. The panel stays responsive and receives progress
+    /// events; the job handle is adopted on the UI thread.
+    fn start_serial_connect<F>(&mut self, port: PathBuf, profile: CutterProfile, build: F)
+    where
+        F: FnOnce(SerialTransport) -> Result<JobHandle, String> + Send + 'static,
+    {
         let port_label = port.display().to_string();
-        let mut last_error = String::new();
-        for attempt in 1..=SERIAL_OPEN_ATTEMPTS {
-            match SerialTransport::open(port, profile.serial) {
-                Ok(transport) => {
-                    if attempt > 1 {
-                        self.status = Some(format!("Reconnected to {port_label}"));
+        let initial = format!("Opening {port_label}...");
+        self.cut.set_connecting(initial.clone());
+        self.status = Some(initial);
+        let serial = profile.serial;
+        let thread_port = port.clone();
+        let thread_label = port_label.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name("cutbear-connect".to_string())
+            .spawn(move || {
+                let mut last_error = String::new();
+                for attempt in 1..=SERIAL_OPEN_ATTEMPTS {
+                    let opening = format!(
+                        "Opening {thread_label} (attempt {attempt} of {SERIAL_OPEN_ATTEMPTS})..."
+                    );
+                    if tx.send(ConnectEvent::Status(opening)).is_err() {
+                        return;
                     }
-                    return Some(transport);
-                }
-                Err(error) => {
-                    last_error = error.to_string();
-                    if attempt < SERIAL_OPEN_ATTEMPTS {
-                        self.status = Some(format!(
-                            "Waiting for {port_label} (attempt {attempt} of {SERIAL_OPEN_ATTEMPTS}): {error}"
-                        ));
-                        std::thread::sleep(SERIAL_RETRY_DELAY);
+                    match SerialTransport::open(&thread_port, serial) {
+                        Ok(transport) => {
+                            if attempt > 1
+                                && tx
+                                    .send(ConnectEvent::Status(format!(
+                                        "Reconnected to {thread_label}"
+                                    )))
+                                    .is_err()
+                            {
+                                return;
+                            }
+                            match build(transport) {
+                                Ok(job) => {
+                                    let _ = tx.send(ConnectEvent::Connected(job, thread_label));
+                                }
+                                Err(error) => {
+                                    let _ = tx.send(ConnectEvent::Failed(error));
+                                }
+                            }
+                            return;
+                        }
+                        Err(error) => {
+                            last_error = error.to_string();
+                            if attempt < SERIAL_OPEN_ATTEMPTS {
+                                if tx
+                                    .send(ConnectEvent::Status(format!(
+                                        "Waiting for {thread_label} (attempt {attempt} of {SERIAL_OPEN_ATTEMPTS}): {error}"
+                                    )))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                std::thread::sleep(SERIAL_RETRY_DELAY);
+                            }
+                        }
                     }
                 }
+                let _ = tx.send(ConnectEvent::Failed(format!(
+                    "Could not open {thread_label} after {SERIAL_OPEN_ATTEMPTS} attempts: {last_error}"
+                )));
+            });
+        match spawn {
+            Ok(_) => self.connect = Some(rx),
+            Err(error) => {
+                let message = format!("Could not start the connection worker: {error}");
+                self.cut.set_error(&message);
+                self.status = Some(message);
             }
         }
-        let message = format!(
-            "Could not open {port_label} after {SERIAL_OPEN_ATTEMPTS} attempts: {last_error}"
-        );
-        self.cut.set_error(&message);
-        self.status = Some(message);
-        None
+    }
+
+    fn poll_connect(&mut self) {
+        let Some(rx) = self.connect.take() else {
+            return;
+        };
+        let event = match rx.try_recv() {
+            Ok(event) => event,
+            Err(TryRecvError::Empty) => {
+                self.connect = Some(rx);
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                let message = "The cutter connection worker stopped without a result".to_string();
+                self.cut.set_error(&message);
+                self.status = Some(message);
+                return;
+            }
+        };
+        match event {
+            ConnectEvent::Status(message) => {
+                self.cut.set_connecting(message.clone());
+                self.status = Some(message);
+                self.connect = Some(rx);
+            }
+            ConnectEvent::Connected(job, port) => {
+                self.cut.set_job(job);
+                self.status = Some(format!("Sending cut to {port}"));
+            }
+            ConnectEvent::Failed(message) => {
+                self.cut.set_error(&message);
+                self.status = Some(message);
+            }
+        }
     }
 
     fn start_cut_job(
@@ -805,47 +889,25 @@ impl CutBearApp {
         job: CutJob,
         completed_paths: usize,
     ) {
-        if self.cut.is_running() {
+        if self.cut.is_running() || self.connect.is_some() {
             self.status = Some("A cut is already running".to_string());
             return;
         }
-        let port_label = port.display().to_string();
-        let Some(transport) = self.open_serial_with_retry(&port, &profile) else {
-            return;
-        };
-        match spawn_job_from(profile, job, completed_paths, transport) {
-            Ok(handle) => {
-                self.cut.set_job(handle);
-                self.status = Some(format!("Sending cut to {port_label}"));
-            }
-            Err(error) => {
-                let message = format!("Could not start cut: {error}");
-                self.cut.set_error(&message);
-                self.status = Some(message);
-            }
-        }
+        self.start_serial_connect(port, profile, move |transport| {
+            spawn_job_from(profile, job, completed_paths, transport)
+                .map_err(|error| format!("Could not start cut: {error}"))
+        });
     }
 
     fn start_cut_flow(&mut self, port: PathBuf, profile: CutterProfile, jobs: Vec<CutJob>) {
-        if self.cut.is_running() {
+        if self.cut.is_running() || self.connect.is_some() {
             self.status = Some("A cut is already running".to_string());
             return;
         }
-        let port_label = port.display().to_string();
-        let Some(transport) = self.open_serial_with_retry(&port, &profile) else {
-            return;
-        };
-        match spawn_flow(profile, jobs, transport) {
-            Ok(handle) => {
-                self.cut.set_job(handle);
-                self.status = Some(format!("Sending score and cut to {port_label}"));
-            }
-            Err(error) => {
-                let message = format!("Could not start cut: {error}");
-                self.cut.set_error(&message);
-                self.status = Some(message);
-            }
-        }
+        self.start_serial_connect(port, profile, move |transport| {
+            spawn_flow(profile, jobs, transport)
+                .map_err(|error| format!("Could not start cut: {error}"))
+        });
     }
 
     fn export_selected_job(&mut self) {
@@ -1129,6 +1191,10 @@ impl eframe::App for CutBearApp {
         let ctx = ui.ctx().clone();
         if let Some(error) = self.print.take_error() {
             self.status = Some(error);
+        }
+        self.poll_connect();
+        if self.connect.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
         if self.spool.directory().is_some() {
             ctx.request_repaint_after(crate::spool_watch::SCAN_INTERVAL);
@@ -1809,6 +1875,7 @@ mod tests {
             queue: QueueStore::new(PathBuf::new()),
             spool: SpoolWatcher::new(None),
             print: PrintEndpoint::disabled(),
+            connect: None,
         }
     }
 
@@ -2109,15 +2176,36 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_serial_port_is_retried_before_failing() {
+    fn a_missing_serial_port_is_retried_without_blocking_the_panel() {
         let mut app = app_for_new_project("Port", 2.0, 2.0, CutUnits::Inches);
         let profile = app.cut.profile();
+        let job = CutJob::new(Vec::new(), CutterSettings::new(80, 100));
+        let start = Instant::now();
 
-        assert!(
-            app.open_serial_with_retry(Path::new("/dev/cutbear-no-such-cutter"), &profile)
-                .is_none()
+        app.start_cut_job(
+            PathBuf::from("/dev/cutbear-no-such-cutter"),
+            profile,
+            job,
+            0,
         );
 
+        assert!(app.connect.is_some());
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|status| status.starts_with("Opening"))
+        );
+        let mut saw_waiting = false;
+        while app.connect.is_some() && start.elapsed() < Duration::from_secs(2) {
+            app.poll_connect();
+            saw_waiting |= app
+                .status
+                .as_deref()
+                .is_some_and(|status| status.contains("Waiting for"));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_waiting);
+        assert!(app.connect.is_none());
         assert!(
             app.status
                 .as_deref()
