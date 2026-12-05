@@ -19,7 +19,7 @@ change document behavior.
 | :--- | :--- | :--- | :--- |
 | 0.1.0 | `v1.1.0` | 1.1.0 | Initial split; PhotoBear 1.1.0 bundled both apps |
 | 0.1.2 | `editor-core-v1.2.2` | 1.2.2 | First published split release; shared fixture suite |
-| `main` | `editor-core-v1.2.2` | 1.2.x | Next compatibility target |
+| `main` | `editor-core-v2.0.0` | 2.0.x | Next compatibility target; cutter geometry lives in CutBear |
 
 `editor-core-v1.2.1` was published as an engine contract, but no PhotoBear 1.2.1
 or CutBear 0.1.1 desktop archive was published. Versions 1.2.2 and 0.1.2
@@ -32,9 +32,9 @@ the same SVG, PDF, DXF, PSD, and RPSD artwork. `SHA256SUMS` verifies that both
 copies stay byte-identical.
 
 EPS and PostScript import is CutBear-only, so it is not part of the shared
-suite: `cutbear-core` reads the path operators, exact cubic curves, and show
-text through the font selected by `findfont`, and the mirrored fixtures keep
-no EPS file, so both copies still hash the same.
+suite: `cutbear-core` reads the path operators, exact cubic curves, and
+findfont-backed show text itself, and the mirrored fixtures keep no EPS file,
+so both copies still hash the same.
 
 The fixture contract covers:
 

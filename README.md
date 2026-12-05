@@ -17,10 +17,10 @@ runs headlessly through `cutbear-core` and `cutbear-cli`.
 
 CutBear uses PhotoBear's `editor-core` document engine at the dedicated
 `editor-core-v1.2.2` engine tag for RPSD, PSD, SVG, PDF, DXF, and image import.
-EPS and PostScript are read by CutBear's own `cutbear-core` importer rather than
-the engine, so a vector file like `ohgeeze.eps` cuts its true cubic curves. It
-does not bundle or launch the PhotoBear application. The tagged engine is
-fetched by Cargo during a source build.
+EPS and PostScript are read by CutBear's own `cutbear-core` importer rather
+than the engine, so a vector file like `ohgeeze.eps` cuts its true cubic
+curves. It does not bundle or launch the PhotoBear application. The tagged
+engine is fetched by Cargo during a source build.
 
 ## Which App Do I Need?
 
@@ -107,9 +107,11 @@ At launch, use New Project... to create a blank project from a name and a
 physical width and height in millimetres or inches. Add Artwork... then brings
 SVG, PDF, DXF, EPS, or image files into that project without replacing it.
 
-Open a PhotoBear RPSD or PSD project directly to cut its vector, text, and
-raster layers. Save the project in PhotoBear first, then open the `.rpsd` or
-`.psd` file here.
+Open a PhotoBear RPSD or PSD project directly to cut its vector layers, text
+layers, and imported SVG paths. Text layers cut the font's true Bezier glyph
+outlines, counters included; raster layers reach the blade through Trace
+active layer, which traces the layer's cached pixels. Save the project in
+PhotoBear first, then open the `.rpsd` or `.psd` file here.
 
 ## Command Line
 
@@ -148,6 +150,11 @@ Material presets are starting points, not certified recipes. Test a scrap
 corner before a production run, especially for reflective film and HTV. GP-GL
 and DMPL output is marked experimental until it has been verified on hardware.
 
+The standalone app can simulate a cut before sending. Simulate in the job
+pane runs a cutter head along the selected sheet at its feed rate, draws the
+completed path in orange, and shows the elapsed and estimated seconds. The
+slider scrubs to any point in the job, and Reset returns to the start.
+
 ## Production Pipeline
 
 `cutbear-core` runs the same ordered pipeline for the preview, the desktop
@@ -156,14 +163,18 @@ sender, and the CLI:
 1. Deduplicate points, remove zero-length paths, close safe contours, and
    simplify with Ramer-Douglas-Peucker.
 2. Compensate closed paths for the drag-knife pivot offset and extend the
-   overcut past each start point.
+   overcut past each start point, then weld overlapping closed paths when
+   welding is enabled.
 3. Sort inner details before outer borders and choose the nearest reasonable
    start point for each path.
 4. Add an outer weeding box and horizontal or vertical easy-weed split lines
    only where an empty band exists.
 5. Repeat each path for the requested pass count.
 6. Run preflight against the selected media and report duplicate, tiny,
-   zero-length, open, self-intersecting, and out-of-bounds geometry.
+   narrow-gap, zero-length, open, self-intersecting, and out-of-bounds
+   geometry. Duplicates and self-intersections are found through a bucket
+   index rather than every pair, and the correction is applied before the
+   media fit is finalized.
 
 ## Current Scope
 
@@ -171,24 +182,39 @@ Implemented in this repository:
 
 - Standalone app and headless CLI.
 - New Project creation and Add Artwork import for blank standalone projects.
-- PDF, PostScript/EPS, and DXF vector import with warnings for text, images,
-  forms, unsupported DXF entities, and clipping. EPS lines, curves, and arcs
-  stay exact Bezier anchors, and a `show` string is outlined through the font
-  selected by `findfont` as glyph Bezier anchors, so the text cuts as drawn
-  instead of as a traced raster.
+- PDF, PostScript/EPS, and DXF vector import with unit conversion. EPS
+  lines, curves, and arcs stay exact Bezier anchors, and show text follows
+  its findfont font as glyph Bezier anchors, so it cuts as drawn instead of
+  as a traced raster. Text elsewhere, images, forms, and clipping are
+  reported.
 - Direct SVG cutting, raster tracing, selection cuts, copies, mirroring,
   tiling, registration crosses, and the operator-confirmed batch queue.
 - Smart cleanup, blade offset, overcut, inside-out ordering, weeding box and
   split lines, material presets, preflight, and multi-pass output.
+- Weld of overlapping closed paths, exposed as Weld overlapping paths in the
+  app and as `--weld` in the CLI. Subtract, intersect, and exclude use the
+  same tested operation but have no controls yet.
+- A calibration pattern of a ruler, nested squares, cross, and scale bar,
+  exported as HP-GL by `cutbear-cli calibrate`, plus a per-machine scale and
+  origin correction applied after placement and stored with the job preset.
+- Preflight that also measures the gap between non-adjacent segments, so a
+  long thin sliver is caught, and that treats near-duplicate paths within a
+  configurable tolerance as duplicates.
 - Serial HP-GL sending in the app; HP-GL, GP-GL, and DMPL export; TCP and CUPS
   raw sending from the CLI.
 
 Not yet implemented from the product proposal:
 
-- AI import, and text outlining for PDF. PDF import is path-only; text,
-  images, forms, and some filters are reported and skipped. EPS import
-  outlines `show` text, but still skips images, clipping, and shadings.
-- Boolean weld/subtract/intersect/exclude operations.
+- AI import, and text outlining for PDF. EPS import keeps path curves,
+  converts arcs and rounded corners to curves, and outlines show text through
+  its findfont font, but reports and skips images, clipping, and shadings;
+  PDF import is path-only; text, images, forms, and some filters are
+  reported and skipped.
+- Text outlining for SVG and PDF text. CutBear text layers cut true glyph
+  outlines, while SVG text is reported and skipped and PDF text is path-only.
+- Boolean subtract, intersect, and exclude controls. The operations exist in
+  `cutbear-core`; only weld has app and CLI controls.
+- Per-layer through, score, and ignore roles, and true-shape nesting.
 - True-shape nesting with part-in-part placement.
 - Native USB bulk transfer and live carriage/roll controls.
 - Print-and-cut optical registration, barcode recall, job costing, inventory,

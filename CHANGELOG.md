@@ -7,15 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Cutter geometry extraction now lives in CutBear. SVG direct-cut paths and
+  text glyph outlines are shaped with `resvg` and `cosmic-text` in
+  `cutbear-plotter`, so cutting no longer depends on PhotoBear engine APIs.
+
+
 ### Added
 
 - EPS and PostScript import. Filled and stroked paths keep their exact cubic
   Bezier curves, so a vector file like `ohgeeze.eps` cuts as drawn instead of
   tracing a raster companion. The page comes from the file's bounding box,
-  arcs and rounded corners become curves, `show` text is outlined through the
-  font selected by `findfont` as glyph curves, and images, clipping, and
-  shadings are reported and skipped. `cutbear-cli inspect` reads the same
-  files.
+  arcs and rounded corners become curves, show text is outlined through its
+  findfont font as glyph curves, and images, clipping, and shadings are
+  reported and skipped, and `cutbear-cli inspect` reads the same files. A raster file with an `.eps` or
+  `.ps` companion offers to import the vector file instead.
+- A Design panel in the standalone app with live type and path offsets, so a
+  design can be finished without going back to PhotoBear. Type picks from the
+  fonts installed on this machine, sets size and tracking in millimetres on the
+  vinyl, and keeps editing like any other layer. Convert to outlines replaces
+  the type with the font's true glyph paths, and a drag records one undo step.
+  Outset and Inset offset the active vector layer into a new layer, leaving the
+  original editable; open paths are reported instead of offset.
+- Declarative machine profiles. A `key = value` file in the machines
+  directory (`~/.config/cutbear/machines/*.ini`, or `CUTBEAR_MACHINES`) adds a
+  machine to the Setup menu next to the built-in cutters, with its own limits,
+  serial settings, and setup note. One bad file reports its name and line
+  instead of hiding the rest, and `packaging/machines/example.ini` is a
+  template to copy.
+- Manual print-and-cut. Print marks adds registration crosses inside the cut
+  artwork and leaves them out of the cut, and Print & Cut turns and scales the
+  job to two measured marks, so the cut follows the printed sheet. The
+  alignment refuses marks that are too close or a length that is off by more
+  than 25%, and reports when the aligned cut would run off the media.
+- Cut simulation in the standalone preview. Simulate, Pause, Replay, and Reset
+  move a cutter head along the selected sheet at its feed rate, draw the
+  completed path in orange, and scrub to any cutter position before sending.
+- Per-layer through, score, and ignore roles in the Layers pane. A mixed sign
+  can put fold lines on score layers and the outline on through layers; the
+  score job runs first and the outline second on one port and one loaded
+  media, so the two stay on the same origin. Score force and speed are
+  separate from the outline, and the outline keeps the blade offset, overcut,
+  and weeding box. `CutFlow` and `spawn_flow` in `cutbear-plotter` build and
+  send the two jobs.
+- Boolean weld of overlapping closed paths in `cutbear-core`, exposed as
+  Weld overlapping paths in the app and `--weld` in the CLI. Subtract,
+  intersect, and exclude share the tested operation but have no controls yet.
+- A calibration pattern of a ruler, nested squares, cross, and scale bar, plus
+  `solve_scale`, `solve_origin`, and `correction_notes`; `cutbear-cli
+  calibrate` writes it as HP-GL.
+- Per-machine scale and origin correction stored with the job preset and
+  applied after placement, with Scale X, Scale Y, Origin X, and Origin Y
+  controls in the app.
+- Object-aware selection cuts: when the mask covers a whole vector layer, its
+  true geometry is cut instead of the pixel boundary.
+- Preflight measures the gap between non-adjacent segments, so a long thin
+  sliver is reported even when every chord is long.
+
+### Changed
+
+- Inches or millimetres can be selected for every measurement: sheet and
+  tiled layout sizes, offsets and overlaps, custom cutter limits, preflight
+  findings, placement warnings, calibration guidance, and new-project sizes.
+  The CLI accepts a global `--units mm|in` and uses it for printed values and
+  length options. Stored geometry stays in millimetres.
+- Boolean Weld fails closed: if the artwork is above the 8,000 segment
+  limit or its kept edges cannot be chained into closed loops, it returns a
+  warning and no geometry, and the production pipeline cuts the paths
+  unmerged. Regression fixtures cover overlapping lettering, counters,
+  shared and coincident edges, corner contacts, and the segment limit.
+- Duplicate paths are detected within a tolerance (0.05 mm by default)
+  instead of only exactly equal geometry, so near-duplicate imports are
+  removed and reported.
+- Duplicate detection and self-intersection checks use bucket indexes instead
+  of comparing every pair, and the collinear tolerance in segment
+  intersection tests is scaled by segment length.
+- The CLI prints cut length rather than labelling it as travel.
+- The README no longer claims text and raster layers cut directly.
 
 ## [0.1.2] - 2026-12-05
 

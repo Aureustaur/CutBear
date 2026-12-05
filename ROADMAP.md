@@ -44,8 +44,8 @@ verified on a physical cutter.
   Add Artwork import that fits vector or image files into the current project.
 - PDF, PostScript/EPS, and DXF vector import with unit conversion and
   explicit warnings for text, images, forms, unsupported entities, and
-  clipping. EPS curves, arcs, rounded corners, and outlined `show` text stay
-  exact Bezier anchors.
+  clipping. EPS curves, arcs, rounded corners, and outlined text stay exact
+  Bezier anchors.
 
 ## Current Constraints
 
@@ -55,19 +55,21 @@ verified on a physical cutter.
   until tested on hardware, and other brands are not supported merely by
   importing their profile metadata.
 - Selected artwork uses the pixel selection boundary when a selection exists.
-- AI import, Boolean operations, true-shape nesting, native USB bulk
-  transfer, live carriage controls, and print-and-cut alignment are not
-  implemented yet. PDF import is path-only and does not outline text, and
-  EPS import still skips images, clipping, and shadings.
+- AI import, Boolean subtract/intersect/exclude controls, true-shape nesting,
+  native USB bulk transfer, and live carriage controls are not implemented
+  yet. PDF import is path-only and does not outline text, and EPS import
+  outlines show text through its findfont font but skips images and clipping.
 
 ## Phase 1 Remaining
 
 The standalone core and production pipeline are in place. The next Phase 1
 slice is:
 
-1. Boolean weld, subtract, intersect, and exclude for editable closed paths.
-2. AI import, then PDF text outlining. PostScript/EPS paths and `show` text
-   already import as exact curves.
+1. Boolean subtract, intersect, and exclude controls for editable closed
+   paths; weld is shipped in the app and CLI.
+2. AI import, then SVG and PDF text outlining. PostScript/EPS paths and
+   show text already import as exact glyph curves, and CutBear text layers
+   cut true glyph outlines; SVG text is still reported and skipped.
 3. Native USB discovery and a send path beyond serial, TCP, and CUPS.
 4. Hardware verification of GP-GL and DMPL output on their target machines.
 
@@ -75,7 +77,7 @@ slice is:
 
 ### 1. Cutter calibration and serial diagnostics
 
-**Status:** Next; hardware-gated. **Effort:** Medium.
+**Status:** Partially shipped; hardware-gated. **Effort:** Medium.
 
 **Gap:** The app assumes the profile's plotter units per millimetre and has no
 way to measure or correct scale, origin, or mirroring against a real cut. A
@@ -90,6 +92,14 @@ correction stored globally would be wrong once more than one machine is in use.
 **Done when:** A measured cut matches the preview across the full sheet and
 across tiled panels, and the correction is stored with the selected machine
 profile for later material work.
+
+**Shipped as:** `cutbear-core` builds the ruler, nested-square, cross, and
+scale-bar pattern that fits the profile's media, solves the scale from a
+measured span, solves the origin from where the cross landed, and applies a
+stored correction after placement in both the sheet and tiled paths. The
+app has Scale X, Scale Y, Origin X, and Origin Y controls with a reset, and
+`cutbear-cli calibrate` writes the pattern as HP-GL. The serial TX/RX log
+with raise-blade, home, and stop actions, and physical verification, remain.
 
 ### 2. Batch send across tiled sheets
 
@@ -143,7 +153,7 @@ and shown in CutBear. There is no SVG text outlining yet.
 
 ### 4. Object-aware Selected artwork
 
-**Status:** Planned. **Effort:** Medium.
+**Status:** Shipped for whole-layer selections. **Effort:** Medium.
 
 **Gap:** The selected-artwork default cuts the pixel selection boundary. For
 filled shapes that is acceptable, but vector strokes become double-line
@@ -158,6 +168,13 @@ outlines and anti-aliased or feathered edges become jagged paths.
 
 **Done when:** Selecting completed vector objects preserves curves and stroke
 centerlines, while partial selections still use the mask.
+
+**Shipped as:** When the selection mask covers every point of every cuttable
+vector layer, the plan cuts that layer's true flattened geometry, so a square
+keeps four corners and a stroke is not outlined twice. A partial selection,
+a raster layer, or an unreadable SVG falls back to the pixel mask. Sampling
+uses the mask's 128 coverage threshold, so a feathered edge below half
+coverage is treated as unselected.
 
 ### 5. Preflight checks and richer cut preview
 
@@ -178,9 +195,13 @@ media-fit failures, but does not identify geometry that is likely to ruin vinyl.
 are reported before the port is opened.
 
 **Shipped as:** `cutbear-core` reports duplicate paths, tiny features,
-zero-length paths, open contours, self-intersections, and geometry outside the
-media, with errors blocking Send in the desktop panel and CLI. Path order,
-start points, and direction are not drawn on the preview yet.
+zero-length paths, open contours, self-intersections, and geometry outside
+the media, with errors blocking Send in the desktop panel and CLI. Duplicate
+paths match within a tolerance (0.05 mm by default) and are found through a
+bounds bucket index; self-intersections use a segment bucket index. The tiny
+feature check now also measures the gap between non-adjacent segments, which
+catches a long thin sliver that chord length alone misses. Path order, start
+points, and direction are not drawn on the preview yet.
 
 ### 6. Nesting and auto-arrange
 
@@ -217,8 +238,11 @@ cuts.
 without editing global settings for each pass.
 
 **Shipped as:** Named material presets set force, speed, passes, blade offset,
-overcut, and mirror state; the UI and CLI expose them. Per-layer through, score,
-and ignore roles are still planned. Preset values require scrap testing and
+overcut, and mirror state; the UI and CLI expose them. The Layers pane assigns
+per-layer through, score, and ignore roles, with score force and speed. A mixed
+sign sends the score job first and the outline second on one port and loaded
+media, and the outline keeps the blade offset, overcut, and weeding box. Tiled
+sheets still cut through layers only. Preset values require scrap testing and
 hardware calibration.
 
 ### 8. HP-GL export and dry-run replay
@@ -238,8 +262,9 @@ harder.
 and the replay matches the encoded send stream.
 
 **Shipped as:** The standalone app exports the selected job as HP-GL, the CLI
-exports HP-GL, GP-GL, or DMPL, and both use the same encoder as a send. A
-dedicated replay view is still planned.
+exports HP-GL, GP-GL, or DMPL, and both use the same encoder as a send. The
+CLI also writes the calibration pattern as HP-GL. A dedicated replay view is
+still planned.
 
 ### 9. Color-separated jobs
 
@@ -278,7 +303,7 @@ depends on it. Implementation order should still use the hardware-free work:
 
 1. Boolean operations for closed editable paths.
 2. Object-aware selected artwork and a preview overlay for cut order.
-3. EPS and AI import, then PDF text outlining.
+3. AI import, then SVG and PDF text outlining.
 4. Calibration and serial diagnostics when the CM-24 is available.
 5. Native USB and live carriage controls after calibration.
 6. True-shape nesting and color separation after the queue and registration
