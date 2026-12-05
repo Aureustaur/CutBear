@@ -87,6 +87,8 @@ pub enum PlotterError {
         /// Maximum points accepted for one job.
         max: usize,
     },
+    /// True-shape nesting could not place the copies on the media.
+    Nesting(String),
     /// The cut does not fit on the configured media.
     DoesNotFitMedia {
         /// Job width in millimetres, rounded up.
@@ -167,6 +169,7 @@ impl fmt::Display for PlotterError {
                 f,
                 "the cut has {count} points; the limit is {max}. Scale it down or cut fewer layers"
             ),
+            Self::Nesting(message) => write!(f, "nesting failed: {message}"),
             Self::DoesNotFitMedia {
                 width_mm,
                 height_mm,

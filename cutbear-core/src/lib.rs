@@ -22,6 +22,7 @@ pub mod limits;
 pub mod machine_file;
 pub mod materials;
 pub mod model;
+pub mod nesting;
 pub mod offset;
 pub mod order;
 pub mod preflight;
@@ -58,6 +59,10 @@ pub use machine_file::{
 };
 pub use materials::{MATERIAL_PRESETS, MaterialPreset, material};
 pub use model::{CutJob, Point, Polyline};
+pub use nesting::{
+    MAX_NEST_PARTS, MAX_NEST_POINTS, NestError, NestOptions, NestResult, NestedPart, nest_copies,
+    nest_parts, parts_overlap,
+};
 pub use offset::{MAX_OFFSET_DISTANCE, OffsetError, OffsetResult, offset_polylines};
 pub use order::{CutOrder, OrderReport};
 pub use preflight::{PreflightIssue, PreflightOptions, PreflightReport, Severity, inspect};

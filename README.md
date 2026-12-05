@@ -226,8 +226,11 @@ Implemented in this repository:
   instead of as a traced raster. SVG and PDF text is outlined through the
   installed fonts, including rotated text; a missing font is reported and only
   that text is skipped. Images, forms, and clipping are reported.
-- Direct SVG cutting, raster tracing, selection cuts, copies, mirroring,
-  tiling, registration crosses, and the operator-confirmed batch queue.
+- Direct SVG cutting, raster tracing, selection cuts, grid copies,
+  true-shape nested copies with quarter-turn rotations, mirroring, tiling,
+  registration crosses, and the operator-confirmed batch queue. Nesting is
+  capped at 100 parts and 20,000 points; roll inventory and part-in-hole
+  placement are not implemented yet.
 - Smart cleanup, blade offset, overcut, inside-out ordering, weeding box and
   split lines, material presets, preflight, and multi-pass output.
 - Boolean weld, subtract, intersect, and exclude of overlapping closed paths.

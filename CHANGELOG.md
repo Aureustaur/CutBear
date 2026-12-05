@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- True-shape copy nesting. A "True-shape copies" layout switch places
+  copies by their actual cut segments instead of their bounding boxes and
+  tries 0/90/180/270 degree rotations. The pass is capped at 100 parts and
+  20,000 points and reports a nesting error rather than placing a partial
+  job. Roll inventory, part-in-hole placement, and common-line cutting
+  remain.
 - A declared command dialect for every cutter profile. Built-in cutters and
   the custom cutter default to HP-GL / CAMM-GL, and a machine profile can set
   `protocol = hpgl`, `gpgl`, or `dmpl`. A profile file without the key keeps

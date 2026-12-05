@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use cutbear_core::Calibration;
+use cutbear_core::{Calibration, NestOptions, nest_copies};
 use editor_core::{
     Affine2D, CanvasDoc, ColorRgba8, Layer, LayerId, LayerKind, VectorContent, VectorFill,
 };
@@ -87,6 +87,9 @@ pub struct CutLayout {
     pub copies_y: u32,
     /// Space between repeated copies, in millimetres.
     pub gap_mm: f32,
+    /// Place copies with true-shape nesting instead of a row/column grid.
+    #[serde(default)]
+    pub nest_copies: bool,
     /// Split artwork that is larger than the media into numbered sheets.
     pub tile_oversized: bool,
     /// Shared cut band between adjacent sheets, in millimetres.
@@ -112,6 +115,7 @@ impl Default for CutLayout {
             copies_x: 1,
             copies_y: 1,
             gap_mm: 3.0,
+            nest_copies: false,
             tile_oversized: true,
             tile_overlap_mm: 5.0,
             registration_marks: true,
@@ -996,19 +1000,21 @@ fn finish_plan(
     if art_width_mm == 0.0 && art_height_mm == 0.0 {
         return Err(no_cut_layers(warnings));
     }
-    let width_mm = art_width_mm * layout.copies_x as f32
+    let grid_width_mm = art_width_mm * layout.copies_x as f32
         + layout.gap_mm * (layout.copies_x.saturating_sub(1)) as f32;
-    let height_mm = art_height_mm * layout.copies_y as f32
+    let grid_height_mm = art_height_mm * layout.copies_y as f32
         + layout.gap_mm * (layout.copies_y.saturating_sub(1)) as f32;
-    let right = layout.origin_x_mm + width_mm;
-    let top = layout.origin_y_mm + height_mm;
-    if right > layout.media_width_mm || top > layout.media_height_mm {
-        return Err(PlotterError::DoesNotFitMedia {
-            width_mm: right.ceil() as u32,
-            height_mm: top.ceil() as u32,
-            media_width_mm: layout.media_width_mm.floor() as u32,
-            media_height_mm: layout.media_height_mm.floor() as u32,
-        });
+    if !layout.nest_copies {
+        let right = layout.origin_x_mm + grid_width_mm;
+        let top = layout.origin_y_mm + grid_height_mm;
+        if right > layout.media_width_mm || top > layout.media_height_mm {
+            return Err(PlotterError::DoesNotFitMedia {
+                width_mm: right.ceil() as u32,
+                height_mm: top.ceil() as u32,
+                media_width_mm: layout.media_width_mm.floor() as u32,
+                media_height_mm: layout.media_height_mm.floor() as u32,
+            });
+        }
     }
 
     let preview_polylines = preview_polylines(&polylines, doc_scale);
@@ -1018,30 +1024,71 @@ fn finish_plan(
     } else {
         0.0
     };
-    for polyline in &mut polylines {
-        for point in &mut polyline.points {
-            if layout.mirror_horizontal {
-                point.x = mirror_sum - point.x;
-            }
-            point.x = layout.origin_x_mm + (point.x - min_x);
-            point.y = layout.origin_y_mm + (max_y - point.y);
-        }
-    }
-
+    let width_mm;
+    let height_mm;
     let mut repeated = Vec::with_capacity(path_count);
-    for copy_y in 0..layout.copies_y {
-        for copy_x in 0..layout.copies_x {
-            let dx = copy_x as f32 * (art_width_mm + layout.gap_mm);
-            let dy = copy_y as f32 * (art_height_mm + layout.gap_mm);
-            for polyline in &polylines {
-                let mut copy = polyline.clone();
-                for point in &mut copy.points {
-                    point.x += dx;
-                    point.y += dy;
+    if layout.nest_copies {
+        let mut base = polylines;
+        for polyline in &mut base {
+            for point in &mut polyline.points {
+                if layout.mirror_horizontal {
+                    point.x = mirror_sum - point.x;
                 }
-                repeated.push(copy);
+                point.x -= min_x;
+                point.y = max_y - point.y;
             }
         }
+        let available_width = layout.media_width_mm - layout.origin_x_mm;
+        let available_length = layout.media_height_mm - layout.origin_y_mm;
+        let nested = nest_copies(
+            &base,
+            copies,
+            NestOptions {
+                media_width_mm: available_width,
+                media_length_mm: available_length,
+                gap_mm: layout.gap_mm,
+                rotate: true,
+            },
+        )
+        .map_err(|error| PlotterError::Nesting(error.to_string()))?;
+        width_mm = nested.width_mm;
+        height_mm = nested.length_mm;
+        for part in nested.parts {
+            for mut polyline in part.polylines {
+                for point in &mut polyline.points {
+                    point.x += layout.origin_x_mm;
+                    point.y += layout.origin_y_mm;
+                }
+                repeated.push(polyline);
+            }
+        }
+    } else {
+        for polyline in &mut polylines {
+            for point in &mut polyline.points {
+                if layout.mirror_horizontal {
+                    point.x = mirror_sum - point.x;
+                }
+                point.x = layout.origin_x_mm + (point.x - min_x);
+                point.y = layout.origin_y_mm + (max_y - point.y);
+            }
+        }
+
+        for copy_y in 0..layout.copies_y {
+            for copy_x in 0..layout.copies_x {
+                let dx = copy_x as f32 * (art_width_mm + layout.gap_mm);
+                let dy = copy_y as f32 * (art_height_mm + layout.gap_mm);
+                for polyline in &polylines {
+                    let mut copy = polyline.clone();
+                    for point in &mut copy.points {
+                        point.x += dx;
+                        point.y += dy;
+                    }
+                    repeated.push(copy);
+                }
+            }
+        }
+        width_mm = grid_width_mm;
+        height_mm = grid_height_mm;
     }
 
     layout.calibration.apply(&mut repeated);
@@ -1621,6 +1668,28 @@ mod tests {
         assert!((plan.width_mm - 25.0).abs() < 1e-4);
         assert!((plan.height_mm - 25.0).abs() < 1e-4);
         assert!((plan.cut_length_mm - 160.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn nested_copies_fit_where_the_grid_cannot() {
+        let mut doc = path_doc(100, 100);
+        let id = add_square(&mut doc, 0.0, 0.0, 4.0, 2.0, ColorRgba8::BLACK);
+        let layout = CutLayout {
+            copies_x: 2,
+            gap_mm: 0.5,
+            media_width_mm: 5.0,
+            media_height_mm: 5.0,
+            nest_copies: true,
+            ..CutLayout::default()
+        };
+
+        let plan = build_cut_plan(&doc, &[id], layout, CutterSettings::new(80, 100))
+            .expect("nested copies should fit");
+
+        assert_eq!(plan.path_count, 2);
+        assert_eq!(plan.job.polylines.len(), 2);
+        assert!(plan.width_mm <= 5.0 + 1e-4, "{}", plan.width_mm);
+        assert!(plan.height_mm <= 5.0 + 1e-4, "{}", plan.height_mm);
     }
 
     #[test]

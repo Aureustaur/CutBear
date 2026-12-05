@@ -3450,6 +3450,15 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
             }
             ui.end_row();
 
+            ui.label("Nesting");
+            if ui
+                .checkbox(&mut state.layout.nest_copies, "True-shape copies")
+                .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
+
             ui.label("Sheet overlap");
             if dimension_drag(
                 ui,
@@ -3960,9 +3969,14 @@ fn show_job(
 
     let copies = state.layout.copies_x * state.layout.copies_y;
     if copies > 1 {
+        let mode = if state.layout.nest_copies {
+            "true-shape nested copies"
+        } else {
+            "copies"
+        };
         ui.label(
             RichText::new(format!(
-                "{} copies with {} gap",
+                "{} {mode} with {} gap",
                 copies,
                 format_dimension(state.layout.gap_mm, state.units)
             ))
