@@ -104,6 +104,69 @@ Machine support should remain capture-led: do not label a model supported until 
 real command stream, force/speed behavior, and park/stop behavior have been
 verified on that machine or an identical unit.
 
+## Command Dialect and Profile Migration
+
+The machine-profile files describe limits and serial settings, but they do not
+select a command dialect. Generic and professional support needs a per-machine
+dialect before broad model lists are credible. This section is the plan; the
+status notes below track what has shipped.
+
+### Field
+
+- `CutterProfile`, `CustomCutter`, and `MachineProfile` gain a `protocol` field
+  with the existing `Protocol` type. Built-in Roland profiles and every profile
+  file without the key use HP-GL / CAMM-GL.
+- Profile files accept `protocol = hpgl | gpgl | dmpl`, including the existing
+  `from_key` aliases. An unknown value skips that file and names its line; it
+  never falls back silently.
+- Persisted custom settings use the same key. Missing protocol loads as HP-GL;
+  a value this build does not know also falls back to HP-GL, so a bad string
+  cannot discard limits, baud, or force/speed. The host that serializes
+  `CustomCutter` needs to confirm that behavior.
+- Saved job presets keep `profile_id` only. The dialect resolves from the
+  current machine definition when the preset is applied.
+- A running job or batch captures the profile and keeps its dialect.
+
+### Sending
+
+- Every sender uses the profile's dialect: the app's Send, score flow, batch,
+  export, and the worker. The CLI keeps `--protocol` as an explicit override
+  and says so when it differs from the profile.
+- The encoded stream is chunked per path for every dialect so cancel and
+  progress keep the same meaning; concatenating the chunks stays byte-exact
+  with the single-stream encoder.
+- Fail-closed parking is dialect-aware: HP-GL parks with `PU;`, DMPL with its
+  own park sequence, and GP-GL only flushes. A stop must never send an HP-GL
+  command to another dialect.
+- GP-GL sends speed as a 1-10 level and no force; DMPL sends neither force
+  nor speed. Setup shows that instead of pretending the controls apply.
+
+### Migration
+
+| Source | Before | After |
+| :--- | :--- | :--- |
+| Built-in CM-12/CM-24/GX-24 | HP-GL assumed | HP-GL declared, identical bytes |
+| Existing `*.ini` without the key | HP-GL assumed | HP-GL, identical bytes, no rewrite |
+| `*.ini` with `protocol = gpgl` | ignored | GP-GL |
+| `*.ini` with an unknown value | ignored | file skipped with its name and line |
+| Saved `CustomCutter` without the key | loaded | loaded as HP-GL |
+| Saved `CustomCutter` with an unknown value | n/a | loaded as HP-GL |
+| Saved job preset | `profile_id` | unchanged; dialect comes from the machine |
+| Running job or batch | captured profile | unchanged |
+
+### Phases
+
+1. Data model and serde compatibility. No behavior change, and every existing
+   conformance fixture stays byte-identical.
+2. Profile-file key, default, error, template, and docs. Inert until a sender
+   reads the field.
+3. Send, export, and worker dispatch plus dialect-aware parking and chunked
+   encoding.
+4. Setup readout, installed-profile label, custom cutter selector, force and
+   speed caveats, and the CLI override notice.
+5. Changelog and roadmap status. GP-GL and DMPL stay experimental and
+   capture-led; this field makes them addressable, not supported.
+
 ## Already Shipped
 
 - CutBear cutter workspace with selected-artwork, vector-layer, raster-trace,
