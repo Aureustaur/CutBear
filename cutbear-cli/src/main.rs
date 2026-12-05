@@ -6,9 +6,11 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use cutbear_core::{
-    Bounds, CAMM1_CM24, CutterProfile, CutterSettings, MATERIAL_PRESETS, PreflightOptions,
-    ProductionSettings, Protocol, TcpTransport, Transport, apply_production, encode_protocol,
-    inspect, load_dxf, load_eps, load_pdf, material, send_cups_raw, write_protocol_file,
+    Bounds, CAMM1_CM24, CutUnits, CutterProfile, CutterSettings, MATERIAL_PRESETS,
+    PreflightOptions, ProductionSettings, Protocol, TcpTransport, Transport, apply_production,
+    calibration_pattern, encode_protocol, inspect, load_dxf, load_eps, load_pdf, material,
+    send_cups_raw,
+    write_protocol_file,
 };
 use cutbear_plotter::{CutLayout, CutPlan, SerialTransport, build_cut_plan, cut_layers};
 use editor_core::{CanvasDoc, load_image_file, load_psd_file, load_rpsd_file, open_svg_file};
@@ -25,6 +27,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    let (units, args) = split_units(args)?;
     let Some(command) = args.first() else {
         print_help();
         return Ok(());
@@ -40,19 +43,23 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "preflight" => {
             let path = args.get(1).ok_or("preflight needs a file path")?;
-            cmd_preflight(Path::new(path), &args[2..])
+            cmd_preflight(Path::new(path), &args[2..], units)
         }
         "encode" => {
             let path = args.get(1).ok_or("encode needs an input file")?;
             let output = args.get(2).ok_or("encode needs an output file")?;
-            cmd_encode(Path::new(path), Path::new(output), &args[3..])
+            cmd_encode(Path::new(path), Path::new(output), &args[3..], units)
         }
         "send" => {
             let path = args.get(1).ok_or("send needs an input file")?;
-            cmd_send(Path::new(path), &args[2..])
+            cmd_send(Path::new(path), &args[2..], units)
+        }
+        "calibrate" => {
+            let output = args.get(1).ok_or("calibrate needs an output file path")?;
+            cmd_calibrate(Path::new(output), units)
         }
         "materials" => {
-            cmd_materials();
+            cmd_materials(units);
             Ok(())
         }
         "protocols" => {
@@ -86,7 +93,7 @@ fn cmd_inspect(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_preflight(path: &Path, args: &[String]) -> Result<(), String> {
+fn cmd_preflight(path: &Path, args: &[String], units: CutUnits) -> Result<(), String> {
     let mut options = PreflightOptions::default();
     let mut index = 0;
     while index < args.len() {
@@ -94,8 +101,8 @@ fn cmd_preflight(path: &Path, args: &[String]) -> Result<(), String> {
             "--tiny" => {
                 let value = args
                     .get(index + 1)
-                    .ok_or("--tiny needs a millimetre value")?;
-                options.tiny_feature_mm = parse_number(value, "--tiny")?;
+                    .ok_or("--tiny needs a length in the selected units")?;
+                options.tiny_feature_mm = parse_length(value, "--tiny", units)?;
                 index += 2;
             }
             other => return Err(format!("unknown preflight option '{other}'")),
@@ -103,7 +110,7 @@ fn cmd_preflight(path: &Path, args: &[String]) -> Result<(), String> {
     }
 
     let (_, plan, report, layout, _) = build_prepared_plan(path, ProductionSettings::default())?;
-    print_plan_summary(&plan, &report, &layout);
+    print_plan_summary(&plan, &report, &layout, units);
     let media = Bounds {
         min_x: 0.0,
         min_y: 0.0,
@@ -114,6 +121,7 @@ fn cmd_preflight(path: &Path, args: &[String]) -> Result<(), String> {
         &plan.job,
         PreflightOptions {
             media: Some(media),
+            units,
             ..options
         },
     );
@@ -127,9 +135,9 @@ fn cmd_preflight(path: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_encode(path: &Path, output: &Path, args: &[String]) -> Result<(), String> {
-    let (protocol, production) = parse_encode_options(args)?;
-    let encoded = prepare_and_encode(path, protocol, production)?;
+fn cmd_encode(path: &Path, output: &Path, args: &[String], units: CutUnits) -> Result<(), String> {
+    let (protocol, production) = parse_encode_options(args, units)?;
+    let encoded = prepare_and_encode(path, protocol, production, units)?;
     write_protocol_file(output, &encoded)
         .map_err(|error| format!("could not write {}: {error}", output.display()))?;
     println!(
@@ -141,12 +149,12 @@ fn cmd_encode(path: &Path, output: &Path, args: &[String]) -> Result<(), String>
     Ok(())
 }
 
-fn cmd_send(path: &Path, args: &[String]) -> Result<(), String> {
-    let (protocol, production, tcp, cups, serial) = parse_send_options(args)?;
+fn cmd_send(path: &Path, args: &[String], units: CutUnits) -> Result<(), String> {
+    let (protocol, production, tcp, cups, serial) = parse_send_options(args, units)?;
     if tcp.is_none() && cups.is_none() && serial.is_none() {
         return Err("send needs --serial port, --tcp host:port, or --cups queue".to_string());
     }
-    let encoded = prepare_and_encode(path, protocol, production)?;
+    let encoded = prepare_and_encode(path, protocol, production, units)?;
     if let Some(address) = tcp {
         let mut transport = TcpTransport::connect(&address, Duration::from_secs(5))
             .map_err(|error| format!("could not connect to {address}: {error}"))?;
@@ -176,7 +184,10 @@ fn cmd_send(path: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_encode_options(args: &[String]) -> Result<(Protocol, ProductionSettings), String> {
+fn parse_encode_options(
+    args: &[String],
+    units: CutUnits,
+) -> Result<(Protocol, ProductionSettings), String> {
     let mut production = ProductionSettings::default();
     let mut protocol = Protocol::Hpgl;
     let mut index = 0;
@@ -207,16 +218,18 @@ fn parse_encode_options(args: &[String]) -> Result<(Protocol, ProductionSettings
                 index += 2;
             }
             "--offset" => {
-                production.blade_offset_mm = parse_number(
+                production.blade_offset_mm = parse_length(
                     args.get(index + 1).ok_or("--offset needs a value")?,
                     "--offset",
+                    units,
                 )?;
                 index += 2;
             }
             "--overcut" => {
-                production.overcut_mm = parse_number(
+                production.overcut_mm = parse_length(
                     args.get(index + 1).ok_or("--overcut needs a value")?,
                     "--overcut",
+                    units,
                 )?;
                 index += 2;
             }
@@ -225,9 +238,10 @@ fn parse_encode_options(args: &[String]) -> Result<(Protocol, ProductionSettings
                 index += 1;
             }
             "--weed-margin" => {
-                production.weed_margin_mm = parse_number(
+                production.weed_margin_mm = parse_length(
                     args.get(index + 1).ok_or("--weed-margin needs a value")?,
                     "--weed-margin",
+                    units,
                 )?;
                 index += 2;
             }
@@ -241,6 +255,10 @@ fn parse_encode_options(args: &[String]) -> Result<(Protocol, ProductionSettings
             }
             "--no-order" => {
                 production.optimize_order = false;
+                index += 1;
+            }
+            "--weld" => {
+                production.weld_paths = true;
                 index += 1;
             }
             other => return Err(format!("unknown encode option '{other}'")),
@@ -258,7 +276,7 @@ type SendOptions = (
     Option<String>,
 );
 
-fn parse_send_options(args: &[String]) -> Result<SendOptions, String> {
+fn parse_send_options(args: &[String], units: CutUnits) -> Result<SendOptions, String> {
     let mut production = ProductionSettings::default();
     let mut protocol = Protocol::Hpgl;
     let mut tcp = None;
@@ -292,16 +310,18 @@ fn parse_send_options(args: &[String]) -> Result<SendOptions, String> {
                 index += 2;
             }
             "--offset" => {
-                production.blade_offset_mm = parse_number(
+                production.blade_offset_mm = parse_length(
                     args.get(index + 1).ok_or("--offset needs a value")?,
                     "--offset",
+                    units,
                 )?;
                 index += 2;
             }
             "--overcut" => {
-                production.overcut_mm = parse_number(
+                production.overcut_mm = parse_length(
                     args.get(index + 1).ok_or("--overcut needs a value")?,
                     "--overcut",
+                    units,
                 )?;
                 index += 2;
             }
@@ -310,9 +330,10 @@ fn parse_send_options(args: &[String]) -> Result<SendOptions, String> {
                 index += 1;
             }
             "--weed-margin" => {
-                production.weed_margin_mm = parse_number(
+                production.weed_margin_mm = parse_length(
                     args.get(index + 1).ok_or("--weed-margin needs a value")?,
                     "--weed-margin",
+                    units,
                 )?;
                 index += 2;
             }
@@ -326,6 +347,10 @@ fn parse_send_options(args: &[String]) -> Result<SendOptions, String> {
             }
             "--no-order" => {
                 production.optimize_order = false;
+                index += 1;
+            }
+            "--weld" => {
+                production.weld_paths = true;
                 index += 1;
             }
             "--tcp" => {
@@ -359,9 +384,10 @@ fn prepare_and_encode(
     path: &Path,
     protocol: Protocol,
     production: ProductionSettings,
+    units: CutUnits,
 ) -> Result<String, String> {
     let (_, plan, report, layout, profile) = build_prepared_plan(path, production)?;
-    print_plan_summary(&plan, &report, &layout);
+    print_plan_summary(&plan, &report, &layout, units);
     let preflight = inspect(
         &plan.job,
         PreflightOptions {
@@ -386,16 +412,55 @@ fn prepare_and_encode(
         .map_err(|error| format!("could not encode: {error}"))
 }
 
-fn cmd_materials() {
+fn cmd_calibrate(output: &Path, units: CutUnits) -> Result<(), String> {
+    let job = calibration_pattern(&CAMM1_CM24);
+    let encoded = encode_protocol(Protocol::Hpgl, &CAMM1_CM24, &job)
+        .map_err(|error| format!("could not encode the calibration pattern: {error}"))?;
+    write_protocol_file(output, &encoded)
+        .map_err(|error| format!("could not write {}: {error}", output.display()))?;
+    let width_mm = job
+        .polylines
+        .iter()
+        .filter_map(|path| cutbear_core::Bounds::from_points(path.points.iter().copied()))
+        .fold(None, |best: Option<cutbear_core::Bounds>, bounds| {
+            Some(match best {
+                None => bounds,
+                Some(best) => cutbear_core::Bounds {
+                    min_x: best.min_x.min(bounds.min_x),
+                    min_y: best.min_y.min(bounds.min_y),
+                    max_x: best.max_x.max(bounds.max_x),
+                    max_y: best.max_y.max(bounds.max_y),
+                },
+            })
+        });
+    println!(
+        "Wrote the calibration pattern to {} ({} paths, {}).",
+        output.display(),
+        job.polylines.len(),
+        units.format_pair(
+            width_mm.map(|bounds| bounds.width()).unwrap_or(0.0),
+            width_mm.map(|bounds| bounds.height()).unwrap_or(0.0)
+        )
+    );
+    println!(
+        "Cut it on scrap media, then measure the {} square and the cross \
+         centre. Solve the correction with the app or the calibration module \
+         and store it with the machine profile; re-cut and measure again.",
+        units.format_length(100.0)
+    );
+    Ok(())
+}
+
+fn cmd_materials(units: CutUnits) {
     for preset in MATERIAL_PRESETS {
         println!(
-            "{:<18} {} gf, {} mm/s, {} pass(es), offset {} mm, overcut {} mm{}",
+            "{:<18} {} gf, {}, {} pass(es), offset {}, overcut {}{}",
             preset.id,
             preset.force_gf,
-            preset.speed_mm_s,
+            units.format_speed(f32::from(preset.speed_mm_s)),
             preset.passes,
-            preset.blade_offset_mm,
-            preset.overcut_mm,
+            units.format_length(preset.blade_offset_mm),
+            units.format_length(preset.overcut_mm),
             if preset.mirror_horizontal {
                 ", mirrored"
             } else {
@@ -457,15 +522,22 @@ fn build_prepared_plan(
     Ok((doc, plan, report, layout, profile))
 }
 
-fn print_plan_summary(plan: &CutPlan, report: &cutbear_core::ProductionReport, layout: &CutLayout) {
+fn print_plan_summary(
+    plan: &CutPlan,
+    report: &cutbear_core::ProductionReport,
+    layout: &CutLayout,
+    units: CutUnits,
+) {
     println!(
-        "Prepared {} path(s), {:.1} x {:.1} mm, {:.1} mm travel, {} pass(es)",
-        plan.path_count, plan.width_mm, plan.height_mm, plan.cut_length_mm, report.passes
+        "Prepared {} path(s), {}, {} cut length, {} pass(es)",
+        plan.path_count,
+        units.format_pair(plan.width_mm, plan.height_mm),
+        units.format_length(plan.cut_length_mm),
+        report.passes
     );
     println!(
-        "Media: {:.1} x {:.1} mm, cleanup removed {} path(s) and {} point(s), {} closed",
-        layout.media_width_mm,
-        layout.media_height_mm,
+        "Media: {}, cleanup removed {} path(s) and {} point(s), {} closed",
+        units.format_pair(layout.media_width_mm, layout.media_height_mm),
         report.cleanup.removed_paths,
         report.cleanup.removed_points,
         report.cleanup.closed_paths
@@ -523,12 +595,31 @@ fn severity_label(severity: cutbear_core::Severity) -> &'static str {
     }
 }
 
-fn parse_number(value: &str, flag: &str) -> Result<f32, String> {
-    value
-        .parse::<f32>()
-        .ok()
-        .filter(|value| value.is_finite())
-        .ok_or_else(|| format!("{flag} expects a finite number"))
+/// Splits a global `--units` flag out of the argument list.
+fn split_units(args: &[String]) -> Result<(CutUnits, Vec<String>), String> {
+    let mut units = CutUnits::Millimeters;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--units" {
+            let value = args.get(index + 1).ok_or("--units needs mm or in")?;
+            units = CutUnits::from_key(value)
+                .ok_or_else(|| format!("unknown units '{value}'; use mm or in"))?;
+            index += 2;
+        } else {
+            rest.push(args[index].clone());
+            index += 1;
+        }
+    }
+    Ok((units, rest))
+}
+
+/// Parses a length in the selected units and returns millimetres. An explicit
+/// suffix on the value wins over the selected units.
+fn parse_length(value: &str, flag: &str, units: CutUnits) -> Result<f32, String> {
+    units
+        .parse_length(value)
+        .ok_or_else(|| format!("{flag} expects a non-negative length in {}", units.label()))
 }
 
 fn parse_u8(value: &str, flag: &str) -> Result<u8, String> {
@@ -543,27 +634,37 @@ fn print_help() {
          \n\
          Usage:\n\
            cutbear-cli inspect <file>\n\
-           cutbear-cli preflight <file> [--tiny mm]\n\
+           cutbear-cli preflight <file> [--tiny length]\n\
            cutbear-cli encode <file> <output> [options]\n\
            cutbear-cli send <file> (--serial port | --tcp host:port | --cups queue) [options]\n\
+           cutbear-cli calibrate <output.plt>\n\
            cutbear-cli materials\n\
            cutbear-cli protocols\n\
          \n\
+         Global options:\n\
+           --units mm|in               units for lengths, speeds, and printed values\n\
+         \n\
          Inputs: RPSD, PSD, SVG, PDF, DXF, PNG, JPEG, WebP, GIF, TIFF, BMP, TGA, ICO\n\
+         Lengths and printed values use --units (millimetres by default); an\n\
+         explicit mm or in suffix on a value overrides it.\n\
          Encode options:\n\
            --protocol hpgl|gpgl|dmpl   command dialect (default hpgl)\n\
            --material <id>             starting force, speed, blade, and pass values\n\
            --passes <1-10>             number of passes\n\
-           --offset <mm>               blade pivot offset\n\
-           --overcut <mm>              overcut past closed-path starts\n\
+           --offset <length>           blade pivot offset\n\
+           --overcut <length>          overcut past closed-path starts\n\
            --weed-box                  add an outer weeding box\n\
-           --weed-margin <mm>          space around the artwork\n\
+           --weed-margin <length>      space around the artwork\n\
            --weed-split-horizontal     add a horizontal easy-weed split\n\
            --weed-split-vertical       add a vertical easy-weed split\n\
            --no-order                  keep document order instead of inside-out\n\
+           --weld                      weld overlapping closed paths into one contour\n\
            --tcp <host:port>           send to a network plotter\n\
            --serial <port>             send to a serial port\n\
            --cups <queue>              send through a local CUPS raw queue\n\
+         \n\
+         calibrate writes the ruler, nested-square, and cross test pattern as\n\
+         HP-GL; measure the cut and store the correction with the machine.\n\
          \n\
          The CLI is local-only. It never uploads files or contacts a cloud service.",
         env!("CARGO_PKG_VERSION")
