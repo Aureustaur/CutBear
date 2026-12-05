@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blade;
+pub mod boolean;
 pub mod encode;
 pub mod eps;
 pub mod error;
@@ -29,6 +30,7 @@ pub mod units;
 pub mod weeding;
 
 pub use blade::BladeSettings;
+pub use boolean::{BooleanOp, BooleanResult, boolean};
 pub use encode::{encode_job, encode_job_chunks, send_job};
 pub use eps::{EpsImport, import_eps_str, load_eps};
 pub use error::PlotterError;

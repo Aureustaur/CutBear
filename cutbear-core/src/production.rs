@@ -5,6 +5,7 @@ use crate::model::{CutJob, Point, Polyline};
 use serde::{Deserialize, Serialize};
 
 use crate::blade::{BladeSettings, compensate};
+use crate::boolean::{BooleanOp, boolean};
 use crate::geometry::{EPSILON_MM, dedupe_points, distance, paths_equal, simplify};
 use crate::order::{CutOrder, OrderReport, optimize};
 use crate::weeding::{WeedingReport, WeedingSettings, add_weeding};
@@ -91,6 +92,10 @@ pub struct ProductionSettings {
     pub weed_split_vertical: bool,
     /// Reorder paths inside-out and reduce travel.
     pub optimize_order: bool,
+    /// Weld overlapping closed paths into single contours after blade
+    /// compensation. This is the setting that makes script and cursive
+    /// lettering cut once instead of twice.
+    pub weld_paths: bool,
 }
 
 impl Default for ProductionSettings {
@@ -106,6 +111,7 @@ impl Default for ProductionSettings {
             weed_split_horizontal: false,
             weed_split_vertical: false,
             optimize_order: true,
+            weld_paths: false,
         }
     }
 }
@@ -143,6 +149,10 @@ pub struct ProductionReport {
 
 /// Applies cleanup, blade compensation, ordering, weeding, and passes to a job
 /// in place. The returned report is suitable for the preflight panel.
+///
+/// A Weld is refused with a warning when the artwork is above the Boolean
+/// segment limit or its boundary loops cannot be closed; the paths are then
+/// cut unmerged rather than losing part of the job.
 pub fn apply_production(job: &mut CutJob, settings: ProductionSettings) -> ProductionReport {
     let mut settings = settings;
     settings.sanitize();
@@ -156,6 +166,15 @@ pub fn apply_production(job: &mut CutJob, settings: ProductionSettings) -> Produ
         },
     );
     polylines = compensated;
+    if settings.weld_paths {
+        let welded = boolean(BooleanOp::Weld, &polylines, &[]);
+        for warning in &welded.warnings {
+            warnings.push(format!("Weld: {warning}"));
+        }
+        if !welded.polylines.is_empty() {
+            polylines = welded.polylines;
+        }
+    }
     let order = optimize(
         &mut polylines,
         if settings.optimize_order {
@@ -288,6 +307,55 @@ mod tests {
         assert_eq!(cut.passes, 2);
         assert!(report.weeding.added_box);
         assert_eq!(cut.polylines.len(), 2);
+    }
+
+    #[test]
+    fn welding_merges_overlapping_squares_into_one_path() {
+        let mut overlapping = square(10.0);
+        for point in &mut overlapping.points {
+            point.x += 5.0;
+            point.y += 5.0;
+        }
+        let mut cut = job(vec![square(10.0), overlapping]);
+        let report = apply_production(
+            &mut cut,
+            ProductionSettings {
+                weld_paths: true,
+                optimize_order: false,
+                ..ProductionSettings::default()
+            },
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(cut.polylines.len(), 1);
+        assert!(cut.polylines[0].closed);
+    }
+
+    #[test]
+    fn a_weld_above_the_segment_limit_keeps_the_original_paths() {
+        let zigzag = Polyline {
+            points: (0..8_001)
+                .map(|index| Point::new(index as f32 * 0.01, (index % 2) as f32))
+                .collect(),
+            closed: true,
+        };
+        let mut cut = job(vec![zigzag, square(10.0)]);
+        let report = apply_production(
+            &mut cut,
+            ProductionSettings {
+                weld_paths: true,
+                optimize_order: false,
+                ..ProductionSettings::default()
+            },
+        );
+        assert_eq!(cut.polylines.len(), 2, "both paths are kept unmerged");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Weld:") && warning.contains("8000")),
+            "{:?}",
+            report.warnings
+        );
     }
 
     #[test]
