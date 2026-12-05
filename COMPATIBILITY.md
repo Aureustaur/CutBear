@@ -18,8 +18,12 @@ change document behavior.
 | CutBear | `editor-core` | PhotoBear | Notes |
 | :--- | :--- | :--- | :--- |
 | 0.1.0 | `v1.1.0` | 1.1.0 | Initial split; PhotoBear 1.1.0 bundled both apps |
-| 0.1.1 | `editor-core-v1.2.1` | 1.2.1 | Dedicated engine tag and shared fixture suite |
-| `main` | `editor-core-v1.2.1` | 1.2.x | Next compatibility target |
+| 0.1.2 | `editor-core-v1.2.2` | 1.2.2 | First published split release; shared fixture suite |
+| `main` | `editor-core-v1.2.2` | 1.2.x | Next compatibility target |
+
+`editor-core-v1.2.1` was published as an engine contract, but no PhotoBear 1.2.1
+or CutBear 0.1.1 desktop archive was published. Versions 1.2.2 and 0.1.2
+supersede them with identical engine code.
 
 ## Fixtures
 
@@ -40,14 +44,14 @@ record the change in both changelogs.
 
 ## Verifying a download
 
-Each release publishes per-asset `SHA256SUMS-*.txt` manifests and, from 1.2.1
-and 0.1.1 onward, a combined `SHA256SUMS.txt`. Verify an archive with:
+Each release publishes per-asset `SHA256SUMS-*.txt` manifests and, from 1.2.2
+and 0.1.2 onward, a combined `SHA256SUMS.txt`. Verify an archive with:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
 ```
 
-Release archives from 1.2.1 and 0.1.1 onward also have GitHub build provenance.
+Release archives from 1.2.2 and 0.1.2 onward also have GitHub build provenance.
 Verify an archive with:
 
 ```bash

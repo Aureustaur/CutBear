@@ -792,7 +792,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "cutbear-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cutbear-core",
  "cutbear-plotter",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "cutbear-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cutbear-core",
  "cutbear-plotter",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "cutbear-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "flate2",
  "photobear-editor-core",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "cutbear-plotter"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cutbear-core",
  "photobear-editor-core",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "cutbear-ui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cutbear-core",
  "cutbear-plotter",
@@ -2768,8 +2768,8 @@ dependencies = [
 
 [[package]]
 name = "photobear-editor-core"
-version = "1.2.1"
-source = "git+https://github.com/morganlowe/PhotoBear?tag=editor-core-v1.2.1#8843ffd1273f89ef8bb25a6ad4214cba4e22f49a"
+version = "1.2.2"
+source = "git+https://github.com/morganlowe/PhotoBear?tag=editor-core-v1.2.2#68e0b0abe01c112876766472604489ba3351659e"
 dependencies = [
  "cosmic-text",
  "fast_image_resize",

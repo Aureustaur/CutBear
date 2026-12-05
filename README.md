@@ -6,7 +6,7 @@
   **Standalone, local-first sign-vinyl cutting for signs, decals, and apparel**
 </div>
 
-CutBear is version 0.1.1 and lives in its own repository at
+CutBear is version 0.1.2 and lives in its own repository at
 [github.com/morganlowe/CutBear](https://github.com/morganlowe/CutBear).
 
 CutBear is the local-first sign-vinyl cutting companion to
@@ -16,7 +16,7 @@ desktop application uses `eframe`/`egui`; every cutter-facing calculation also
 runs headlessly through `cutbear-core` and `cutbear-cli`.
 
 CutBear uses PhotoBear's `editor-core` document engine at the dedicated
-`editor-core-v1.2.1` engine tag for RPSD, PSD, SVG, PDF, DXF, and image import. It does not
+`editor-core-v1.2.2` engine tag for RPSD, PSD, SVG, PDF, DXF, and image import. It does not
 bundle or launch the PhotoBear application. The tagged engine is fetched by
 Cargo during a source build.
 
