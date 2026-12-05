@@ -182,6 +182,37 @@ mod tests {
     }
 
     #[test]
+    fn colour_and_tool_change_labels_round_trip_exactly() {
+        let root = temp_root("labels");
+        let store = QueueStore::new(root.clone());
+        let colour_label = "Colour #112233 · 2 copies · 2 layer(s)";
+        let tool_label = "Change tool · cut 1 path(s)";
+        let mut expected = saved_queue();
+        let batch = expected.batch.as_mut().expect("a saved batch");
+        batch.sheets[0].label = colour_label.to_string();
+        let mut tool = batch.sheets[0].clone();
+        tool.index = 2;
+        tool.row = 2;
+        tool.status = BatchSheetStatus::Pending;
+        tool.label = tool_label.to_string();
+        batch.sheets.push(tool);
+
+        store.save(&expected).expect("queue should save");
+        let loaded = store
+            .load()
+            .expect("queue should load")
+            .expect("a saved queue");
+
+        assert_eq!(loaded, expected);
+        let batch = loaded.batch.expect("a restored batch").into_batch();
+        assert_eq!(batch.sheets[0].display_label(), colour_label);
+        assert_eq!(batch.sheets[1].display_label(), tool_label);
+        assert_ne!(batch.sheets[0].display_label(), "Sheet 1");
+        assert_ne!(batch.sheets[1].display_label(), "Sheet 2");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_corrupt_queue_is_quarantined_instead_of_blocking_launch() {
         let root = temp_root("corrupt");
         fs::create_dir_all(&root).expect("queue directory");
