@@ -19,5 +19,5 @@ serde = { version = "1", features = ["derive"] }
 serial2 = "0.2"
 flate2 = "1.1"
 eframe = "0.37"
-egui = "0.37"
+egui = "0.38"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
