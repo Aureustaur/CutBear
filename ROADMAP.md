@@ -18,9 +18,9 @@ verified on a physical cutter.
 
 ## Shipped in 0.1.5
 
-- Completed the branding rollout. The README shows both the app icon and
-  primary logo, and a new Branding section documents the SVG sources and
-  derived platform icons.
+- Completed the branding rollout. The README header shows the primary logo,
+  and a new Branding section documents both the app icon and primary logo,
+  the SVG sources, and derived platform icons.
 - Every portable archive carries `cutbear-logo.svg` and
   `cutbear-icon.svg`; Linux, Windows, and macOS packaging all copy both.
 - The 1024 px icon remains the single raster source for the Windows `.ico`,
@@ -55,6 +55,54 @@ verified on a physical cutter.
 - SBOM or signed release artifacts. Build provenance attestations already ship.
 - Multi-instance autosave locking and Windows/macOS recovery testing.
 - Keyboard-first and accessibility checks for send, pause, cancel, and preview.
+
+## Ranked Post-0.1.5 Backlog
+
+This is a product-priority view, not a new release commitment. Ranks are by
+user risk and value, not effort. **Existing** means the item is already tracked
+elsewhere in this roadmap. **New** means it was proposed in the post-0.1.5
+review and was not previously listed. **Existing + new** combines a tracked
+item with a newly proposed extension.
+
+| Rank | Candidate | Status | Why it matters |
+| ---: | :--- | :--- | :--- |
+| 1 | Physical cutter acceptance plus a real-device capture/replay corpus | **Existing + new** | Hardware behavior is still unverified. Recorded HP-GL/GP-GL/DMPL sessions would make force, speed, parking, and score/through regressions testable without a machine. |
+| 2 | Resumable, persistent send queue and job ledger | **Existing + new** | The batch queue is in memory and a mid-job failure loses position. Persistence, path-level resume, and a recent-job ledger avoid re-cutting long or expensive jobs. |
+| 3 | Import boundary hardening plus a real-world compatibility corpus | **Existing + new** | Import is the largest untrusted-input surface. Size/path caps, timeouts, fuzzing, and a corpus of real SVG/PDF/AI/EPS/DXF/PSD files reduce crashes and silently wrong geometry. |
+| 4 | True-shape nesting plus media and roll-utilization tracking | **Existing + new** | Material is the recurring cost. Efficient nesting and remaining-roll tracking prevent waste and jobs that cannot finish on the loaded media. |
+| 5 | Virtual cutter or print-to-CutBear endpoint | **New** | A local CUPS/IPP or watched spool endpoint would remove export/import friction and let existing design apps send jobs directly while staying local-first. |
+| 6 | Native USB discovery, cutter status, and reconnect | **Existing** | Serial, TCP, and CUPS exist, but native USB and state feedback do not. Reconnect and status reduce failed jobs caused by disappearing ports. |
+| 7 | Color-separated and multi-tool production flows | **Existing** | Real multicolor and layered-vinyl work still needs manual splitting. Per-color jobs and tool-change sequencing are needed for production use. |
+| 8 | Camera or scan-assisted print-and-cut | **Existing** | Manual two-mark registration is the remaining print-and-cut friction. This is hardware-gated but closes a complete workflow. |
+| 9 | SVG fidelity beyond path extraction | **Existing + new** | CSS and external fonts are known gaps; `<use>`, patterns, paint servers, and clip-path flattening are additional real-world failures not yet listed. |
+| 10 | Code signing and macOS notarization | **New** | The macOS build is explicitly unsigned and the release workflow has no OS signing/notarization step. Signing improves trust and install completion. SBOM and signed release artifacts are tracked separately. |
+| 11 | Operator accessibility and recovery hardening | **Existing** | Keyboard-first operation matters in a shop, while multi-instance locking and Windows/macOS crash recovery protect against data loss. |
+| 12 | Packaging breadth | **New** | AppImage/Flatpak, Linux ARM64, Windows ARM64, and optional universal macOS builds would reduce installation friction, though they rank below cutter correctness. |
+| 13 | Watch folders, job costing, and barcode recall | **New** | These appear in the product proposal but not the roadmap. They are useful shop features, but should follow the reliability and workflow foundations above. |
+
+The suggested first slice is **rank 1 plus rank 2**: prove the real hardware
+path, then make a failed job resumable without wasting the sheet.
+
+## Machine Support Horizon
+
+Support order is a validation order, not a promise that every model in a family
+works. **Existing** means some profile or protocol support is already present;
+it does not mean the machine has been verified. The current machine-profile
+files describe limits and serial settings, but they do not select a command
+dialect. Generic and professional support therefore needs a per-machine
+protocol field before broad model lists are credible.
+
+| Support order | Machine family | Status | What is needed | Why it matters |
+| ---: | :--- | :--- | :--- | :--- |
+| 1 | Roland CAMM-1 and GX series, starting with the existing CM-24/GX-24 profiles | **Existing** | Record real CM-24/GX-24 streams and validate force, speed, parking, score/through, and serial versus USB behavior; then add nearby Roland models from captures. | This is the highest-confidence route: the profile and HP-GL path already exist. It proves the core before CutBear makes broader machine claims. |
+| 2 | SignWarehouse and Vinyl Express machines, including Graphtec-derived models | **New** | Add profile IDs, GP-GL/CAMM-GL dialect selection, serial/USB settings, and real captures before labeling a model supported. | These are common prosumer and production machines and are likely closest to the existing protocol work. One validated profile can cover several rebadged models. |
+| 3 | Generic Chinese and Amazon.com cutters, such as Vevor, USCutter, and no-name bundles | **New** | Add a per-profile command dialect, initialization and tool-select sequence, units and origin, baud/flow settings, USB-serial discovery, a capture wizard, and a known-good profile list. | This is the largest and least standardized group. A capture-guided generic HP-GL/GP-GL path is more honest than claiming a long list of unsupported model names. |
+| 4 | Other professional cutters, including Graphtec CE/FC, Mimaki CG, and Summa | **New / partial** | Add capture-led profiles for GP-GL and HP-GL variants, tool or pen stations, force/speed limits, and status/reconnect behavior. | These are high-value production machines, but each family needs real captures and hardware validation. Roland behavior cannot be assumed to transfer. |
+| 5 | Cricut Explore, Maker, Joy, and Venture | **Conditional / new** | Establish legal and technical feasibility first, then support only a documented or authorized protocol; do not bypass Design Space, cloud services, or DRM. | Cricut is a closed, cloud-linked ecosystem, not a generic HP-GL plotter. It should not be listed as supported until a lawful, documented path exists. |
+
+Machine support should remain capture-led: do not label a model supported until its
+real command stream, force/speed behavior, and park/stop behavior have been
+verified on that machine or an identical unit.
 
 ## Already Shipped
 
