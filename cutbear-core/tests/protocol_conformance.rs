@@ -30,6 +30,7 @@ fn half_scale_profile() -> CutterProfile {
             ..CAMM1_CM24.limits
         },
         serial: CAMM1_CM24.serial,
+        protocol: Protocol::Hpgl,
         setup_note: "",
     }
 }

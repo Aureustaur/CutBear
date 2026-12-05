@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::protocols::Protocol;
 use crate::serial::{CM24_SERIAL_CONFIG, SerialConfig};
 
 /// Cutting limits shared by built-in and custom machines.
@@ -59,6 +60,8 @@ pub struct CutterProfile {
     pub limits: CutterLimits,
     /// Serial connection settings for this machine.
     pub serial: SerialConfig,
+    /// Command dialect this machine accepts.
+    pub protocol: Protocol,
     /// Optional setup step the operator must perform on the cutter.
     pub setup_note: &'static str,
 }
@@ -124,6 +127,10 @@ pub struct CustomCutter {
     pub limits: CutterLimits,
     /// Serial connection settings for this machine.
     pub serial: SerialConfig,
+    /// Command dialect this machine accepts. A saved setting without the key
+    /// keeps the HP-GL output this build sent before the field existed.
+    #[serde(default, deserialize_with = "deserialize_protocol_lenient")]
+    pub protocol: Protocol,
 }
 
 impl Default for CustomCutter {
@@ -131,6 +138,7 @@ impl Default for CustomCutter {
         Self {
             limits: CutterLimits::default(),
             serial: CM24_SERIAL_CONFIG,
+            protocol: Protocol::Hpgl,
         }
     }
 }
@@ -216,9 +224,20 @@ impl CustomCutter {
             display_name: CUSTOM_CUTTER_DISPLAY_NAME,
             limits: custom.limits,
             serial: custom.serial,
+            protocol: custom.protocol,
             setup_note: CUSTOM_CUTTER_SETUP_NOTE,
         }
     }
+}
+
+/// Reads a protocol key and keeps the previous HP-GL behavior when a saved
+/// setting carries a value this build does not know. Failing the whole struct
+/// would discard the machine's limits, serial settings, and force and speed.
+fn deserialize_protocol_lenient<'de, D>(deserializer: D) -> Result<Protocol, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Protocol::deserialize(deserializer).unwrap_or_default())
 }
 
 fn finite_dimension(value: f32, fallback: f32) -> f32 {
@@ -248,6 +267,7 @@ pub const CAMM1_CM12: CutterProfile = CutterProfile {
         default_speed_mm_s: 100,
     },
     serial: CM24_SERIAL_CONFIG,
+    protocol: Protocol::Hpgl,
     setup_note: "",
 };
 
@@ -270,6 +290,7 @@ pub const CAMM1_CM24: CutterProfile = CutterProfile {
         default_speed_mm_s: 100,
     },
     serial: CM24_SERIAL_CONFIG,
+    protocol: Protocol::Hpgl,
     setup_note: "",
 };
 
@@ -293,6 +314,7 @@ pub const CAMM1_GX24: CutterProfile = CutterProfile {
         default_speed_mm_s: 100,
     },
     serial: CM24_SERIAL_CONFIG,
+    protocol: Protocol::Hpgl,
     setup_note: "Set !FS CMD to ON in GX-24 soft mode (hold Left, Right, and MENU while powering on) so software force settings take effect.",
 };
 
@@ -417,6 +439,7 @@ mod tests {
             assert!(profile.default_force_gf <= profile.max_force_gf);
             assert!(profile.default_speed_mm_s <= profile.max_speed_mm_s);
             assert!(profile.serial.baud_rate > 0);
+            assert_eq!(profile.protocol, Protocol::Hpgl);
         }
     }
 
@@ -452,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_cutter_builds_a_camm_gl_profile() {
+    fn custom_cutter_builds_a_camm_gl_profile_with_its_declared_dialect() {
         let custom = CustomCutter {
             limits: CutterLimits {
                 units_per_mm: 20,
@@ -468,16 +491,33 @@ mod tests {
                 baud_rate: 19_200,
                 ..CM24_SERIAL_CONFIG
             },
+            protocol: Protocol::Gpgl,
         };
 
         let profile = custom.profile();
 
         assert_eq!(profile.id, CUSTOM_CUTTER_ID);
+        assert_eq!(profile.protocol, Protocol::Gpgl);
         assert_eq!(profile.units_per_mm, 20);
         assert_eq!(profile.max_media_width_mm, 610.0);
         assert_eq!(profile.max_media_length_mm, 1_500.0);
         assert_eq!(profile.default_settings(), CutterSettings::new(120, 250));
         assert_eq!(profile.serial.baud_rate, 19_200);
+    }
+
+    #[test]
+    fn an_unknown_saved_dialect_keeps_the_previous_hpgl_output() {
+        use serde::de::IntoDeserializer;
+
+        fn lenient(key: &str) -> Protocol {
+            deserialize_protocol_lenient::<
+                serde::de::value::StrDeserializer<'_, serde::de::value::Error>,
+            >(key.into_deserializer())
+            .expect("the lenient reader keeps the other settings")
+        }
+
+        assert_eq!(lenient("gpgl"), Protocol::Gpgl);
+        assert_eq!(lenient("not-a-dialect"), Protocol::Hpgl);
     }
 
     #[test]
@@ -548,6 +588,19 @@ mod tests {
         assert_eq!(selection.profile().id, CAMM1_CM12.id);
         selection.select_custom();
         assert_eq!(selection.profile().max_media_width_mm, 320.0);
+    }
+
+    #[test]
+    fn a_declared_dialect_survives_a_cutter_switch() {
+        let mut selection = CutterSelection::default();
+        selection.select_custom();
+        selection.custom_mut().protocol = Protocol::Dmpl;
+
+        selection.select_built_in(CAMM1_GX24);
+        assert_eq!(selection.profile().protocol, Protocol::Hpgl);
+
+        selection.select_custom();
+        assert_eq!(selection.profile().protocol, Protocol::Dmpl);
     }
 
     #[test]

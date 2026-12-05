@@ -6,7 +6,10 @@
 
 use std::fmt;
 
-use crate::encode::encode_job;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::encode::encode_job_chunks;
 use crate::model::{CutJob, Point};
 use crate::profile::CutterProfile;
 
@@ -32,6 +35,28 @@ impl Protocol {
         }
     }
 
+    /// Compact label for a menu or a one-line readout.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Hpgl => "HP-GL",
+            Self::Gpgl => "GP-GL",
+            Self::Dmpl => "DMPL",
+        }
+    }
+
+    /// Whether the dialect transmits a cutting force.
+    ///
+    /// GP-GL sends a speed level only and DMPL sends neither tool setting,
+    /// so the setup panel warns when the force control has no effect.
+    pub const fn sends_force(self) -> bool {
+        matches!(self, Self::Hpgl)
+    }
+
+    /// Whether the dialect transmits a cutting speed.
+    pub const fn sends_speed(self) -> bool {
+        matches!(self, Self::Hpgl | Self::Gpgl)
+    }
+
     /// Stable key used by the CLI and saved settings.
     pub const fn key(self) -> &'static str {
         match self {
@@ -49,6 +74,20 @@ impl Protocol {
             "dmpl" | "dm/pl" => Some(Self::Dmpl),
             _ => None,
         }
+    }
+}
+
+impl Serialize for Protocol {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
+impl<'de> Deserialize<'de> for Protocol {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let key = String::deserialize(deserializer)?;
+        Self::from_key(&key)
+            .ok_or_else(|| D::Error::custom(format!("unknown command dialect '{key}'")))
     }
 }
 
@@ -81,20 +120,31 @@ pub fn encode_protocol(
     profile: &CutterProfile,
     job: &CutJob,
 ) -> Result<String, ProtocolError> {
+    Ok(encode_protocol_chunks(protocol, profile, job)?.concat())
+}
+
+/// Encodes one job as a header chunk followed by one chunk per path.
+///
+/// Concatenating the result is byte-for-byte identical to
+/// [`encode_protocol`]. The split lets a cancellable sender stop before the
+/// next path in every dialect, not only HP-GL.
+pub fn encode_protocol_chunks(
+    protocol: Protocol,
+    profile: &CutterProfile,
+    job: &CutJob,
+) -> Result<Vec<String>, ProtocolError> {
     if job.polylines.is_empty() {
         return Err(ProtocolError::EmptyJob);
     }
     match protocol {
-        Protocol::Hpgl => {
-            encode_job(profile, job).map_err(|error| ProtocolError::Encode(error.to_string()))
-        }
-        Protocol::Gpgl => encode_gpgl(profile, job),
-        Protocol::Dmpl => encode_dmpl(job),
+        Protocol::Hpgl => encode_job_chunks(profile, job)
+            .map_err(|error| ProtocolError::Encode(error.to_string())),
+        Protocol::Gpgl => encode_gpgl_chunks(profile, job),
+        Protocol::Dmpl => encode_dmpl_chunks(job),
     }
 }
 
-fn encode_gpgl(profile: &CutterProfile, job: &CutJob) -> Result<String, ProtocolError> {
-    let mut out = String::new();
+fn encode_gpgl_chunks(profile: &CutterProfile, job: &CutJob) -> Result<Vec<String>, ProtocolError> {
     let speed_level = if profile.max_speed_mm_s == 0 {
         1
     } else {
@@ -102,7 +152,7 @@ fn encode_gpgl(profile: &CutterProfile, job: &CutJob) -> Result<String, Protocol
             .round()
             .clamp(1.0, 10.0) as u32
     };
-    out.push_str(&format!("!{speed_level}\x03"));
+    let mut chunks = vec![format!("!{speed_level}\x03")];
     let mut max_y = 0.0f32;
     for _ in 0..job.passes.max(1) {
         for polyline in &job.polylines {
@@ -110,46 +160,55 @@ fn encode_gpgl(profile: &CutterProfile, job: &CutJob) -> Result<String, Protocol
                 continue;
             };
             let (first_down, first_right) = gpgl_point(first)?;
-            out.push_str(&format!("M{first_down},{first_right}\x03"));
+            let mut chunk = format!("M{first_down},{first_right}\x03");
             for point in &polyline.points[1..] {
                 let (down, right) = gpgl_point(*point)?;
-                out.push_str(&format!("D{down},{right}\x03"));
+                chunk.push_str(&format!("D{down},{right}\x03"));
                 max_y = max_y.max(point.y);
             }
             if polyline.closed {
-                out.push_str(&format!("D{first_down},{first_right}\x03"));
+                chunk.push_str(&format!("D{first_down},{first_right}\x03"));
             }
+            chunks.push(chunk);
         }
     }
     let park_y = ((max_y + 10.0) * 10.0).round();
-    out.push_str(&format!("M{park_y},0\x03"));
-    Ok(out)
+    let park = format!("M{park_y},0\x03");
+    match chunks.last_mut() {
+        Some(last) => last.push_str(&park),
+        None => chunks.push(park),
+    }
+    Ok(chunks)
 }
 
 fn gpgl_point(point: Point) -> Result<(i32, i32), ProtocolError> {
     Ok((scaled(point.y, 10.0)?, scaled(point.x, 10.0)?))
 }
 
-fn encode_dmpl(job: &CutJob) -> Result<String, ProtocolError> {
-    let mut out = String::from(";:HAL0EC1P0,");
+fn encode_dmpl_chunks(job: &CutJob) -> Result<Vec<String>, ProtocolError> {
+    let mut chunks = vec![String::from(";:HAL0EC1P0,")];
     for _ in 0..job.passes.max(1) {
         for polyline in &job.polylines {
             let Some(first) = polyline.points.first().copied() else {
                 continue;
             };
             let (x, y) = dmpl_point(first)?;
-            out.push_str(&format!("U{x},{y},"));
+            let mut chunk = format!("U{x},{y},");
             for point in &polyline.points[1..] {
                 let (x, y) = dmpl_point(*point)?;
-                out.push_str(&format!("D{x},{y},"));
+                chunk.push_str(&format!("D{x},{y},"));
             }
             if polyline.closed {
-                out.push_str(&format!("D{x},{y},"));
+                chunk.push_str(&format!("D{x},{y},"));
             }
+            chunks.push(chunk);
         }
     }
-    out.push_str("P0,U0,0,Z ");
-    Ok(out)
+    match chunks.last_mut() {
+        Some(last) => last.push_str("P0,U0,0,Z "),
+        None => chunks.push(String::from("P0,U0,0,Z ")),
+    }
+    Ok(chunks)
 }
 
 fn dmpl_point(point: Point) -> Result<(i32, i32), ProtocolError> {
@@ -232,5 +291,59 @@ mod tests {
         assert_eq!(Protocol::from_key("GPGL"), Some(Protocol::Gpgl));
         assert_eq!(Protocol::from_key("dmpl"), Some(Protocol::Dmpl));
         assert_eq!(Protocol::from_key("unknown"), None);
+    }
+
+    #[test]
+    fn a_saved_dialect_deserializes_from_its_key_and_alias() {
+        use serde::de::IntoDeserializer;
+
+        fn parse(key: &str) -> Result<Protocol, serde::de::value::Error> {
+            Protocol::deserialize(key.into_deserializer())
+        }
+
+        assert_eq!(parse("gpgl").unwrap(), Protocol::Gpgl);
+        assert_eq!(parse("GP-GL").unwrap(), Protocol::Gpgl);
+        assert_eq!(parse("camm-gl").unwrap(), Protocol::Hpgl);
+        assert!(parse("unknown").is_err());
+    }
+
+    #[test]
+    fn tool_settings_are_transmitted_only_by_the_dialects_that_support_them() {
+        assert!(Protocol::Hpgl.sends_force());
+        assert!(Protocol::Hpgl.sends_speed());
+        assert!(!Protocol::Gpgl.sends_force());
+        assert!(Protocol::Gpgl.sends_speed());
+        assert!(!Protocol::Dmpl.sends_force());
+        assert!(!Protocol::Dmpl.sends_speed());
+    }
+
+    #[test]
+    fn every_dialect_chunks_into_a_header_and_one_chunk_per_path() {
+        for protocol in [Protocol::Hpgl, Protocol::Gpgl, Protocol::Dmpl] {
+            let chunks = encode_protocol_chunks(protocol, &CAMM1_CM24, &job()).unwrap();
+
+            assert_eq!(chunks.len(), 2, "{protocol:?} header and one path");
+            assert_eq!(
+                chunks.concat(),
+                encode_protocol(protocol, &CAMM1_CM24, &job()).unwrap(),
+                "{protocol:?} chunks keep the single stream exact"
+            );
+        }
+    }
+
+    #[test]
+    fn every_dialect_chunks_each_pass() {
+        let mut cut = job();
+        cut.passes = 2;
+
+        for protocol in [Protocol::Hpgl, Protocol::Gpgl, Protocol::Dmpl] {
+            let chunks = encode_protocol_chunks(protocol, &CAMM1_CM24, &cut).unwrap();
+
+            assert_eq!(chunks.len(), 3, "{protocol:?} header and two passes");
+            assert_eq!(
+                chunks.concat(),
+                encode_protocol(protocol, &CAMM1_CM24, &cut).unwrap()
+            );
+        }
     }
 }

@@ -143,6 +143,7 @@ impl MachineProfile {
         CustomCutter {
             limits: self.limits,
             serial: self.serial,
+            protocol: crate::protocols::Protocol::Hpgl,
         }
     }
 }
