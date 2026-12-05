@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use cutbear_core::{
     CutJob, CutterProfile, Point, Polyline, Protocol, encode_protocol, load_dxf, load_eps, load_pdf,
+    load_machine_profiles, machines_directory,
 };
-use cutbear_plotter::{SerialTransport, cut_layers, spawn_job};
-use cutbear_ui::{
-    CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, format_dimension, show_cutbear_panel,
-};
+use cutbear_plotter::{SerialTransport, cut_layers, spawn_flow, spawn_job};
+use cutbear_ui::{CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, show_cutbear_panel};
+
 use editor_core::{
     Affine2D, CanvasDoc, LayerKind, load_image_file, load_psd_file, load_rpsd_file, open_svg_file,
     place_image_layer_from_file,
@@ -75,6 +75,11 @@ impl CutBearApp {
 
         let mut cut = CutBearState::default();
         cut.host_is_photobear = false;
+        if let Some(directory) = machines_directory() {
+            let (machines, warnings) = load_machine_profiles(&directory);
+            let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+            cut.set_machines(machines, warning);
+        }
         let mut app = Self {
             doc: None,
             doc_path: None,
@@ -154,10 +159,11 @@ impl CutBearApp {
             || !(1.0..=MAX_VINYL_WIDTH_MM.min(MAX_NEW_PROJECT_MM)).contains(&width_mm)
             || !(1.0..=MAX_NEW_PROJECT_MM).contains(&height_mm)
         {
+            let units = self.new_project.units;
             self.new_project.error = Some(format!(
-                "Use a width from 1 to {:.0} mm and a height from 1 to {:.0} mm",
-                MAX_VINYL_WIDTH_MM.min(MAX_NEW_PROJECT_MM),
-                MAX_NEW_PROJECT_MM
+                "Use a width from 1 to {} and a height from 1 to {}",
+                units.format_length(MAX_VINYL_WIDTH_MM.min(MAX_NEW_PROJECT_MM)),
+                units.format_length(MAX_NEW_PROJECT_MM)
             ));
             return;
         }
@@ -173,7 +179,11 @@ impl CutBearApp {
         self.cut.host_is_photobear = false;
         self.new_project.open = false;
         self.new_project.error = None;
-        self.status = Some(format!("Created {name}: {width_mm:.0} x {height_mm:.0} mm"));
+        let units = self.new_project.units;
+        self.status = Some(format!(
+            "Created {name}: {}",
+            units.format_pair(width_mm, height_mm)
+        ));
     }
 
     fn show_new_project_dialog(&mut self, ctx: &egui::Context) {
@@ -196,18 +206,29 @@ impl CutBearApp {
                 ui.text_edit_singleline(&mut dialog.name);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    let max_width = dialog
+                        .units
+                        .from_mm(MAX_VINYL_WIDTH_MM.min(MAX_NEW_PROJECT_MM));
+                    let max_height = dialog.units.from_mm(MAX_NEW_PROJECT_MM);
+                    let speed = if dialog.units == CutUnits::Inches {
+                        0.1
+                    } else {
+                        1.0
+                    };
                     ui.label("Width");
                     ui.add(
                         egui::DragValue::new(&mut dialog.width)
-                            .range(1.0..=MAX_VINYL_WIDTH_MM)
-                            .speed(1.0)
+                            .range(dialog.units.from_mm(1.0)..=max_width)
+                            .speed(speed)
+                            .max_decimals(if dialog.units == CutUnits::Inches { 3 } else { 1 })
                             .suffix(dialog.units.suffix()),
                     );
                     ui.label("x");
                     ui.add(
                         egui::DragValue::new(&mut dialog.height)
-                            .range(1.0..=MAX_NEW_PROJECT_MM)
-                            .speed(1.0)
+                            .range(dialog.units.from_mm(1.0)..=max_height)
+                            .speed(speed)
+                            .max_decimals(if dialog.units == CutUnits::Inches { 3 } else { 1 })
                             .suffix(dialog.units.suffix()),
                     );
                 });
@@ -233,7 +254,7 @@ impl CutBearApp {
                 }
                 ui.label(
                     RichText::new(
-                        "Creates a transparent, one-pixel-per-millimetre project. Add SVG, PDF, DXF, EPS, or image artwork from the header.",
+                        "Creates a transparent project at 25.4 dpi. Add SVG, PDF, DXF, or image artwork from the header.",
                     )
                     .small()
                     .color(TEXT_MUTED),
@@ -347,6 +368,34 @@ impl CutBearApp {
         }
     }
 
+    fn start_cut_flow(&mut self, port: PathBuf, profile: CutterProfile, jobs: Vec<CutJob>) {
+        if self.cut.is_running() {
+            self.status = Some("A cut is already running".to_string());
+            return;
+        }
+        let port_label = port.display().to_string();
+        let transport = match SerialTransport::open(&port, profile.serial) {
+            Ok(transport) => transport,
+            Err(error) => {
+                let message = format!("Could not open {port_label}: {error}");
+                self.cut.set_error(&message);
+                self.status = Some(message);
+                return;
+            }
+        };
+        match spawn_flow(profile, jobs, transport) {
+            Ok(handle) => {
+                self.cut.set_job(handle);
+                self.status = Some(format!("Sending score and cut to {port_label}"));
+            }
+            Err(error) => {
+                let message = format!("Could not start cut: {error}");
+                self.cut.set_error(&message);
+                self.status = Some(message);
+            }
+        }
+    }
+
     fn export_selected_job(&mut self) {
         let Some(job) = self.cut.selected_job().cloned() else {
             self.status = Some("There is no cut job to export".to_string());
@@ -387,6 +436,13 @@ impl CutBearApp {
             CutBearAction::None | CutBearAction::OpenInCutBear => {}
             CutBearAction::Send { port, profile, job } => {
                 self.start_cut_job(port, profile, job);
+            }
+            CutBearAction::SendFlow {
+                port,
+                profile,
+                jobs,
+            } => {
+                self.start_cut_flow(port, profile, jobs);
             }
             CutBearAction::Cancel => self.cut.cancel(),
             CutBearAction::CancelBatch => self.cut.cancel_batch(),
@@ -440,7 +496,12 @@ impl CutBearApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(status) = &self.status {
-                    ui.label(RichText::new(status).small().color(TEXT_MUTED));
+                    ui.label(
+                        RichText::new(status_summary(status))
+                            .small()
+                            .color(TEXT_MUTED),
+                    )
+                    .on_hover_text(status);
                 }
             });
         });
@@ -606,6 +667,18 @@ impl eframe::App for CutBearApp {
         }
         self.show_new_project_dialog(&ctx);
     }
+}
+
+/// Shortens a long status for the header. The full message stays on hover,
+/// and a bounded label cannot run left over the project name.
+fn status_summary(status: &str) -> String {
+    const MAX_CHARS: usize = 72;
+    if status.chars().count() <= MAX_CHARS {
+        return status.to_string();
+    }
+    let mut summary: String = status.chars().take(MAX_CHARS - 1).collect();
+    summary.push('…');
+    summary
 }
 
 /// Adds the visible vector layers of `path` to `target`, fitted and centred on the project.
@@ -825,11 +898,9 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
         pos2(sheet_rect.min.x, sheet_rect.max.y + 6.0),
         Align2::LEFT_TOP,
         format!(
-            "Vinyl {} x {}  -  cut area {} x {}",
-            format_dimension(sheet_width, units),
-            format_dimension(sheet_height, units),
-            format_dimension(cut.layout.media_width_mm, units),
-            format_dimension(cut.layout.media_height_mm, units)
+            "Vinyl {}  -  cut area {}",
+            units.format_pair(sheet_width, sheet_height),
+            units.format_pair(cut.layout.media_width_mm, cut.layout.media_height_mm)
         ),
         FontId::proportional(12.0),
         TEXT_MUTED,
@@ -951,10 +1022,22 @@ mod tests {
         assert_eq!(doc.dpi, 25.4);
         assert_eq!(app.doc_path, None);
         assert_eq!(app.doc_sequence, 1);
-        assert_eq!(app.status.as_deref(), Some("Created Sticker: 254 x 508 mm"));
+        assert_eq!(app.status.as_deref(), Some("Created Sticker: 10 x 20 in"));
         assert!(!app.new_project.open);
         assert_eq!(app.new_project.error, None);
         assert!(!app.cut.host_is_photobear);
+    }
+
+    #[test]
+    fn a_long_status_is_shortened_for_the_header() {
+        assert_eq!(status_summary("Traced ohgeeze.jpg"), "Traced ohgeeze.jpg");
+
+        let long = "Traced /home/aureus/Nextcloud/Vinyl/ohgeeze.jpg into 114 contour(s), 114 path(s) at 128 on Dark pixels";
+        let summary = status_summary(long);
+
+        assert_eq!(summary.chars().count(), 72);
+        assert!(summary.ends_with('…'));
+        assert!(long.starts_with(summary.trim_end_matches('…')));
     }
 
     #[test]

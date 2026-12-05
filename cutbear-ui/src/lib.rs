@@ -3,20 +3,21 @@
 
 mod theme;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use cutbear_core::{
-    Bounds, CUSTOM_CUTTER_ID, CUTTER_PROFILES, CustomCutter, CutJob, CutterProfile,
-    CutterSelection, CutterSettings, MATERIAL_PRESETS, MaterialPreset, PlotterError, Point,
-    Polyline, PreflightOptions, PreflightReport, ProductionSettings, SerialFlowControl,
-    SerialParity, Severity, apply_production, cutter_profile, inspect, material, polyline_length,
+    Bounds, CUSTOM_CUTTER_ID, CUTTER_PROFILES, Calibration as CutBearCalibration, CustomCutter,
+    CutJob, CutterProfile, CutterSelection, CutterSettings, MATERIAL_PRESETS, MachineProfile,
+    MaterialPreset, PlotterError, Point, Polyline, PreflightOptions, PreflightReport,
+    PrintCutCorrection, ProductionSettings, SerialFlowControl, SerialParity, Severity,
+    apply_production, cutter_profile, inspect, material, polyline_length,
 };
 use cutbear_plotter::{
-    CutLayerInfo, CutLayout, CutPlan, JobEvent, JobHandle, JobProgress, RasterTraceMode,
-    RasterTraceSettings, TiledCutPlan, available_ports, build_cut_plan, build_raster_cut_plan,
-    build_selection_cut_plan, cut_layers, tile_cut_plan,
+    CutFlow, CutLayerInfo, CutLayout, CutPlan, JobEvent, JobHandle, JobProgress, LayerRole,
+    RasterTraceMode, RasterTraceSettings, TiledCutPlan, available_ports, build_cut_flow,
+    build_cut_plan, build_raster_cut_plan, build_selection_cut_plan, cut_layers, tile_cut_plan,
 };
 use editor_core::{CanvasDoc, ColorRgba8, Layer, LayerId};
 use egui::{Color32, CornerRadius, RichText, Sense, Stroke, vec2};
@@ -24,70 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::{CS6_BORDER, CS6_TEXT, CS6_TEXT_MUTED, CS6_WELL_BG};
 
-/// Display units for CutBear's linear size fields. Values are always stored
-/// internally in millimetres; this only changes how they are shown and parsed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CutUnits {
-    /// Millimetres.
-    #[default]
-    Millimeters,
-    /// Inches.
-    Inches,
-}
-
-impl CutUnits {
-    /// Millimetres in one inch.
-    pub const MM_PER_INCH: f32 = 25.4;
-
-    /// Stable key used in the settings file.
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::Millimeters => "millimeters",
-            Self::Inches => "inches",
-        }
-    }
-
-    /// Short label for the unit selector.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Millimeters => "mm",
-            Self::Inches => "in",
-        }
-    }
-
-    /// Unit suffix shown after a value.
-    pub const fn suffix(self) -> &'static str {
-        match self {
-            Self::Millimeters => "mm",
-            Self::Inches => "in",
-        }
-    }
-
-    /// Reads a saved or typed unit key.
-    pub fn from_key(key: &str) -> Option<Self> {
-        match key.trim().to_ascii_lowercase().as_str() {
-            "mm" | "millimeter" | "millimeters" | "metric" => Some(Self::Millimeters),
-            "in" | "inch" | "inches" | "imperial" => Some(Self::Inches),
-            _ => None,
-        }
-    }
-
-    /// Converts a displayed value into millimetres.
-    pub fn to_mm(self, value: f32) -> f32 {
-        match self {
-            Self::Millimeters => value,
-            Self::Inches => value * Self::MM_PER_INCH,
-        }
-    }
-
-    /// Converts millimetres into the displayed value.
-    pub fn from_mm(self, millimetres: f32) -> f32 {
-        match self {
-            Self::Millimeters => millimetres,
-            Self::Inches => millimetres / Self::MM_PER_INCH,
-        }
-    }
-}
+pub use cutbear_core::CutUnits;
 
 /// Largest physical vinyl width accepted by the CutBear controls, in millimetres.
 pub const MAX_VINYL_WIDTH_MM: f32 = 2_000.0;
@@ -147,6 +85,7 @@ impl CutJobPreset {
         self.layout.tile_overlap_mm =
             finite_dimension(self.layout.tile_overlap_mm, fallback.tile_overlap_mm)
                 .clamp(0.0, 100.0);
+        self.layout.calibration = self.layout.calibration.sanitized();
         self.vinyl_width_mm =
             finite_dimension(self.vinyl_width_mm, 584.0).clamp(1.0, MAX_VINYL_WIDTH_MM);
         self.vinyl_length_mm =
@@ -169,6 +108,16 @@ pub enum CutBearAction {
         profile: CutterProfile,
         /// Validated job in millimetres.
         job: CutJob,
+    },
+    /// Open the port and send a score job first, then the outline, on one
+    /// transport so a mixed sign stays on the same loaded media.
+    SendFlow {
+        /// Native serial port path.
+        port: PathBuf,
+        /// Cutter model and its serial settings.
+        profile: CutterProfile,
+        /// Jobs in send order: score first, then cut through.
+        jobs: Vec<CutJob>,
     },
     /// Stop after the path currently being written.
     Cancel,
@@ -394,8 +343,28 @@ pub struct CutBearState {
     pub trace: RasterTraceSettings,
     /// Whether a raster trace is clipped to the current selection.
     pub trace_inside_selection: bool,
-    /// Layers the operator unchecked. Empty means every visible editable path.
-    excluded_layers: HashSet<LayerId>,
+    /// Per-layer cut roles. A layer without an entry is cut through.
+    layer_roles: HashMap<LayerId, LayerRole>,
+    /// Force and speed for fold lines scored before the outline.
+    pub score_settings: CutterSettings,
+    /// Machines loaded from the machines directory, in file order.
+    machines: Vec<MachineProfile>,
+    /// Index of the loaded machine that is active, if one is.
+    pub active_machine: Option<usize>,
+    /// Why a machine profile file could not be used.
+    pub machines_warning: Option<String>,
+    /// Manual print-and-cut correction from two measured marks.
+    pub print_cut: PrintCutCorrection,
+    /// Whether the next job is aligned to a printed sheet.
+    pub print_cut_enabled: bool,
+    /// Why the print-and-cut correction could not be solved.
+    pub print_cut_error: Option<String>,
+    /// Registration cross arm, in millimetres.
+    pub mark_mm: f32,
+    /// Distance from the artwork corner to a mark centre, in millimetres.
+    pub mark_inset_mm: f32,
+    /// Measured mark positions on the loaded sheet, in millimetres.
+    pub measured_marks: [[f32; 2]; 2],
     /// Current preview, rebuilt when the document or settings change.
     pub preview: Option<CutPlan>,
     /// Tiled sheets when the artwork is larger than the media.
@@ -451,7 +420,17 @@ impl Default for CutBearState {
             source: CutSourceMode::SelectedArtwork,
             trace: RasterTraceSettings::default(),
             trace_inside_selection: true,
-            excluded_layers: HashSet::new(),
+            layer_roles: HashMap::new(),
+            score_settings: CutterSettings::new(30, 60),
+            machines: Vec::new(),
+            active_machine: None,
+            machines_warning: None,
+            print_cut: PrintCutCorrection::identity(),
+            print_cut_enabled: false,
+            print_cut_error: None,
+            mark_mm: cutbear_core::DEFAULT_MARK_MM,
+            mark_inset_mm: cutbear_core::DEFAULT_MARK_INSET_MM,
+            measured_marks: [[0.0; 2]; 2],
             preview: None,
             tiling: None,
             sheet_index: 0,
@@ -488,6 +467,49 @@ impl CutBearState {
     /// Whether the custom cutter is selected.
     pub fn is_custom(&self) -> bool {
         self.selection.is_custom()
+    }
+
+    /// Machines loaded from the machines directory.
+    pub fn machines(&self) -> &[MachineProfile] {
+        &self.machines
+    }
+
+    /// Replaces the loaded machines, keeping the active one when it is still
+    /// installed. A directory problem is shown in Setup.
+    pub fn set_machines(&mut self, machines: Vec<MachineProfile>, warning: Option<String>) {
+        self.active_machine = self
+            .active_machine
+            .filter(|index| *index < machines.len());
+        self.machines = machines;
+        self.machines_warning = warning;
+    }
+
+    /// Name of the active machine, or the built-in or custom cutter.
+    pub fn machine_name(&self) -> &str {
+        match self.machine() {
+            Some(machine) => machine.name.as_str(),
+            None => self.selection.display_name(),
+        }
+    }
+
+    fn machine(&self) -> Option<&MachineProfile> {
+        self.active_machine
+            .and_then(|index| self.machines.get(index))
+    }
+
+    /// Selects an installed machine and applies its limits, serial settings,
+    /// and default force and speed.
+    pub fn select_machine(&mut self, index: usize) -> bool {
+        let Some(machine) = self.machines.get(index).cloned() else {
+            return false;
+        };
+        self.selection.select_custom();
+        self.selection.set_custom(machine.cutter());
+        self.active_machine = Some(index);
+        self.settings = self.profile().default_settings();
+        self.clamp_layout_to_profile();
+        self.preview_dirty = true;
+        true
     }
 
     /// Saved repeat-job layouts, newest first.
@@ -567,7 +589,13 @@ impl CutBearState {
         let Some(preset) = self.saved_jobs.get(index).cloned() else {
             return false;
         };
-        if preset.profile_id == CUSTOM_CUTTER_ID {
+        if let Some(index) = self
+            .machines
+            .iter()
+            .position(|machine| machine.id == preset.profile_id)
+        {
+            self.select_machine(index);
+        } else if preset.profile_id == CUSTOM_CUTTER_ID {
             if !self.is_custom() {
                 self.select_custom();
             }
@@ -637,6 +665,7 @@ impl CutBearState {
             return;
         }
         self.selection.select_built_in(profile);
+        self.active_machine = None;
         self.settings = self.profile().default_settings();
         self.clamp_layout_to_profile();
         self.preview_dirty = true;
@@ -645,6 +674,7 @@ impl CutBearState {
     /// Selects the editable custom cutter and applies its defaults.
     pub fn select_custom(&mut self) {
         self.selection.select_custom();
+        self.active_machine = None;
         self.settings = self.profile().default_settings();
         self.clamp_layout_to_profile();
         self.preview_dirty = true;
@@ -997,7 +1027,7 @@ impl CutBearState {
         }
         if self.last_doc != Some(tab_id) {
             self.last_doc = Some(tab_id);
-            self.excluded_layers.clear();
+            self.layer_roles.clear();
             let profile = self.profile();
             self.layout = CutLayout::for_document(doc, profile);
             let doc_width_mm = doc.width as f32 * 25.4 / doc.dpi.max(0.001);
@@ -1050,21 +1080,135 @@ impl CutBearState {
         cut_layers(doc)
             .into_iter()
             .filter(|layer| {
-                layer.visible && layer.cuttable && !self.excluded_layers.contains(&layer.id)
+                layer.visible && layer.cuttable && self.layer_role(layer.id) == LayerRole::Through
             })
             .map(|layer| layer.id)
             .collect()
+    }
+
+    fn layer_role(&self, id: LayerId) -> LayerRole {
+        self.layer_roles.get(&id).copied().unwrap_or_default()
+    }
+
+    fn set_layer_role(&mut self, id: LayerId, role: LayerRole) {
+        if role == LayerRole::Through {
+            self.layer_roles.remove(&id);
+        } else {
+            self.layer_roles.insert(id, role);
+        }
+        self.preview_dirty = true;
+    }
+
+    /// Keeps a layer visible for editing but excludes it from the cut preview
+    /// and job. Use this for a raster source after it has been traced.
+    pub fn ignore_layer(&mut self, id: LayerId) {
+        self.set_layer_role(id, LayerRole::Ignore);
+    }
+
+    /// Builds the outline and score jobs for the current roles. Print-and-cut
+    /// alignment moves both jobs onto the printed sheet, then production
+    /// applies to the outline only: blade compensation, overcut, and the
+    /// weeding box belong to the through cut, not to a dragged score line.
+    fn build_flow_for_layout(
+        &mut self,
+        doc: &CanvasDoc,
+        layout: CutLayout,
+    ) -> Result<CutFlow, PlotterError> {
+        let mut flow = build_cut_flow(
+            doc,
+            &self.layer_roles,
+            layout,
+            self.settings,
+            self.score_settings,
+        )?;
+        let correction = flow
+            .cut
+            .as_mut()
+            .and_then(|plan| self.apply_print_cut(plan));
+        if let (Some(correction), Some(plan)) = (correction, flow.score.as_mut()) {
+            correction.apply(&mut plan.job.polylines);
+        }
+        if let Some(plan) = flow.cut.as_mut() {
+            self.apply_production_to_plan(plan);
+        }
+        Ok(flow)
+    }
+
+    /// Moves the job onto the printed sheet and records the correction for
+    /// the panel. Marks are derived from the job bounds, so a copied or
+    /// mirrored layout has no single printed pair to measure.
+    fn apply_print_cut(&mut self, plan: &mut CutPlan) -> Option<PrintCutCorrection> {
+        self.print_cut = PrintCutCorrection::identity();
+        self.print_cut_error = None;
+        if !self.print_cut_enabled {
+            return None;
+        }
+        if self.layout.copies_x > 1
+            || self.layout.copies_y > 1
+            || self.layout.mirror_horizontal
+        {
+            self.print_cut_error = Some(
+                "Print and cut aligns one sheet, so use one copy and no mirror".to_string(),
+            );
+            return None;
+        }
+        let bounds = Bounds::from_polylines(&plan.job.polylines)?;
+        let inset = self.mark_inset_mm * (self.layout.scale_percent / 100.0);
+        let artwork_a = Point::new(bounds.min_x + inset, bounds.min_y + inset);
+        let artwork_b = Point::new(bounds.max_x - inset, bounds.min_y + inset);
+        let measured = self.measured_marks;
+        let correction = match PrintCutCorrection::from_marks(
+            artwork_a,
+            artwork_b,
+            Point::new(measured[0][0], measured[0][1]),
+            Point::new(measured[1][0], measured[1][1]),
+        ) {
+            Ok(correction) => correction,
+            Err(error) => {
+                self.print_cut_error = Some(error.to_string());
+                return None;
+            }
+        };
+        correction.apply(&mut plan.job.polylines);
+        self.print_cut = correction;
+        if let Some(bounds) = Bounds::from_polylines(&plan.job.polylines) {
+            plan.width_mm = bounds.width();
+            plan.height_mm = bounds.height();
+        }
+        plan.cut_length_mm = plan.job.polylines.iter().map(polyline_length).sum();
+        Some(correction)
+    }
+
+    /// Whether the job now runs past the loaded media.
+    fn outside_media(&self, plan: &CutPlan) -> bool {
+        plan.job.polylines.iter().any(|polyline| {
+            polyline.points.iter().any(|point| {
+                point.x < -1.0e-4
+                    || point.y < -1.0e-4
+                    || point.x > self.layout.media_width_mm + 1.0e-4
+                    || point.y > self.layout.media_height_mm + 1.0e-4
+            })
+        })
     }
 
     fn refresh_preview(&mut self, doc: &CanvasDoc) {
         let result = self.build_for_layout(doc, self.layout);
         match result {
             Ok(mut plan) => {
+                self.apply_print_cut(&mut plan);
                 self.apply_production_to_plan(&mut plan);
-                self.preview = Some(plan);
-                self.tiling = None;
-                self.sheet_index = 0;
-                self.preview_error = None;
+                if self.print_cut_enabled && self.outside_media(&plan) {
+                    self.preview = None;
+                    self.tiling = None;
+                    self.preview_error = Some(
+                        "The aligned cut would run off the media; check the two marks".to_string(),
+                    );
+                } else {
+                    self.preview = Some(plan);
+                    self.tiling = None;
+                    self.sheet_index = 0;
+                    self.preview_error = None;
+                }
             }
             Err(error)
                 if matches!(&error, PlotterError::DoesNotFitMedia { .. })
@@ -1134,6 +1278,7 @@ impl CutBearState {
                 max_x: self.layout.media_width_mm,
                 max_y: self.layout.media_height_mm,
             }),
+            units: self.units,
             ..PreflightOptions::default()
         };
         let job = self.selected_job().cloned();
@@ -1246,23 +1391,16 @@ impl CutBearState {
         }
     }
 
-    fn toggle_layer(&mut self, id: LayerId) {
-        if !self.excluded_layers.remove(&id) {
-            self.excluded_layers.insert(id);
-        }
-        self.preview_dirty = true;
-    }
-
     fn select_all(&mut self) {
-        self.excluded_layers.clear();
+        self.layer_roles.clear();
         self.preview_dirty = true;
     }
 
     fn select_none(&mut self, doc: &CanvasDoc) {
-        self.excluded_layers = cut_layers(doc)
+        self.layer_roles = cut_layers(doc)
             .into_iter()
             .filter(|layer| layer.cuttable)
-            .map(|layer| layer.id)
+            .map(|layer| (layer.id, LayerRole::Ignore))
             .collect();
         self.preview_dirty = true;
     }
@@ -1293,7 +1431,7 @@ pub fn show_cutbear_panel(
                 });
             });
             ui.label(
-                RichText::new(state.selection.display_name())
+                RichText::new(state.machine_name())
                     .small()
                     .color(CS6_TEXT_MUTED),
             );
@@ -1307,6 +1445,12 @@ pub fn show_cutbear_panel(
 
             section(ui, "Production");
             if show_production(ui, state) {
+                state.preview_dirty = true;
+            }
+            ui.add_space(4.0);
+
+            section(ui, "Print & Cut");
+            if show_print_cut(ui, state) {
                 state.preview_dirty = true;
             }
             ui.add_space(4.0);
@@ -1571,6 +1715,105 @@ fn show_source(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> 
     changed
 }
 
+/// Manual print-and-cut: the operator adds the registration marks to the
+/// artwork, prints it, loads the sheet, and types where the two bottom marks
+/// ended up on the cutter.
+fn show_print_cut(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
+    let mut changed = false;
+    if ui
+        .checkbox(&mut state.print_cut_enabled, "Cut a printed sheet")
+        .changed()
+    {
+        changed = true;
+    }
+    if !state.print_cut_enabled {
+        ui.label(
+            RichText::new(
+                "Print the artwork, load the sheet, then measure two marks. Add the marks from Design > Print marks in the standalone app.",
+            )
+            .small()
+            .color(CS6_TEXT_MUTED),
+        );
+        return changed;
+    }
+
+    ui.horizontal(|ui| {
+        ui.label("Mark");
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut state.mark_mm)
+                    .range(0.5..=20.0)
+                    .speed(0.1)
+                    .max_decimals(1)
+                    .suffix(" mm"),
+            )
+            .changed();
+        ui.label("Inset");
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut state.mark_inset_mm)
+                    .range(0.0..=50.0)
+                    .speed(0.1)
+                    .max_decimals(1)
+                    .suffix(" mm"),
+            )
+            .changed();
+    });
+    ui.label(
+        RichText::new(
+            "The marks are the crosses at the corners of the cut artwork; the two bottom ones set the rotation and scale.",
+        )
+        .small()
+        .color(CS6_TEXT_MUTED),
+    );
+
+    egui::Grid::new("cutbear_print_cut_marks")
+        .num_columns(3)
+        .spacing([6.0, 4.0])
+        .show(ui, |ui| {
+            ui.label("");
+            ui.label("X");
+            ui.label("Y");
+            ui.end_row();
+            for (index, label) in ["Lower left", "Lower right"].into_iter().enumerate() {
+                ui.label(label);
+                for slot in &mut state.measured_marks[index] {
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(slot)
+                                .range(0.0..=MAX_VINYL_LENGTH_MM)
+                                .speed(1.0)
+                                .max_decimals(1)
+                                .suffix(" mm"),
+                        )
+                        .changed();
+                }
+                ui.end_row();
+            }
+        });
+    ui.label(
+        RichText::new(
+            "Jog the blade to each cross and type the cutter's position; the cut then turns and scales with the print.",
+        )
+        .small()
+        .color(CS6_TEXT_MUTED),
+    );
+    if let Some(error) = &state.print_cut_error {
+        ui.label(
+            RichText::new(error)
+                .small()
+                .color(Color32::from_rgb(225, 120, 120)),
+        );
+    } else {
+        ui.label(
+            RichText::new(state.print_cut.describe())
+                .small()
+                .color(CS6_TEXT_MUTED),
+        );
+    }
+    changed
+}
+
 fn show_raster_trace(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -1675,9 +1918,10 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         ui.label("Machine");
         let mut selected = state.profile();
         let mut selected_custom = false;
+        let mut selected_machine = None;
         egui::ComboBox::from_id_salt("cutbear_machine")
             .width(210.0)
-            .selected_text(state.selection.display_name())
+            .selected_text(state.machine_name())
             .show_ui(ui, |ui| {
                 for profile in CUTTER_PROFILES {
                     if ui
@@ -1685,6 +1929,18 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
                         .clicked()
                     {
                         selected = *profile;
+                    }
+                }
+                if !state.machines.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("Installed profiles").small().color(CS6_TEXT_MUTED));
+                    for (index, machine) in state.machines.iter().enumerate() {
+                        if ui
+                            .selectable_label(state.active_machine == Some(index), &machine.name)
+                            .clicked()
+                        {
+                            selected_machine = Some(index);
+                        }
                     }
                 }
                 ui.separator();
@@ -1695,6 +1951,11 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
                     selected_custom = true;
                 }
             });
+        if let Some(index) = selected_machine
+            && state.select_machine(index)
+        {
+            changed = true;
+        }
         if selected_custom {
             if !state.is_custom() {
                 state.select_custom();
@@ -1708,10 +1969,11 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
     let profile = state.profile();
     ui.label(
         RichText::new(format!(
-            "{} units/mm, cut area up to {} x {}, {} baud serial",
+            "{} units/mm, cut area up to {}, {} baud serial",
             profile.units_per_mm,
-            format_dimension(profile.max_media_width_mm, state.units),
-            format_dimension(profile.max_media_length_mm, state.units),
+            state
+                .units
+                .format_pair(profile.max_media_width_mm, profile.max_media_length_mm),
             profile.serial.baud_rate
         ))
         .small()
@@ -1729,6 +1991,25 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
             RichText::new(
                 "Changes apply to the next cut; the running job keeps its captured settings.",
             )
+            .small()
+            .color(CS6_TEXT_MUTED),
+        );
+    }
+    if let Some(warning) = &state.machines_warning {
+        ui.label(
+            RichText::new(warning)
+                .small()
+                .color(Color32::from_rgb(225, 160, 80)),
+        );
+    }
+    if state.machines.is_empty()
+        && let Some(directory) = cutbear_core::machines_directory()
+    {
+        ui.label(
+            RichText::new(format!(
+                "Add a machine with a profile file in {}",
+                directory.display()
+            ))
             .small()
             .color(CS6_TEXT_MUTED),
         );
@@ -1783,6 +2064,7 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
     }
 
     let active = state.profile();
+    let units = state.units;
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label("Force");
@@ -1799,12 +2081,11 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
             changed = true;
         }
         ui.label("Speed");
-        let speed = ui.add(
-            egui::DragValue::new(&mut state.settings.speed_mm_s)
-                .range(10..=active.max_speed_mm_s)
-                .speed(10.0)
-                .update_while_editing(false)
-                .suffix(" mm/s"),
+        let speed = speed_drag(
+            ui,
+            &mut state.settings.speed_mm_s,
+            active.max_speed_mm_s,
+            units,
         );
         if speed.changed() {
             state.settings.normalize_speed(active.max_speed_mm_s);
@@ -1812,9 +2093,12 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         }
     });
     ui.label(
-        RichText::new("Speed is sent in whole centimetres per second; use multiples of 10 mm/s.")
-            .small()
-            .color(CS6_TEXT_MUTED),
+        RichText::new(format!(
+            "Speed is sent in whole centimetres per second; the value snaps to {}.",
+            format_dimension(10.0, units)
+        ))
+        .small()
+        .color(CS6_TEXT_MUTED),
     );
     changed
 }
@@ -1831,6 +2115,7 @@ fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
 
     {
         let limits = state.profile();
+        let units = state.units;
         let custom = state.custom_mut();
         let min_force = limits.min_force_gf;
         let max_force = limits.max_force_gf;
@@ -1840,27 +2125,25 @@ fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
             .spacing([8.0, 4.0])
             .show(ui, |ui| {
                 ui.label("Cut width");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut custom.max_media_width_mm)
-                            .range(CustomCutter::MIN_MEDIA_MM..=CustomCutter::MAX_MEDIA_MM)
-                            .speed(1.0)
-                            .update_while_editing(false)
-                            .suffix(" mm"),
-                    )
-                    .changed();
+                changed |= dimension_drag(
+                    ui,
+                    &mut custom.max_media_width_mm,
+                    CustomCutter::MIN_MEDIA_MM..=CustomCutter::MAX_MEDIA_MM,
+                    1.0,
+                    units,
+                )
+                .changed();
                 ui.end_row();
 
                 ui.label("Cut length");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut custom.max_media_length_mm)
-                            .range(CustomCutter::MIN_MEDIA_MM..=CustomCutter::MAX_MEDIA_MM)
-                            .speed(10.0)
-                            .update_while_editing(false)
-                            .suffix(" mm"),
-                    )
-                    .changed();
+                changed |= dimension_drag(
+                    ui,
+                    &mut custom.max_media_length_mm,
+                    CustomCutter::MIN_MEDIA_MM..=CustomCutter::MAX_MEDIA_MM,
+                    10.0,
+                    units,
+                )
+                .changed();
                 ui.end_row();
 
                 ui.label("Units");
@@ -1912,27 +2195,18 @@ fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
                 ui.end_row();
 
                 ui.label("Max speed");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut custom.max_speed_mm_s)
-                            .range(CustomCutter::MIN_SPEED_MM_S..=CustomCutter::MAX_SPEED_MM_S)
-                            .speed(10.0)
-                            .update_while_editing(false)
-                            .suffix(" mm/s"),
-                    )
-                    .changed();
+                changed |= speed_drag(
+                    ui,
+                    &mut custom.max_speed_mm_s,
+                    CustomCutter::MAX_SPEED_MM_S,
+                    units,
+                )
+                .changed();
                 ui.end_row();
 
                 ui.label("Default speed");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut custom.default_speed_mm_s)
-                            .range(CustomCutter::MIN_SPEED_MM_S..=max_speed)
-                            .speed(10.0)
-                            .update_while_editing(false)
-                            .suffix(" mm/s"),
-                    )
-                    .changed();
+                changed |=
+                    speed_drag(ui, &mut custom.default_speed_mm_s, max_speed, units).changed();
                 ui.end_row();
 
                 ui.label("Baud");
@@ -2060,6 +2334,25 @@ fn show_layers(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> 
     for (index, layer) in layers.iter().enumerate() {
         show_layer_row(ui, layer, index + 1, state, &mut changed);
     }
+    if layers
+        .iter()
+        .any(|layer| state.layer_role(layer.id) == LayerRole::Score)
+    {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Score force").small().color(CS6_TEXT_MUTED));
+            ui.add(
+                egui::DragValue::new(&mut state.score_settings.force_gf)
+                    .range(1..=500)
+                    .suffix(" gf"),
+            );
+            ui.label(RichText::new("Speed").small().color(CS6_TEXT_MUTED));
+            ui.add(
+                egui::DragValue::new(&mut state.score_settings.speed_mm_s)
+                    .range(10..=500)
+                    .suffix(state.units.speed_suffix()),
+            );
+        });
+    }
     changed
 }
 
@@ -2077,15 +2370,23 @@ fn show_layer_row(
                 .small()
                 .color(CS6_TEXT_MUTED),
         );
-        let mut selected = layer.visible && !state.excluded_layers.contains(&layer.id);
-        let checkbox = ui.add_enabled(
-            layer.visible && layer.cuttable,
-            egui::Checkbox::new(&mut selected, ""),
-        );
-        if checkbox.changed() {
-            state.toggle_layer(layer.id);
-            *changed = true;
-        }
+        let mut role = state.layer_role(layer.id);
+        ui.add_enabled_ui(layer.visible && layer.cuttable, |ui| {
+            egui::ComboBox::from_id_salt(("layer-role", layer.id))
+                .selected_text(role.label())
+                .width(96.0)
+                .show_ui(ui, |ui| {
+                    for option in LayerRole::ALL {
+                        if ui
+                            .selectable_value(&mut role, option, option.label())
+                            .clicked()
+                        {
+                            state.set_layer_role(layer.id, option);
+                            *changed = true;
+                        }
+                    }
+                });
+        });
         draw_swatch(ui, layer.color);
         ui.label(RichText::new(&layer.name).color(if layer.visible {
             CS6_TEXT
@@ -2099,6 +2400,8 @@ fn show_layer_row(
                 ui.label(RichText::new("hidden").small().color(CS6_TEXT_MUTED));
             } else if layer.is_svg {
                 ui.label(RichText::new("SVG").small().color(CS6_TEXT_MUTED));
+            } else if layer.is_text {
+                ui.label(RichText::new("text").small().color(CS6_TEXT_MUTED));
             } else {
                 ui.label(
                     RichText::new(format!("{} paths", layer.path_count))
@@ -2123,6 +2426,103 @@ fn show_layer_row(
                 .color(CS6_TEXT_MUTED),
         );
     }
+}
+
+/// Per-machine scale and origin correction. The correction is stored with the
+/// job preset and applied after placement, so a measured error is corrected
+/// for every job sent to that machine.
+fn show_calibration(ui: &mut egui::Ui, state: &mut CutBearState, changed: &mut bool) {
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new("Machine calibration")
+            .small()
+            .color(CS6_TEXT_MUTED),
+    );
+    let units = state.units;
+    egui::Grid::new("cutbear_calibration")
+        .num_columns(2)
+        .spacing([6.0, 3.0])
+        .show(ui, |ui| {
+            let mut scale_x_percent = state.layout.calibration.scale_x * 100.0;
+            ui.label("Scale X");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut scale_x_percent)
+                        .range(90.0..=110.0)
+                        .speed(0.05)
+                        .suffix("%"),
+                )
+                .on_hover_text(format!(
+                    "Measured width of the {} calibration square, as a percentage of nominal",
+                    format_dimension(100.0, units)
+                ))
+                .changed()
+            {
+                state.layout.calibration.scale_x = scale_x_percent / 100.0;
+                *changed = true;
+            }
+            ui.end_row();
+
+            let mut scale_y_percent = state.layout.calibration.scale_y * 100.0;
+            ui.label("Scale Y");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut scale_y_percent)
+                        .range(90.0..=110.0)
+                        .speed(0.05)
+                        .suffix("%"),
+                )
+                .on_hover_text(format!(
+                    "Measured height of the {} calibration square, as a percentage of nominal",
+                    format_dimension(100.0, units)
+                ))
+                .changed()
+            {
+                state.layout.calibration.scale_y = scale_y_percent / 100.0;
+                *changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Origin X");
+            *changed |= dimension_drag(
+                ui,
+                &mut state.layout.calibration.origin_x_mm,
+                -5.0..=5.0,
+                0.01,
+                units,
+            )
+            .changed();
+            ui.end_row();
+
+            ui.label("Origin Y");
+            *changed |= dimension_drag(
+                ui,
+                &mut state.layout.calibration.origin_y_mm,
+                -5.0..=5.0,
+                0.01,
+                units,
+            )
+            .changed();
+            ui.end_row();
+        });
+    ui.horizontal(|ui| {
+        if ui
+            .small_button("Reset correction")
+            .on_hover_text("Return the scale to 100 percent and the origin to zero")
+            .clicked()
+        {
+            state.layout.calibration = CutBearCalibration::identity();
+            *changed = true;
+        }
+    });
+    ui.label(
+        RichText::new(format!(
+            "Cut a calibration pattern, measure the {} square and the cross, then enter the correction. Re-cut and measure before trusting it.",
+            format_dimension(100.0, units)
+        ))
+        .small()
+        .color(CS6_TEXT_MUTED),
+    );
 }
 
 fn draw_swatch(ui: &mut egui::Ui, color: Option<ColorRgba8>) {
@@ -2191,39 +2591,43 @@ fn finite_dimension(value: f32, fallback: f32) -> f32 {
 
 /// Formats a number in the selected display units, without the unit suffix.
 fn format_dimension_value(millimetres: f32, units: CutUnits) -> String {
-    let value = units.from_mm(millimetres);
-    let decimals = match units {
-        CutUnits::Millimeters => 2,
-        CutUnits::Inches => 3,
-    };
-    let mut text = format!("{value:.decimals$}");
-    if text.contains('.') {
-        text = text.trim_end_matches('0').trim_end_matches('.').to_string();
-    }
-    text
+    units.format_length_value(millimetres)
 }
 
 /// Formats a millimetre value with the selected unit suffix.
 pub fn format_dimension(millimetres: f32, units: CutUnits) -> String {
-    format!(
-        "{} {}",
-        format_dimension_value(millimetres, units),
-        units.suffix()
-    )
+    units.format_length(millimetres)
 }
 
 /// Parses a typed value in the selected units and returns millimetres.
 fn parse_dimension(text: &str, units: CutUnits) -> Option<f32> {
-    let text = text
-        .trim()
-        .trim_end_matches("mm")
-        .trim_end_matches("in")
-        .trim();
-    let value = text.parse::<f32>().ok()?;
-    if !value.is_finite() || value < 0.0 {
-        return None;
+    units.parse_length(text)
+}
+
+/// A speed field that displays the selected units but stores millimetres per
+/// second. The encoder sends whole centimetres per second, so the caller
+/// normalizes a typed value to the nearest 10 mm/s.
+fn speed_drag(
+    ui: &mut egui::Ui,
+    speed_mm_s: &mut u16,
+    max_speed_mm_s: u16,
+    units: CutUnits,
+) -> egui::Response {
+    let max = f32::from(max_speed_mm_s.max(10));
+    let mut displayed = units.from_mm(f32::from(*speed_mm_s));
+    let response = ui.add(
+        egui::DragValue::new(&mut displayed)
+            .range(units.from_mm(10.0)..=units.from_mm(max))
+            .speed(if units == CutUnits::Inches { 0.1 } else { 1.0 })
+            .max_decimals(if units == CutUnits::Inches { 2 } else { 0 })
+            .update_while_editing(false)
+            .suffix(units.speed_suffix()),
+    );
+    if response.changed() {
+        let millimetres = units.to_mm(displayed).round().clamp(10.0, max);
+        *speed_mm_s = millimetres as u16;
     }
-    Some(units.to_mm(value))
+    response
 }
 
 /// A millimetre-backed drag field that displays and accepts the selected units.
@@ -2325,6 +2729,12 @@ fn show_production(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         )
         .changed();
     changed |= ui
+        .checkbox(&mut state.production.weld_paths, "Weld overlapping paths")
+        .on_hover_text(
+            "Merge overlapping closed paths into one contour so script lettering cuts once; review the preview before sending",
+        )
+        .changed();
+    changed |= ui
         .checkbox(&mut state.production.weed_box, "Weeding box")
         .changed();
     changed |= ui
@@ -2377,17 +2787,17 @@ fn show_production(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
             .changed();
         ui.horizontal(|ui| {
             ui.label("Simplify");
-            changed |= ui
-                .add(
-                    egui::DragValue::new(&mut state.production.cleanup.simplify_tolerance_mm)
-                        .range(0.0..=2.0)
-                        .speed(0.01)
-                        .suffix(" mm"),
-                )
-                .on_hover_text(
-                    "Zero keeps every flattened point; a small value removes redundant nodes",
-                )
-                .changed();
+            changed |= dimension_drag(
+                ui,
+                &mut state.production.cleanup.simplify_tolerance_mm,
+                0.0..=2.0,
+                0.01,
+                units,
+            )
+            .on_hover_text(
+                "Zero keeps every flattened point; a small value removes redundant nodes",
+            )
+            .changed();
         });
     });
 
@@ -2409,13 +2819,13 @@ fn show_preflight(ui: &mut egui::Ui, state: &CutBearState) {
     };
     ui.label(
         RichText::new(format!(
-            "{} path(s), {} open, {} closed, {} pass(es), {:.0} s at {} mm/s",
+            "{} path(s), {} open, {} closed, {} pass(es), {:.0} s at {}",
             report.path_count,
             report.open_paths,
             report.closed_paths,
             report.passes,
             report.estimated_seconds(),
-            report.speed_mm_s
+            state.units.format_speed(f32::from(report.speed_mm_s))
         ))
         .small()
         .color(CS6_TEXT_MUTED),
@@ -2532,7 +2942,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
         ui.selectable_value(&mut state.units, CutUnits::Millimeters, "mm");
         ui.selectable_value(&mut state.units, CutUnits::Inches, "in");
         ui.label(
-            RichText::new("Applies to vinyl, placement, and gaps.")
+            RichText::new("Applies to every measurement, including speeds.")
                 .small()
                 .color(CS6_TEXT_MUTED),
         );
@@ -2594,9 +3004,8 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
         .max(1.0);
     ui.label(
         RichText::new(format!(
-            "Cut area {} x {}",
-            format_dimension(state.layout.media_width_mm, units),
-            format_dimension(state.layout.media_height_mm, units)
+            "Cut area {}",
+            units.format_pair(state.layout.media_width_mm, state.layout.media_height_mm)
         ))
         .small()
         .color(CS6_TEXT_MUTED),
@@ -2789,6 +3198,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
     {
         changed = true;
     }
+    show_calibration(ui, state, &mut changed);
     ui.horizontal_wrapped(|ui| {
         if ui
             .button("Fit media")
@@ -2896,7 +3306,9 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
             }
         });
     }
-    state.sheet_index = selected;
+    if selected != state.sheet_index {
+        state.sheet_index = selected;
+    }
 
     let tiled = state.tiling.as_ref();
     let selected_sheet = tiled.and_then(|tiling| tiling.sheets.get(selected));
@@ -2986,9 +3398,12 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
     );
 
     ui.label(
-        RichText::new(format!("Sheet {:.0} x {:.0} mm", sheet_width, sheet_height))
-            .small()
-            .color(CS6_TEXT_MUTED),
+        RichText::new(format!(
+            "Sheet {}",
+            state.units.format_pair(sheet_width, sheet_height)
+        ))
+        .small()
+        .color(CS6_TEXT_MUTED),
     );
     ui.label(
         RichText::new("Origin is lower-left; length grows up the sheet.")
@@ -2998,11 +3413,11 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
     if let Some(tiling) = tiled {
         ui.label(
             RichText::new(format!(
-                "Tiled layout: {} x {} grid, {} sheet(s), {:.1} mm overlap",
+                "Tiled layout: {} x {} grid, {} sheet(s), {} overlap",
                 tiling.columns,
                 tiling.rows,
                 tiling.sheets.len(),
-                tiling.overlap_mm
+                format_dimension(tiling.overlap_mm, state.units)
             ))
             .small()
             .color(CS6_TEXT_MUTED),
@@ -3021,9 +3436,10 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
             );
             ui.label(
                 RichText::new(format!(
-                    "{} x {} artwork, {} path(s), {} travel",
-                    format_dimension(tiling.artwork_width_mm, state.units),
-                    format_dimension(tiling.artwork_height_mm, state.units),
+                    "{} artwork, {} path(s), {} travel",
+                    state
+                        .units
+                        .format_pair(tiling.artwork_width_mm, tiling.artwork_height_mm),
                     sheet.path_count,
                     format_dimension(sheet.cut_length_mm, state.units)
                 ))
@@ -3044,9 +3460,8 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
     } else if let Some(plan) = &state.preview {
         ui.label(
             RichText::new(format!(
-                "Layout {} x {}, {} path(s)",
-                format_dimension(plan.width_mm, state.units),
-                format_dimension(plan.height_mm, state.units),
+                "Layout {}, {} path(s)",
+                state.units.format_pair(plan.width_mm, plan.height_mm),
                 plan.path_count
             ))
             .small()
@@ -3077,9 +3492,8 @@ fn show_job(
         );
         ui.label(
             RichText::new(format!(
-                "{} x {} media, {} path(s), {} travel",
-                format_dimension(sheet.width_mm, state.units),
-                format_dimension(sheet.height_mm, state.units),
+                "{} media, {} path(s), {} travel",
+                state.units.format_pair(sheet.width_mm, sheet.height_mm),
                 sheet.path_count,
                 format_dimension(sheet.cut_length_mm, state.units)
             ))
@@ -3088,9 +3502,11 @@ fn show_job(
         );
         ui.label(
             RichText::new(format!(
-                "Est. {:.0} s at {} mm/s",
+                "Est. {:.0} s at {}",
                 sheet.estimated_seconds(),
-                state.settings.speed_mm_s
+                state
+                    .units
+                    .format_speed(f32::from(state.settings.speed_mm_s))
             ))
             .small()
             .color(CS6_TEXT_MUTED),
@@ -3098,9 +3514,10 @@ fn show_job(
         if let Some(tiling) = tiled {
             ui.label(
                 RichText::new(format!(
-                    "Tiled from {} x {} artwork, {} overlap",
-                    format_dimension(tiling.artwork_width_mm, state.units),
-                    format_dimension(tiling.artwork_height_mm, state.units),
+                    "Tiled from {} artwork, {} overlap",
+                    state
+                        .units
+                        .format_pair(tiling.artwork_width_mm, tiling.artwork_height_mm),
                     format_dimension(tiling.overlap_mm, state.units)
                 ))
                 .small()
@@ -3127,9 +3544,11 @@ fn show_job(
         );
         ui.label(
             RichText::new(format!(
-                "Est. {:.0} s at {} mm/s",
+                "Est. {:.0} s at {}",
                 plan.estimated_seconds(),
-                state.settings.speed_mm_s
+                state
+                    .units
+                    .format_speed(f32::from(state.settings.speed_mm_s))
             ))
             .small()
             .color(CS6_TEXT_MUTED),
@@ -3231,6 +3650,12 @@ fn show_job(
                 state.sheet_index.min(tiling.sheets.len().saturating_sub(1)) + 1,
                 tiling.sheets.len()
             )
+        } else if state
+            .layer_roles
+            .values()
+            .any(|role| *role == LayerRole::Score)
+        {
+            "Score + Send Cut".to_string()
         } else {
             "Send Cut".to_string()
         };
@@ -3249,12 +3674,31 @@ fn show_job(
             .clicked()
         {
             state.refresh_preview(doc);
-            if let (Some(port), Some(job)) = (port, state.selected_job().cloned()) {
-                *action = CutBearAction::Send {
-                    port,
-                    profile: state.profile(),
-                    job,
-                };
+            if let Some(port) = port {
+                if state.tiling.is_some() {
+                    if let Some(job) = state.selected_job().cloned() {
+                        *action = CutBearAction::Send {
+                            port,
+                            profile: state.profile(),
+                            job,
+                        };
+                    }
+                } else {
+                    let layout = state.layout;
+                    match state.build_flow_for_layout(doc, layout) {
+                        Ok(flow) => {
+                            let jobs = flow.jobs();
+                            if !jobs.is_empty() {
+                                *action = CutBearAction::SendFlow {
+                                    port,
+                                    profile: state.profile(),
+                                    jobs,
+                                };
+                            }
+                        }
+                        Err(error) => state.preview_error = Some(error.to_string()),
+                    }
+                }
             }
         }
         if ui
@@ -3819,27 +4263,6 @@ mod tests {
     }
 
     #[test]
-    fn text_layers_are_not_raster_traced_by_default() {
-        let mut doc = CanvasDoc::new_blank("Text", 360, 220, None);
-        doc.dpi = 25.4;
-        doc.add_text_layer(
-            "Text Artwork",
-            TextLayer::new(
-                "O8",
-                [40.0, 110.0],
-                ColorRgba8::BLACK,
-                doc.width,
-                doc.height,
-            ),
-        );
-
-        let layer = doc.active_layer().expect("text layer");
-
-        assert!(layer.is_text());
-        assert!(!layer_is_traceable(layer));
-    }
-
-    #[test]
     fn manual_port_overrides_the_detected_list() {
         let state = CutBearState {
             selected_port: Some(PathBuf::from("/dev/ttyUSB0")),
@@ -3849,6 +4272,60 @@ mod tests {
         };
 
         assert_eq!(state.effective_port(), Some(PathBuf::from("/dev/ttyACM0")));
+    }
+
+    #[test]
+    fn layer_roles_default_to_through_and_remember_score_and_ignore() {
+        let mut state = CutBearState::default();
+        let id = LayerId(7);
+
+        assert_eq!(state.layer_role(id), LayerRole::Through);
+        state.set_layer_role(id, LayerRole::Score);
+        assert_eq!(state.layer_role(id), LayerRole::Score);
+        state.set_layer_role(id, LayerRole::Ignore);
+        assert!(!state.layer_role(id).cuts());
+        state.ignore_layer(id);
+        assert_eq!(state.layer_role(id), LayerRole::Ignore);
+        state.set_layer_role(id, LayerRole::Through);
+        assert_eq!(state.layer_role(id), LayerRole::Through);
+        assert!(state.layer_roles.is_empty());
+    }
+
+    #[test]
+    fn a_score_layer_is_sent_before_the_outline_in_one_flow() {
+        let mut doc = CanvasDoc::new_blank("Mixed", 20, 20, None);
+        let outline = doc.add_vector_layer(
+            "Outline",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let fold = doc.add_vector_layer(
+            "Fold",
+            VectorContent::Path {
+                path: VectorPath::rectangle(10.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState::default();
+        state.set_layer_role(fold, LayerRole::Score);
+
+        let flow = state
+            .build_flow_for_layout(&doc, state.layout)
+            .expect("the mixed flow should build");
+        let jobs = flow.jobs();
+
+        assert!(flow.score.is_some());
+        assert!(flow.cut.is_some());
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].settings.force_gf, state.score_settings.force_gf);
+        assert_eq!(jobs[1].settings.force_gf, state.settings.force_gf);
+        assert_eq!(state.selected_ids(&doc), vec![outline]);
     }
 
     #[test]
@@ -4069,6 +4546,27 @@ mod tests {
     }
 
     #[test]
+    fn text_layers_are_not_raster_traced_by_default() {
+        let mut doc = CanvasDoc::new_blank("Text", 360, 220, None);
+        doc.dpi = 25.4;
+        doc.add_text_layer(
+            "Text Artwork",
+            TextLayer::new(
+                "O8",
+                [40.0, 110.0],
+                ColorRgba8::BLACK,
+                doc.width,
+                doc.height,
+            ),
+        );
+
+        let layer = doc.active_layer().expect("text layer");
+
+        assert!(layer.is_text());
+        assert!(!layer_is_traceable(layer));
+    }
+
+    #[test]
     fn fit_media_scales_a_job_down_to_the_configured_media() {
         let mut doc = CanvasDoc::new_blank("Raster", 100, 50, None);
         doc.dpi = 25.4;
@@ -4227,5 +4725,38 @@ mod tests {
         );
         assert!((width - 100.0).abs() < 0.05);
         assert!((length - 50.0).abs() < f32::EPSILON);
+    }
+}
+
+#[cfg(test)]
+mod unit_display_tests {
+    use super::{CutUnits, format_dimension, parse_dimension};
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1.0e-3
+    }
+
+    #[test]
+    fn lengths_follow_the_selected_units() {
+        assert_eq!(format_dimension(254.0, CutUnits::Millimeters), "254 mm");
+        assert_eq!(format_dimension(254.0, CutUnits::Inches), "10 in");
+        assert_eq!(format_dimension(6.35, CutUnits::Inches), "0.25 in");
+    }
+
+    #[test]
+    fn speeds_follow_the_selected_units() {
+        assert_eq!(CutUnits::Millimeters.format_speed(100.0), "100 mm/s");
+        assert_eq!(CutUnits::Inches.format_speed(100.0), "3.9 in/s");
+        assert_eq!(CutUnits::Inches.format_speed(254.0), "10 in/s");
+    }
+
+    #[test]
+    fn typed_values_accept_either_suffix() {
+        assert!(
+            parse_dimension("25.4 mm", CutUnits::Millimeters)
+                .is_some_and(|value| close(value, 25.4))
+        );
+        assert!(parse_dimension("1 in", CutUnits::Inches).is_some_and(|value| close(value, 25.4)));
+        assert!(parse_dimension("2", CutUnits::Millimeters).is_some_and(|value| close(value, 2.0)));
     }
 }
