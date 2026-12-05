@@ -143,7 +143,6 @@ compare_url="https://github.com/${repo}/compare/${compare_base}...${tag}"
   printf '<p align="center">\n'
   printf '  <img src="https://raw.githubusercontent.com/%s/%s/assets/cutbear-logo.svg" alt="CutBear logo" width="160" height="160">\n' "$repo" "$tag"
   printf '</p>\n\n'
-  printf '# CutBear %s\n\n' "$tag"
   printf '%s\n\n' "$summary"
   printf '## Changes\n\n'
   cat "$changes"
