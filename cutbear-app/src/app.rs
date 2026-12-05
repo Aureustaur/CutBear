@@ -1309,6 +1309,36 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
                 remaining -= polyline_length(polyline);
             }
         }
+
+        if cut.show_cut_order {
+            let travel = Stroke::new(1.0, Color32::from_rgb(90, 160, 225));
+            let badge = Color32::from_rgb(70, 140, 210);
+            let mut previous_end = None;
+            for (index, polyline) in polylines.iter().enumerate() {
+                let Some(first) = polyline.points.first() else {
+                    continue;
+                };
+                let start = project(first);
+                if let Some(previous) = previous_end {
+                    painter.line_segment([previous, start], travel);
+                }
+                previous_end = if polyline.closed {
+                    Some(start)
+                } else {
+                    polyline.points.last().map(project)
+                };
+                if index < 200 {
+                    painter.circle_filled(start, 7.0, badge);
+                    painter.text(
+                        start,
+                        Align2::CENTER_CENTER,
+                        (index + 1).to_string(),
+                        FontId::proportional(9.0),
+                        Color32::WHITE,
+                    );
+                }
+            }
+        }
     }
 
     let units = cut.units;

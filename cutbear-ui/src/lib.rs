@@ -393,6 +393,8 @@ pub struct CutBearState {
     pub simulation_mm: f32,
     /// Whether the cut simulation is advancing on each frame.
     pub simulating: bool,
+    /// Whether the preview draws path order, starts, and travel moves.
+    pub show_cut_order: bool,
     /// The active worker, if a job is running.
     job: Option<JobHandle>,
 }
@@ -449,6 +451,7 @@ impl Default for CutBearState {
             progress: None,
             simulation_mm: 0.0,
             simulating: false,
+            show_cut_order: false,
             job: None,
         }
     }
@@ -3569,6 +3572,10 @@ fn show_simulation(ui: &mut egui::Ui, state: &mut CutBearState) {
     if ui.add(slider).changed() {
         state.simulation_mm = state.simulation_mm.clamp(0.0, total);
     }
+    ui.checkbox(
+        &mut state.show_cut_order,
+        "Show cut order, start points, and travel moves",
+    );
 }
 
 fn show_job(
