@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::blade::{BladeSettings, compensate};
 use crate::boolean::{BooleanOp, boolean};
-use crate::geometry::{EPSILON_MM, dedupe_points, distance, paths_equal, simplify};
+use crate::geometry::{
+    Bounds, BoundsGrid, EPSILON_MM, dedupe_points, distance, paths_within, simplify,
+};
 use crate::order::{CutOrder, OrderReport, optimize};
 use crate::weeding::{WeedingReport, WeedingSettings, add_weeding};
 
@@ -20,6 +22,9 @@ pub struct CleanupOptions {
     pub remove_duplicate_points: bool,
     /// Remove paths whose geometry duplicates an earlier path.
     pub remove_duplicate_paths: bool,
+    /// Distance within which a path counts as a duplicate of an earlier path,
+    /// in millimetres. Zero keeps only exactly equal paths.
+    pub duplicate_tolerance_mm: f32,
     /// Ramer-Douglas-Peucker tolerance. Zero disables simplification.
     pub simplify_tolerance_mm: f32,
     /// Close an open path when its endpoints are within this distance. Zero
@@ -33,6 +38,7 @@ impl Default for CleanupOptions {
             remove_degenerate: true,
             remove_duplicate_points: true,
             remove_duplicate_paths: true,
+            duplicate_tolerance_mm: 0.05,
             simplify_tolerance_mm: 0.0,
             close_gap_mm: 0.0,
         }
@@ -42,6 +48,11 @@ impl Default for CleanupOptions {
 impl CleanupOptions {
     /// Clamps values to a safe range.
     pub fn sanitize(&mut self) {
+        self.duplicate_tolerance_mm = if self.duplicate_tolerance_mm.is_finite() {
+            self.duplicate_tolerance_mm.clamp(0.0, 0.5)
+        } else {
+            0.0
+        };
         self.simplify_tolerance_mm = if self.simplify_tolerance_mm.is_finite() {
             self.simplify_tolerance_mm.clamp(0.0, 2.0)
         } else {
@@ -210,6 +221,8 @@ fn cleanup(polylines: &[Polyline], options: CleanupOptions) -> (Vec<Polyline>, C
     options.sanitize();
     let mut report = CleanupReport::default();
     let mut out: Vec<Polyline> = Vec::with_capacity(polylines.len());
+    let mut seen = BoundsGrid::new(1.0);
+    let tolerance = options.duplicate_tolerance_mm.max(EPSILON_MM);
     for polyline in polylines {
         let original_count = polyline.points.len();
         let mut path = if options.remove_duplicate_points {
@@ -241,12 +254,20 @@ fn cleanup(polylines: &[Polyline], options: CleanupOptions) -> (Vec<Polyline>, C
             report.removed_paths += 1;
             continue;
         }
-        if options.remove_duplicate_paths && out.iter().any(|existing| paths_equal(existing, &path))
+        if options.remove_duplicate_paths
+            && let Some(bounds) = Bounds::from_points(path.points.iter().copied())
+            && seen
+                .candidates(bounds)
+                .iter()
+                .any(|&index| paths_within(&out[index], &path, tolerance))
         {
             report.removed_paths += 1;
             continue;
         }
         report.removed_points += original_count.saturating_sub(path.points.len());
+        if let Some(bounds) = Bounds::from_points(path.points.iter().copied()) {
+            seen.insert(out.len(), bounds);
+        }
         out.push(path);
     }
     (out, report)
@@ -287,6 +308,24 @@ mod tests {
             },
         );
         assert_eq!(report.cleanup.removed_paths, 2);
+        assert_eq!(cut.polylines.len(), 1);
+    }
+
+    #[test]
+    fn nearly_duplicate_paths_are_removed_within_the_tolerance() {
+        let mut shifted = square(10.0);
+        for point in &mut shifted.points {
+            point.x += 0.02;
+        }
+        let mut cut = job(vec![square(10.0), shifted]);
+        let report = apply_production(
+            &mut cut,
+            ProductionSettings {
+                optimize_order: false,
+                ..ProductionSettings::default()
+            },
+        );
+        assert_eq!(report.cleanup.removed_paths, 1);
         assert_eq!(cut.polylines.len(), 1);
     }
 
