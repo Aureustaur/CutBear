@@ -9,12 +9,16 @@ use cutbear_core::{
     CutJob, CutterProfile, Point, Polyline, Protocol, encode_protocol, load_dxf, load_eps, load_pdf,
     load_machine_profiles, machines_directory,
 };
-use cutbear_plotter::{SerialTransport, cut_layers, spawn_flow, spawn_job};
+use cutbear_plotter::{
+    RasterTraceMode, RasterTraceSettings, SerialTransport, cut_layers, spawn_flow, spawn_job,
+    trace_layer_pixels,
+};
 use cutbear_ui::{CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, show_cutbear_panel};
 
 use crate::design_tools::DesignTools;
 use editor_core::{
-    Affine2D, AnchorPoint, CanvasDoc, LayerKind, VectorPath, VectorSubpath, load_image_file,
+    Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, LayerId, LayerKind, StrokeCap, StrokeJoin,
+    VectorContent, VectorFill, VectorPath, VectorStroke, VectorSubpath, load_image_file,
     load_psd_file, load_rpsd_file, open_svg_file, place_image_layer_from_file,
 };
 use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, pos2, vec2};
@@ -51,6 +55,41 @@ impl Default for NewProjectDialog {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RasterImportAction {
+    /// Convert the image into editable vector cut paths.
+    #[default]
+    Trace,
+    /// Add the image as a raster layer without creating cut paths.
+    KeepRaster,
+}
+
+#[derive(Clone)]
+struct RasterImportDialog {
+    open: bool,
+    path: PathBuf,
+    /// PostScript companion next to the image, which cuts its true curves.
+    companion: Option<PathBuf>,
+    action: RasterImportAction,
+    trace: RasterTraceSettings,
+    hide_source: bool,
+    error: Option<String>,
+}
+
+impl Default for RasterImportDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            path: PathBuf::new(),
+            companion: None,
+            action: RasterImportAction::Trace,
+            trace: RasterTraceSettings::default(),
+            hide_source: true,
+            error: None,
+        }
+    }
+}
+
 pub struct CutBearApp {
     doc: Option<CanvasDoc>,
     doc_path: Option<PathBuf>,
@@ -58,6 +97,7 @@ pub struct CutBearApp {
     cut: CutBearState,
     status: Option<String>,
     new_project: NewProjectDialog,
+    raster_import: RasterImportDialog,
     design: DesignTools,
 }
 
@@ -92,6 +132,7 @@ impl CutBearApp {
                     .to_string(),
             ),
             new_project: NewProjectDialog::default(),
+            raster_import: RasterImportDialog::default(),
             design: DesignTools::default(),
         };
         if let Some(path) = initial_files.first() {
@@ -129,8 +170,24 @@ impl CutBearApp {
         else {
             return;
         };
-        let Some(doc) = self.doc.as_mut() else {
+        self.add_artwork(path);
+    }
+
+    fn add_artwork(&mut self, path: PathBuf) {
+        if self.doc.is_none() {
             self.status = Some("Create or open a project before adding artwork".to_string());
+            return;
+        }
+        if is_raster_path(&path) {
+            self.raster_import = RasterImportDialog {
+                open: true,
+                companion: vector_companion(&path),
+                path,
+                ..RasterImportDialog::default()
+            };
+            return;
+        }
+        let Some(doc) = self.doc.as_mut() else {
             return;
         };
         match add_artwork_to_doc(doc, &path) {
@@ -146,6 +203,221 @@ impl CutBearApp {
                 });
             }
             Err(error) => self.status = Some(format!("Add artwork failed: {error}")),
+        }
+    }
+
+    fn commit_raster_import(&mut self) {
+        let Some(doc) = self.doc.as_mut() else {
+            self.status = Some("Create or open a project before adding artwork".to_string());
+            return;
+        };
+        let path = self.raster_import.path.clone();
+        let action = self.raster_import.action;
+        let trace = self.raster_import.trace;
+        let hide_source = self.raster_import.hide_source;
+        // A previous failure must not keep the dialog open after a successful
+        // retry.
+        self.raster_import.error = None;
+        let source = match place_image_layer_from_file(doc, &path) {
+            Ok(id) => id,
+            Err(error) => {
+                self.raster_import.error = Some(format!("Could not place image: {error}"));
+                return;
+            }
+        };
+        if action == RasterImportAction::KeepRaster {
+            self.status = Some(format!("Added raster artwork from {}", path.display()));
+            return;
+        }
+        match trace_raster_to_vector(doc, source, trace) {
+            Ok((id, contours, subpaths)) => {
+                self.cut.ignore_layer(source);
+                if hide_source && let Some(layer) = doc.layer_mut(source) {
+                    layer.visible = false;
+                }
+                if let Some(layer) = doc.layer_mut(id) {
+                    layer.name = format!("Traced {}", layer.name.trim_start_matches("Traced "));
+                }
+                self.status = Some(format!(
+                    "Traced {} into {contours} contour(s), {subpaths} path(s) at {:.0} on {}",
+                    path.display(),
+                    trace.threshold,
+                    trace.mode.label()
+                ));
+            }
+            Err(error) => {
+                doc.delete_layer(source);
+                self.raster_import.error = Some(error);
+                self.raster_import.open = true;
+            }
+        }
+    }
+
+    fn show_raster_import_dialog(&mut self, ctx: &egui::Context) {
+        if !self.raster_import.open {
+            return;
+        }
+        let mut dialog = self.raster_import.clone();
+        let file_name = dialog
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Image artwork")
+            .to_string();
+        let mut import = false;
+        let mut cancel = false;
+        let mut use_companion = false;
+        let mut window_open = dialog.open;
+        egui::Window::new("Import raster artwork")
+            .open(&mut window_open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(450.0);
+                ui.label(RichText::new(file_name).size(16.0).strong().color(TEXT));
+                ui.label(
+                    RichText::new(
+                        "This file has pixels, not cutter paths. CutBear can convert it here before adding it to the project.",
+                    )
+                    .small()
+                    .color(TEXT_MUTED),
+                );
+                if let Some(companion) = &dialog.companion {
+                    let name = companion
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("the vector file");
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("Vector companion: {name}"))
+                            .strong()
+                            .color(ACCENT),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "The companion holds the artwork's true curves. Import it to cut those curves instead of tracing this image.",
+                        )
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                    if ui.button("Use the vector file").clicked() {
+                        use_companion = true;
+                    }
+                    ui.separator();
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new("Conversion").strong());
+                ui.radio_value(
+                    &mut dialog.action,
+                    RasterImportAction::Trace,
+                    "Trace to vector cut paths",
+                );
+                ui.radio_value(
+                    &mut dialog.action,
+                    RasterImportAction::KeepRaster,
+                    "Keep as a raster layer",
+                );
+                if dialog.action == RasterImportAction::Trace {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Color");
+                        egui::ComboBox::from_id_salt("cutbear_import_trace_mode")
+                            .width(150.0)
+                            .selected_text(dialog.trace.mode.label())
+                            .show_ui(ui, |ui| {
+                                for mode in RasterTraceMode::ALL {
+                                    ui.selectable_value(
+                                        &mut dialog.trace.mode,
+                                        mode,
+                                        mode.label(),
+                                    );
+                                }
+                            });
+                    });
+                    ui.add(
+                        egui::Slider::new(&mut dialog.trace.threshold, 0..=255)
+                            .text("Threshold"),
+                    );
+                    ui.label(
+                        RichText::new(match dialog.trace.mode {
+                            RasterTraceMode::Dark => {
+                                "Keeps dark pixels. Use for black artwork on light or transparent media."
+                            }
+                            RasterTraceMode::Light => {
+                                "Keeps light pixels. Use for white or pale artwork on dark media."
+                            }
+                            RasterTraceMode::Alpha => {
+                                "Keeps opaque pixels. Use for transparent PNGs and logos."
+                            }
+                        })
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "The source image is fitted to the project first, then traced at document resolution.",
+                        )
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "The image stays editable as a raster layer and can be traced later from Cut Source.",
+                        )
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                }
+                if dialog.action == RasterImportAction::Trace {
+                    ui.add_space(6.0);
+                    ui.checkbox(
+                        &mut dialog.hide_source,
+                        "Hide the source image after tracing",
+                    );
+                    ui.label(
+                        RichText::new(
+                            "The source image stays in the project and is ignored by the cut.",
+                        )
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                }
+                if let Some(error) = &dialog.error {
+                    ui.label(RichText::new(error).color(ERROR));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Import").clicked() {
+                        import = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            dialog.open = false;
+        }
+        if !window_open {
+            dialog.open = false;
+        }
+        if use_companion {
+            dialog.open = false;
+            let companion = dialog.companion.take();
+            self.raster_import = dialog;
+            if let Some(companion) = companion {
+                self.add_artwork(companion);
+            }
+            return;
+        }
+        self.raster_import = dialog;
+        if import {
+            self.commit_raster_import();
+            if self.raster_import.error.is_none() {
+                self.raster_import.open = false;
+            }
         }
     }
 
@@ -313,6 +585,13 @@ impl CutBearApp {
             }),
             _ => load_image_file(path),
         };
+        if is_raster_path(path) && let Some(companion) = vector_companion(path) {
+            import_warnings.push(format!(
+                "{} has a vector companion; open {} to cut its true curves",
+                path.display(),
+                companion.display()
+            ));
+        }
         match result {
             Ok(doc) => {
                 self.doc = Some(doc);
@@ -688,6 +967,7 @@ impl eframe::App for CutBearApp {
             self.new_project.error = None;
         }
         self.show_new_project_dialog(&ctx);
+        self.show_raster_import_dialog(&ctx);
     }
 }
 
@@ -701,6 +981,28 @@ fn status_summary(status: &str) -> String {
     let mut summary: String = status.chars().take(MAX_CHARS - 1).collect();
     summary.push('…');
     summary
+}
+
+/// A PostScript companion next to a raster file, such as `ohgeeze.eps` for
+/// `ohgeeze.jpg`. The vector file cuts the artwork's true curves, so the
+/// image is only a preview when the companion exists.
+fn vector_companion(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_stem()?;
+    let parent = path.parent()?;
+    ["eps", "EPS", "ps", "PS"].iter().find_map(|extension| {
+        let candidate = parent.join(format!("{}.{extension}", stem.to_string_lossy()));
+        candidate.is_file().then_some(candidate)
+    })
+}
+
+fn is_raster_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "tif" | "tiff" | "bmp" | "tga" | "ico")
+    )
 }
 
 /// Converts traced, document-space polylines into a vector path with corner anchors.
@@ -723,6 +1025,48 @@ pub(crate) fn polylines_to_vector_path(polylines: &[Polyline]) -> VectorPath {
             })
             .collect(),
     }
+}
+
+/// Traces a raster layer and adds the result as an editable vector cut layer.
+fn trace_raster_to_vector(
+    doc: &mut CanvasDoc,
+    source: LayerId,
+    settings: RasterTraceSettings,
+) -> Result<(LayerId, usize, usize), String> {
+    let (name, polylines) = {
+        let layer = doc
+            .layer(source)
+            .ok_or_else(|| "the raster layer disappeared".to_string())?;
+        let name = layer.name.clone();
+        let polylines = trace_layer_pixels(layer, settings, None)
+            .map_err(|error| format!("Trace failed: {error}"))?;
+        (name, polylines)
+    };
+    if polylines.is_empty() {
+        return Err(format!(
+            "No pixels matched {} at threshold {}. Adjust the color or threshold and try again.",
+            settings.mode.label(),
+            settings.threshold
+        ));
+    }
+    let path = polylines_to_vector_path(&polylines);
+    let subpaths = path.subpaths.len();
+    let id = doc.add_vector_layer(
+        format!("Traced {name}"),
+        VectorContent::Path {
+            path,
+            fill: VectorFill::None,
+            stroke: Some(VectorStroke {
+                color: ColorRgba8::from_rgba(30, 30, 28, 255),
+                width: 1.0,
+                cap: StrokeCap::Round,
+                join: StrokeJoin::Round,
+                dash: Vec::new(),
+            }),
+        },
+        Affine2D::IDENTITY,
+    );
+    Ok((id, polylines.len(), subpaths))
 }
 
 /// Adds the visible vector layers of `path` to `target`, fitted and centred on the project.
@@ -1000,6 +1344,7 @@ mod tests {
                 units,
                 error: None,
             },
+            raster_import: RasterImportDialog::default(),
             design: DesignTools::default(),
         }
     }
@@ -1074,6 +1419,14 @@ mod tests {
     }
 
     #[test]
+    fn raster_import_is_detected_by_extension() {
+        assert!(is_raster_path(Path::new("ohgeeze.jpg")));
+        assert!(is_raster_path(Path::new("logo.PNG")));
+        assert!(!is_raster_path(Path::new("logo.svg")));
+        assert!(!is_raster_path(Path::new("logo.pdf")));
+    }
+
+    #[test]
     fn a_long_status_is_shortened_for_the_header() {
         assert_eq!(status_summary("Traced ohgeeze.jpg"), "Traced ohgeeze.jpg");
 
@@ -1083,6 +1436,93 @@ mod tests {
         assert_eq!(summary.chars().count(), 72);
         assert!(summary.ends_with('…'));
         assert!(long.starts_with(summary.trim_end_matches('…')));
+    }
+
+    #[test]
+    fn a_vector_companion_is_found_next_to_the_image() {
+        let dir = std::env::temp_dir().join(format!("cutbear-companion-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create the companion directory");
+        let image = dir.join("ohgeeze.jpg");
+        fs::write(&image, b"jpeg").expect("write the image");
+        assert_eq!(vector_companion(&image), None, "no companion yet");
+
+        fs::write(dir.join("ohgeeze.eps"), b"%!PS").expect("write the companion");
+
+        assert_eq!(vector_companion(&image), Some(dir.join("ohgeeze.eps")));
+        assert_eq!(vector_companion(&dir.join("other.jpg")), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raster_import_defaults_to_tracing_and_hiding_the_source() {
+        let dialog = RasterImportDialog::default();
+
+        assert_eq!(dialog.action, RasterImportAction::Trace);
+        assert!(dialog.hide_source);
+        assert_eq!(dialog.trace.mode, RasterTraceMode::Dark);
+        assert_eq!(dialog.trace.threshold, 128);
+    }
+
+    #[test]
+    fn tracing_a_raster_import_creates_an_editable_vector_layer() {
+        let mut doc = CanvasDoc::new_blank("Trace", 40, 40, None);
+        doc.dpi = 25.4;
+        let source = doc.add_raster_layer("Artwork");
+        {
+            let raster = doc
+                .layer_mut(source)
+                .and_then(|layer| layer.as_raster_mut())
+                .expect("raster layer");
+            for y in 10..30 {
+                for x in 10..30 {
+                    raster
+                        .tiles
+                        .set_pixel(x, y, ColorRgba8::from_rgba(0, 0, 0, 255));
+                }
+            }
+        }
+
+        let (id, contours, subpaths) = trace_raster_to_vector(
+            &mut doc,
+            source,
+            RasterTraceSettings {
+                mode: RasterTraceMode::Dark,
+                threshold: 128,
+            },
+        )
+        .expect("the black square should trace");
+
+        assert_eq!(contours, 1);
+        assert_eq!(subpaths, 1);
+        assert!(doc.layer(id).is_some_and(|layer| layer.is_vector()));
+        assert_eq!(doc.active_layer_id, id);
+    }
+
+    #[test]
+    fn traced_polylines_become_closed_and_open_vector_subpaths() {
+        let square = Polyline {
+            points: vec![
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(10.0, 10.0),
+                Point::new(0.0, 10.0),
+            ],
+            closed: true,
+        };
+        let line = Polyline {
+            points: vec![Point::new(20.0, 0.0), Point::new(30.0, 0.0)],
+            closed: false,
+        };
+
+        let path = polylines_to_vector_path(&[square, line]);
+
+        assert_eq!(path.subpaths.len(), 2);
+        assert!(path.subpaths[0].closed);
+        assert_eq!(path.subpaths[0].points.len(), 4);
+        assert_eq!(path.subpaths[0].points[0].pos, [0.0, 0.0]);
+        assert!(!path.subpaths[1].closed);
+        assert_eq!(path.subpaths[1].points[1].pos, [30.0, 0.0]);
     }
 
     #[test]
