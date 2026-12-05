@@ -116,7 +116,7 @@ pub const CUSTOM_CUTTER_ID: &str = "custom-cutter";
 
 const CUSTOM_CUTTER_DISPLAY_NAME: &str = "Custom cutter";
 const CUSTOM_CUTTER_SETUP_NOTE: &str =
-    "Uses the current CAMM-GL output. Verify that the machine accepts it before cutting.";
+    "Uses the selected command dialect. Verify that the machine accepts it before cutting.";
 
 /// Editable machine settings for a cutter that accepts the current CAMM-GL output.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

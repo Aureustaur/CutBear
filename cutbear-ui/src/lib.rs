@@ -11,7 +11,7 @@ use cutbear_core::{
     Bounds, CUSTOM_CUTTER_ID, CUTTER_PROFILES, Calibration as CutBearCalibration, CustomCutter,
     CutJob, CutterProfile, CutterSelection, CutterSettings, MATERIAL_PRESETS, MachineProfile,
     MaterialPreset, PlotterError, Point, Polyline, PreflightOptions, PreflightReport,
-    PrintCutCorrection, ProductionSettings, SerialFlowControl, SerialParity, Severity,
+    PrintCutCorrection, ProductionSettings, Protocol, SerialFlowControl, SerialParity, Severity,
     apply_production, cutter_profile, inspect, material, polyline_length,
 };
 use cutbear_plotter::{
@@ -1991,7 +1991,10 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
                     );
                     for (index, machine) in state.machines.iter().enumerate() {
                         if ui
-                            .selectable_label(state.active_machine == Some(index), &machine.name)
+                            .selectable_label(
+                                state.active_machine == Some(index),
+                                format!("{} ({})", machine.name, machine.protocol.short_label()),
+                            )
                             .clicked()
                         {
                             selected_machine = Some(index);
@@ -2024,7 +2027,8 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
     let profile = state.profile();
     ui.label(
         RichText::new(format!(
-            "{} units/mm, cut area up to {}, {} baud serial",
+            "{}, {} units/mm, cut area up to {}, {} baud serial",
+            profile.protocol.short_label(),
             profile.units_per_mm,
             state
                 .units
@@ -2155,7 +2159,25 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         .small()
         .color(CS6_TEXT_MUTED),
     );
+    show_dialect_tool_note(ui, active.protocol);
     changed
+}
+
+/// Explains a tool setting the active dialect cannot transmit. GP-GL sends a
+/// speed level only and DMPL sends neither, so an operator should not expect
+/// the force or speed control to have an effect.
+fn show_dialect_tool_note(ui: &mut egui::Ui, protocol: Protocol) {
+    let note = match (protocol.sends_force(), protocol.sends_speed()) {
+        (true, true) => return,
+        (false, true) => "GP-GL sends the speed level only; set the cutting force on the cutter.",
+        (false, false) => "DMPL sends neither force nor speed; set both on the cutter.",
+        (true, false) => "This dialect does not send a cutting speed; set it on the cutter.",
+    };
+    ui.label(
+        RichText::new(note)
+            .small()
+            .color(Color32::from_rgb(225, 160, 80)),
+    );
 }
 
 fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
@@ -2163,7 +2185,7 @@ fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
     ui.add_space(4.0);
     section(ui, "Custom Cutter");
     ui.label(
-        RichText::new("Editable limits for a machine that accepts the current CAMM-GL output.")
+        RichText::new("Editable limits and command dialect for a machine that is not built in.")
             .small()
             .color(CS6_TEXT_MUTED),
     );
@@ -2211,6 +2233,21 @@ fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
                             .suffix(" units/mm"),
                     )
                     .changed();
+                ui.end_row();
+
+                ui.label("Command");
+                ui.horizontal_wrapped(|ui| {
+                    for protocol in [Protocol::Hpgl, Protocol::Gpgl, Protocol::Dmpl] {
+                        changed |= ui
+                            .selectable_value(
+                                &mut custom.protocol,
+                                protocol,
+                                protocol.short_label(),
+                            )
+                            .on_hover_text(protocol.label())
+                            .changed();
+                    }
+                });
                 ui.end_row();
 
                 ui.label("Min force");
@@ -2336,6 +2373,7 @@ fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         .small()
         .color(CS6_TEXT_MUTED),
     );
+    show_dialect_tool_note(ui, state.custom().protocol);
     if changed {
         state.apply_custom_edits();
     }
@@ -4363,6 +4401,50 @@ mod tests {
         assert_eq!(state.layout.origin_y_mm, 100.0);
         assert_eq!(state.settings, CAMM1_CM12.default_settings());
         assert!(state.preview_dirty);
+    }
+
+    #[test]
+    fn selecting_an_installed_machine_applies_its_dialect() {
+        let mut state = CutBearState::default();
+        let machine = MachineProfile {
+            id: "gpgl-test".to_string(),
+            name: "GP-GL test".to_string(),
+            limits: CAMM1_CM24.limits,
+            serial: CAMM1_CM24.serial,
+            protocol: Protocol::Gpgl,
+            note: String::new(),
+        };
+        state.set_machines(vec![machine], None);
+
+        assert!(state.select_machine(0));
+
+        assert_eq!(state.profile().protocol, Protocol::Gpgl);
+        assert_eq!(state.machine_name(), "GP-GL test");
+    }
+
+    #[test]
+    fn the_custom_command_selector_reaches_the_derived_profile() {
+        let mut state = CutBearState::default();
+        state.select_custom();
+
+        state.custom_mut().protocol = Protocol::Dmpl;
+
+        assert_eq!(state.profile().protocol, Protocol::Dmpl);
+    }
+
+    #[test]
+    fn applying_a_saved_job_keeps_the_machine_dialect() {
+        let mut state = CutBearState::default();
+        state.select_custom();
+        state.custom_mut().protocol = Protocol::Gpgl;
+        state.job_name = "GP-GL repeat".to_string();
+        assert!(state.save_current_job());
+        state.select_profile(CAMM1_CM24);
+        assert_eq!(state.profile().protocol, Protocol::Hpgl);
+
+        assert!(state.apply_saved_job(0));
+
+        assert_eq!(state.profile().protocol, Protocol::Gpgl);
     }
 
     #[test]

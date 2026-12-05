@@ -136,7 +136,7 @@ fn cmd_preflight(path: &Path, args: &[String], units: CutUnits) -> Result<(), St
 
 fn cmd_encode(path: &Path, output: &Path, args: &[String], units: CutUnits) -> Result<(), String> {
     let (protocol, production) = parse_encode_options(args, units)?;
-    let encoded = prepare_and_encode(path, protocol, production, units)?;
+    let (encoded, protocol) = prepare_and_encode(path, protocol, production, units)?;
     write_protocol_file(output, &encoded)
         .map_err(|error| format!("could not write {}: {error}", output.display()))?;
     println!(
@@ -153,7 +153,7 @@ fn cmd_send(path: &Path, args: &[String], units: CutUnits) -> Result<(), String>
     if tcp.is_none() && cups.is_none() && serial.is_none() {
         return Err("send needs --serial port, --tcp host:port, or --cups queue".to_string());
     }
-    let encoded = prepare_and_encode(path, protocol, production, units)?;
+    let (encoded, protocol) = prepare_and_encode(path, protocol, production, units)?;
     if let Some(address) = tcp {
         let mut transport = TcpTransport::connect(&address, Duration::from_secs(5))
             .map_err(|error| format!("could not connect to {address}: {error}"))?;
@@ -163,7 +163,11 @@ fn cmd_send(path: &Path, args: &[String], units: CutUnits) -> Result<(), String>
         transport
             .flush()
             .map_err(|error| format!("could not flush {address}: {error}"))?;
-        println!("Sent {} bytes to {address}", encoded.len());
+        println!(
+            "Sent {} bytes to {address} as {}",
+            encoded.len(),
+            protocol.label()
+        );
     }
     if let Some(port) = serial.as_deref() {
         let mut transport = SerialTransport::open(port, CAMM1_CM24.serial)
@@ -174,7 +178,11 @@ fn cmd_send(path: &Path, args: &[String], units: CutUnits) -> Result<(), String>
         transport
             .flush()
             .map_err(|error| format!("could not flush {port}: {error}"))?;
-        println!("Sent {} bytes to {port}", encoded.len());
+        println!(
+            "Sent {} bytes to {port} as {}",
+            encoded.len(),
+            protocol.label()
+        );
     }
     if let Some(queue) = cups.as_deref() {
         send_cups_raw(queue, &encoded)?;
@@ -186,9 +194,9 @@ fn cmd_send(path: &Path, args: &[String], units: CutUnits) -> Result<(), String>
 fn parse_encode_options(
     args: &[String],
     units: CutUnits,
-) -> Result<(Protocol, ProductionSettings), String> {
+) -> Result<(Option<Protocol>, ProductionSettings), String> {
     let mut production = ProductionSettings::default();
-    let mut protocol = Protocol::Hpgl;
+    let mut protocol = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -196,8 +204,10 @@ fn parse_encode_options(
                 let value = args
                     .get(index + 1)
                     .ok_or("--protocol needs hpgl, gpgl, or dmpl")?;
-                protocol = Protocol::from_key(value)
-                    .ok_or_else(|| format!("unknown protocol '{value}'"))?;
+                protocol = Some(
+                    Protocol::from_key(value)
+                        .ok_or_else(|| format!("unknown protocol '{value}'"))?,
+                );
                 index += 2;
             }
             "--material" => {
@@ -268,7 +278,7 @@ fn parse_encode_options(
 }
 
 type SendOptions = (
-    Protocol,
+    Option<Protocol>,
     ProductionSettings,
     Option<String>,
     Option<String>,
@@ -277,7 +287,7 @@ type SendOptions = (
 
 fn parse_send_options(args: &[String], units: CutUnits) -> Result<SendOptions, String> {
     let mut production = ProductionSettings::default();
-    let mut protocol = Protocol::Hpgl;
+    let mut protocol = None;
     let mut tcp = None;
     let mut cups = None;
     let mut serial = None;
@@ -288,8 +298,10 @@ fn parse_send_options(args: &[String], units: CutUnits) -> Result<SendOptions, S
                 let value = args
                     .get(index + 1)
                     .ok_or("--protocol needs hpgl, gpgl, or dmpl")?;
-                protocol = Protocol::from_key(value)
-                    .ok_or_else(|| format!("unknown protocol '{value}'"))?;
+                protocol = Some(
+                    Protocol::from_key(value)
+                        .ok_or_else(|| format!("unknown protocol '{value}'"))?,
+                );
                 index += 2;
             }
             "--material" => {
@@ -381,12 +393,23 @@ fn parse_send_options(args: &[String], units: CutUnits) -> Result<SendOptions, S
 
 fn prepare_and_encode(
     path: &Path,
-    protocol: Protocol,
+    requested_protocol: Option<Protocol>,
     production: ProductionSettings,
     units: CutUnits,
-) -> Result<String, String> {
+) -> Result<(String, Protocol), String> {
     let (_, plan, report, layout, profile) = build_prepared_plan(path, production)?;
     print_plan_summary(&plan, &report, &layout, units);
+    let protocol = requested_protocol.unwrap_or(profile.protocol);
+    if let Some(requested) = requested_protocol
+        && requested != profile.protocol
+    {
+        eprintln!(
+            "note: {} declares {}; --protocol overrides it with {}",
+            profile.display_name,
+            profile.protocol.label(),
+            requested.label()
+        );
+    }
     let preflight = inspect(
         &plan.job,
         PreflightOptions {
@@ -407,8 +430,9 @@ fn prepare_and_encode(
         }
         return Err("preflight has blocking errors; nothing was written or sent".to_string());
     }
-    encode_protocol(protocol, &profile, &plan.job)
-        .map_err(|error| format!("could not encode: {error}"))
+    let encoded = encode_protocol(protocol, &profile, &plan.job)
+        .map_err(|error| format!("could not encode: {error}"))?;
+    Ok((encoded, protocol))
 }
 
 fn cmd_calibrate(output: &Path, units: CutUnits) -> Result<(), String> {
@@ -647,7 +671,7 @@ fn print_help() {
          Lengths and printed values use --units (millimetres by default); an\n\
          explicit mm or in suffix on a value overrides it.\n\
          Encode options:\n\
-           --protocol hpgl|gpgl|dmpl   command dialect (default hpgl)\n\
+           --protocol hpgl|gpgl|dmpl   override the profile's command dialect\n\
            --material <id>             starting force, speed, blade, and pass values\n\
            --passes <1-10>             number of passes\n\
            --offset <length>           blade pivot offset\n\
