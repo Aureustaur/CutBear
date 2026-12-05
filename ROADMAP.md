@@ -50,6 +50,9 @@ No release has been cut for these yet, so they are in `main` and covered by
   capture checks its repeated path, and the flow checks its score settings and
   score-before-cut composition. Physical acceptance is still hardware-gated:
   no capture has been recorded from a real cutter yet.
+- The standalone app's Save Capture... action writes the same format from the
+  send panel. It records the selected sheet or score flow the Send action
+  would use, without opening the port or touching the cutter.
 
 ## Shipped in 0.1.5
 

@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cutbear_core::{
-    CutJob, CutterProfile, Point, Polyline, encode_protocol, load_dxf, load_eps,
-    load_machine_profiles, load_pdf, machines_directory, polyline_length,
+    CaptureFlow, CutJob, CutterProfile, CutterSettings, Point, Polyline, SessionCapture,
+    encode_protocol, load_dxf, load_eps, load_machine_profiles, load_pdf, machines_directory,
+    polyline_length,
 };
 use cutbear_plotter::{
     RasterTraceMode, RasterTraceSettings, SerialTransport, cut_layers, spawn_flow, spawn_job,
@@ -753,6 +754,49 @@ impl CutBearApp {
         }
     }
 
+    fn save_capture(
+        &mut self,
+        profile: CutterProfile,
+        jobs: Vec<CutJob>,
+        score: Option<CutterSettings>,
+    ) {
+        if jobs.is_empty() {
+            self.status = Some("There is no cut job to capture".to_string());
+            return;
+        }
+        if self
+            .cut
+            .preflight
+            .as_ref()
+            .is_some_and(|report| report.has_errors())
+        {
+            self.status = Some("Resolve the preflight errors before capturing".to_string());
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CutBear capture", &["capture"])
+            .set_file_name("session.capture")
+            .save_file()
+        else {
+            return;
+        };
+        match write_capture(&profile, &jobs, score, &path) {
+            Ok(capture) => {
+                let flow = match capture.flow {
+                    CaptureFlow::Cut => "cut",
+                    CaptureFlow::ScoreThenCut => "score + cut",
+                };
+                self.status = Some(format!(
+                    "Saved {} ({}, {} bytes, {flow})",
+                    path.display(),
+                    capture.protocol.label(),
+                    capture.stream.len()
+                ));
+            }
+            Err(error) => self.status = Some(error),
+        }
+    }
+
     fn handle_action(&mut self, action: CutBearAction) {
         match action {
             CutBearAction::None | CutBearAction::OpenInCutBear => {}
@@ -766,6 +810,11 @@ impl CutBearApp {
             } => {
                 self.start_cut_flow(port, profile, jobs);
             }
+            CutBearAction::Capture {
+                profile,
+                jobs,
+                score,
+            } => self.save_capture(profile, jobs, score),
             CutBearAction::Cancel => self.cut.cancel(),
             CutBearAction::CancelBatch => self.cut.cancel_batch(),
             CutBearAction::SelectArea
@@ -1479,6 +1528,21 @@ fn polyline_prefix(polyline: &Polyline, distance_mm: f32) -> (Vec<Point>, Option
     (done, None)
 }
 
+/// Encodes the jobs a send would run, writes their `.capture` file, and
+/// returns the recorded session.
+fn write_capture(
+    profile: &CutterProfile,
+    jobs: &[CutJob],
+    score: Option<CutterSettings>,
+    path: &Path,
+) -> Result<SessionCapture, String> {
+    let capture = SessionCapture::from_jobs(profile, jobs, score)
+        .map_err(|error| format!("Capture failed: {error}"))?;
+    fs::write(path, capture.write())
+        .map_err(|error| format!("Could not write capture: {error}"))?;
+    Ok(capture)
+}
+
 /// Fits `width_mm` by `height_mm` inside `available`, preserving the aspect.
 fn fit_rect(available: egui::Rect, width_mm: f32, height_mm: f32) -> egui::Rect {
     let scale = (available.width() / width_mm).min(available.height() / height_mm);
@@ -1817,6 +1881,109 @@ mod tests {
         assert_eq!(next_launch.doc_path.as_deref(), Some(source.as_path()));
         assert!(next_launch.autosave.is_dirty(recovered));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_capture_saves_the_exact_stream_a_send_would_use() {
+        let dir =
+            std::env::temp_dir().join(format!("cutbear-app-capture-cut-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create the capture directory");
+        let path = dir.join("square.capture");
+        let settings = CutterSettings::new(80, 100);
+        let job = CutJob::new(
+            vec![Polyline {
+                points: vec![
+                    Point::new(10.0, 10.0),
+                    Point::new(20.0, 10.0),
+                    Point::new(20.0, 20.0),
+                    Point::new(10.0, 20.0),
+                ],
+                closed: true,
+            }],
+            settings,
+        );
+
+        let written = write_capture(
+            &cutbear_core::CAMM1_CM24,
+            std::slice::from_ref(&job),
+            None,
+            &path,
+        )
+        .expect("the capture writes");
+        let source = fs::read_to_string(&path).expect("read the capture");
+        let parsed = SessionCapture::parse(&source).expect("the capture parses");
+
+        assert_eq!(parsed, written);
+        assert_eq!(parsed.flow, CaptureFlow::Cut);
+        assert_eq!(parsed.settings, settings);
+        assert_eq!(
+            parsed.stream,
+            encode_protocol(
+                cutbear_core::Protocol::Hpgl,
+                &cutbear_core::CAMM1_CM24,
+                &job
+            )
+            .expect("the job encodes")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_capture_keeps_the_score_before_the_outline() {
+        let dir =
+            std::env::temp_dir().join(format!("cutbear-app-capture-flow-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create the capture directory");
+        let path = dir.join("flow.capture");
+        let score = CutJob::new(
+            vec![Polyline {
+                points: vec![Point::new(0.0, 10.0), Point::new(30.0, 10.0)],
+                closed: false,
+            }],
+            CutterSettings::new(30, 60),
+        );
+        let outline = CutJob::new(
+            vec![Polyline {
+                points: vec![
+                    Point::new(10.0, 10.0),
+                    Point::new(20.0, 10.0),
+                    Point::new(20.0, 20.0),
+                    Point::new(10.0, 20.0),
+                ],
+                closed: true,
+            }],
+            CutterSettings::new(80, 100),
+        );
+
+        let written = write_capture(
+            &cutbear_core::CAMM1_CM24,
+            &[score.clone(), outline.clone()],
+            Some(score.settings),
+            &path,
+        )
+        .expect("the capture writes");
+        let source = fs::read_to_string(&path).expect("read the capture");
+        let parsed = SessionCapture::parse(&source).expect("the capture parses");
+
+        assert_eq!(parsed, written);
+        assert_eq!(parsed.flow, CaptureFlow::ScoreThenCut);
+        assert_eq!(parsed.score, Some(score.settings));
+        assert_eq!(parsed.settings, outline.settings);
+        assert_eq!(
+            parsed.stream,
+            encode_protocol(
+                cutbear_core::Protocol::Hpgl,
+                &cutbear_core::CAMM1_CM24,
+                &score
+            )
+            .expect("the score encodes")
+                + &encode_protocol(
+                    cutbear_core::Protocol::Hpgl,
+                    &cutbear_core::CAMM1_CM24,
+                    &outline
+                )
+                .expect("the outline encodes")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -119,6 +119,16 @@ pub enum CutBearAction {
         /// Jobs in send order: score first, then cut through.
         jobs: Vec<CutJob>,
     },
+    /// Save the exact stream the Send action would use as a `.capture` file,
+    /// without opening the serial port or touching the cutter.
+    Capture {
+        /// Cutter model and its serial settings.
+        profile: CutterProfile,
+        /// Jobs in send order: score first, then cut through.
+        jobs: Vec<CutJob>,
+        /// Score settings when the first job scores before the outline.
+        score: Option<CutterSettings>,
+    },
     /// Stop after the path currently being written.
     Cancel,
     /// Cancel every remaining sheet in the active batch.
@@ -3785,6 +3795,13 @@ fn show_job(
                 .preflight
                 .as_ref()
                 .is_some_and(PreflightReport::has_errors);
+        let can_capture = state.batch.is_none()
+            && !state.is_running()
+            && state.selected_job().is_some()
+            && !state
+                .preflight
+                .as_ref()
+                .is_some_and(PreflightReport::has_errors);
         let send_label = if let Some(tiling) = &state.tiling {
             format!(
                 "Send sheet {} of {}",
@@ -3839,6 +3856,40 @@ fn show_job(
                         }
                         Err(error) => state.preview_error = Some(error.to_string()),
                     }
+                }
+            }
+        }
+        if ui
+            .add_enabled(can_capture, egui::Button::new("Save Capture..."))
+            .on_hover_text(
+                "Save the exact stream this Send would use as a .capture file; no cutter is opened",
+            )
+            .clicked()
+        {
+            state.refresh_preview(doc);
+            if state.tiling.is_some() {
+                if let Some(job) = state.selected_job().cloned() {
+                    *action = CutBearAction::Capture {
+                        profile: state.profile(),
+                        jobs: vec![job],
+                        score: None,
+                    };
+                }
+            } else {
+                let layout = state.layout;
+                match state.build_flow_for_layout(doc, layout) {
+                    Ok(flow) => {
+                        let score = flow.score.as_ref().map(|plan| plan.job.settings);
+                        let jobs = flow.jobs();
+                        if !jobs.is_empty() {
+                            *action = CutBearAction::Capture {
+                                profile: state.profile(),
+                                jobs,
+                                score,
+                            };
+                        }
+                    }
+                    Err(error) => state.preview_error = Some(error.to_string()),
                 }
             }
         }

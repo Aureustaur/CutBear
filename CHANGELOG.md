@@ -42,6 +42,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   encoders, the two-pass capture checks the repeated path, and the flow checks
   score settings and score-before-cut composition. Real-machine captures remain
   hardware-gated.
+- The app's send panel has Save Capture..., which writes the exact stream the
+  Send action would use, including a score-then-cut flow, without opening the
+  port. It shares the capture format and corpus, so a saved session can be
+  replayed byte-for-byte.
 
 ## [0.1.5] - 2026-12-05
 

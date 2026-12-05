@@ -247,6 +247,10 @@ Implemented in this repository:
   profile, dialect, tool and serial settings, and `replay` sends it unchanged.
   The `compatibility/captures` corpus is replayed byte-for-byte and compared
   with each encoder in tests; a real capture still needs a physical cutter.
+- The standalone app's Save Capture... action writes the same `.capture` file
+  from the send panel. It encodes the exact stream the Send button would use,
+  including a score-then-cut flow, without opening the port or touching the
+  cutter.
 - Fail-closed sending. Every job starts with a pen-up, cancellation and
   transport failures make a best-effort `PU;` plus flush, and dropping a
   running job lifts the blade before the worker exits.

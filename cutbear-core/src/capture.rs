@@ -35,12 +35,15 @@
 //! A `flow = score+cut` capture holds the score job's stream followed by its
 //! outline's stream, with both score settings in the header. `passes` describes
 //! the outline. A cut capture omits both settings.
+//!
+//! [`SessionCapture::from_jobs`] builds a capture from the jobs a sender would
+//! run. The app's Save Capture... action uses it without opening a port.
 
 use std::fmt;
 
 use crate::model::CutJob;
 use crate::profile::{CutterProfile, CutterSettings};
-use crate::protocols::Protocol;
+use crate::protocols::{Protocol, ProtocolError, encode_protocol};
 use crate::serial::{SerialConfig, SerialFlowControl, SerialParity};
 use crate::transport::{Transport, pen_up_command};
 
@@ -116,6 +119,31 @@ impl SessionCapture {
             serial: profile.serial,
             stream,
         }
+    }
+
+    /// Builds a capture from the jobs a send would run, in order.
+    ///
+    /// Every job is encoded with the profile's dialect and concatenated, so the
+    /// recorded stream is exactly what the sender writes. When `score` is set
+    /// and there is more than one job, the first stream is a score job and the
+    /// last is its outline; a single job stays a cut capture.
+    pub fn from_jobs(
+        profile: &CutterProfile,
+        jobs: &[CutJob],
+        score: Option<CutterSettings>,
+    ) -> Result<Self, ProtocolError> {
+        let Some(outline) = jobs.last() else {
+            return Err(ProtocolError::EmptyJob);
+        };
+        let mut stream = String::new();
+        for job in jobs {
+            stream.push_str(&encode_protocol(profile.protocol, profile, job)?);
+        }
+        let capture = Self::new(profile, outline, stream);
+        Ok(match score {
+            Some(score) if jobs.len() > 1 => capture.with_score(score),
+            _ => capture,
+        })
     }
 
     /// Marks the capture as a score job followed by its outline.
@@ -666,6 +694,56 @@ mod tests {
         assert_eq!(parsed, original);
         assert_eq!(parsed.flow, CaptureFlow::ScoreThenCut);
         assert_eq!(parsed.score, Some(CutterSettings::new(30, 60)));
+    }
+
+    #[test]
+    fn a_send_flow_builds_a_capture_in_send_order() {
+        let built = SessionCapture::from_jobs(
+            &CAMM1_CM24,
+            &[score_job(), square_job()],
+            Some(CutterSettings::new(30, 60)),
+        )
+        .expect("the flow capture builds");
+
+        assert_eq!(built, score_flow());
+        assert_eq!(built.flow, CaptureFlow::ScoreThenCut);
+        assert_eq!(built.settings, CutterSettings::new(80, 100));
+    }
+
+    #[test]
+    fn one_job_builds_a_cut_capture() {
+        let built = SessionCapture::from_jobs(&CAMM1_CM24, &[square_job()], None)
+            .expect("the cut capture builds");
+
+        assert_eq!(built, capture(Protocol::Hpgl));
+        assert_eq!(built.flow, CaptureFlow::Cut);
+        assert_eq!(built.score, None);
+    }
+
+    #[test]
+    fn score_settings_without_an_outline_stay_a_cut_capture() {
+        let score = score_job();
+        let built = SessionCapture::from_jobs(
+            &CAMM1_CM24,
+            std::slice::from_ref(&score),
+            Some(score.settings),
+        )
+        .expect("the score capture builds");
+
+        assert_eq!(built.flow, CaptureFlow::Cut);
+        assert_eq!(built.settings, score.settings);
+        assert_eq!(
+            built.stream,
+            encode_protocol(Protocol::Hpgl, &CAMM1_CM24, &score).expect("the score encodes")
+        );
+    }
+
+    #[test]
+    fn an_empty_job_list_is_refused() {
+        assert_eq!(
+            SessionCapture::from_jobs(&CAMM1_CM24, &[], None),
+            Err(ProtocolError::EmptyJob)
+        );
     }
 
     #[test]
