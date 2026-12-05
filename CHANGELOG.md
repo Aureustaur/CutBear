@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-05
+
 ### Changed
 
 - Cutter geometry extraction now lives in CutBear. SVG direct-cut paths and
@@ -16,6 +18,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Autosave and crash recovery for open projects. Changed documents are
+  snapshotted as lossless `.rpsd` files under the user state directory, the
+  header marks unsaved changes with `*`, and a snapshot left by a crash is
+  restored with its original source path on the next launch. A clean shutdown
+  removes the recovery files.
+- Regression tests for autosave snapshots, launch recovery, the dirty marker,
+  and shutdown cleanup.
+- SVG and PDF text outlining. Imported text is shaped with the installed
+  fonts and becomes true glyph contours before cutting, including rotated
+  text. A missing font is reported and only that text is skipped; PDF and AI
+  path operators keep importing exactly as before.
+- Regression tests for SVG text and PDF text rotations, missing fonts, and
+  existing paths that must keep their geometry.
+- Subtract, Intersect, and Exclude controls in the Design panel. Each
+  operation combines the active closed vector path with a picked layer and
+  replaces both inputs with the result, so the canvas has one combined layer.
+- A Show cut order option in the cut simulation. The preview numbers each
+  path, marks its start point, and draws travel moves between paths so the
+  order can be reviewed before sending.
+- Adobe Illustrator (`.ai`) files open through the PDF-compatible importer in
+  both the app and the CLI, with the same path-only limits and warnings.
+- Malformed-input tests for PDF, DXF, and SVG import, so truncated streams,
+  bad numbers, and incomplete markup are rejected instead of panicking.
 - EPS and PostScript import. Filled and stroked paths keep their exact cubic
   Bezier curves, so a vector file like `ohgeeze.eps` cuts as drawn instead of
   tracing a raster companion. The page comes from the file's bounding box,
@@ -53,7 +78,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   send the two jobs.
 - Boolean weld of overlapping closed paths in `cutbear-core`, exposed as
   Weld overlapping paths in the app and `--weld` in the CLI. Subtract,
-  intersect, and exclude share the tested operation but have no controls yet.
+  intersect, and exclude share the tested operation and now have Design-panel
+  controls.
 - A calibration pattern of a ruler, nested squares, cross, and scale bar, plus
   `solve_scale`, `solve_origin`, and `correction_notes`; `cutbear-cli
   calibrate` writes it as HP-GL.
@@ -128,4 +154,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 [0.1.0]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.0
 [0.1.2]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.2
+[0.1.3]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.3
 [0.1.1]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.1

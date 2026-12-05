@@ -105,13 +105,18 @@ desktop binary is written to `target/release/cutbear`.
 
 At launch, use New Project... to create a blank project from a name and a
 physical width and height in millimetres or inches. Add Artwork... then brings
-SVG, PDF, DXF, EPS, or image files into that project without replacing it.
+SVG, PDF, AI, DXF, EPS, or image files into that project without replacing it.
 
 Open a PhotoBear RPSD or PSD project directly to cut its vector layers, text
 layers, and imported SVG paths. Text layers cut the font's true Bezier glyph
 outlines, counters included; raster layers reach the blade through Trace
 active layer, which traces the layer's cached pixels. Save the project in
 PhotoBear first, then open the `.rpsd` or `.psd` file here.
+
+Changed projects are autosaved as lossless recovery snapshots after a short
+delay, and the project name shows `*` while changes are pending. If CutBear
+closes unexpectedly, the next launch restores the snapshot and its original
+source path. Closing normally removes the recovery snapshot.
 
 ## Command Line
 
@@ -153,7 +158,9 @@ and DMPL output is marked experimental until it has been verified on hardware.
 The standalone app can simulate a cut before sending. Simulate in the job
 pane runs a cutter head along the selected sheet at its feed rate, draws the
 completed path in orange, and shows the elapsed and estimated seconds. The
-slider scrubs to any point in the job, and Reset returns to the start.
+slider scrubs to any point in the job, and Reset returns to the start. Show
+cut order numbers each path and draws travel moves so the order can be checked
+before sending.
 
 ## Production Pipeline
 
@@ -182,18 +189,22 @@ Implemented in this repository:
 
 - Standalone app and headless CLI.
 - New Project creation and Add Artwork import for blank standalone projects.
-- PDF, PostScript/EPS, and DXF vector import with unit conversion. EPS
-  lines, curves, and arcs stay exact Bezier anchors, and show text follows
-  its findfont font as glyph Bezier anchors, so it cuts as drawn instead of
-  as a traced raster. Text elsewhere, images, forms, and clipping are
-  reported.
+- Autosave and crash recovery for open projects, with a dirty marker and
+  clean-shutdown cleanup.
+- PDF, Adobe Illustrator, PostScript/EPS, and DXF vector import with unit
+  conversion. EPS lines, curves, and arcs stay exact Bezier anchors, and show
+  text follows its findfont font as glyph Bezier anchors, so it cuts as drawn
+  instead of as a traced raster. SVG and PDF text is outlined through the
+  installed fonts, including rotated text; a missing font is reported and only
+  that text is skipped. Images, forms, and clipping are reported.
 - Direct SVG cutting, raster tracing, selection cuts, copies, mirroring,
   tiling, registration crosses, and the operator-confirmed batch queue.
 - Smart cleanup, blade offset, overcut, inside-out ordering, weeding box and
   split lines, material presets, preflight, and multi-pass output.
-- Weld of overlapping closed paths, exposed as Weld overlapping paths in the
-  app and as `--weld` in the CLI. Subtract, intersect, and exclude use the
-  same tested operation but have no controls yet.
+- Boolean weld, subtract, intersect, and exclude of overlapping closed paths.
+  Weld is exposed in the app and as `--weld` in the CLI; subtract, intersect,
+  and exclude have controls in the Design panel. Each operation replaces both
+  source layers with the combined result.
 - A calibration pattern of a ruler, nested squares, cross, and scale bar,
   exported as HP-GL by `cutbear-cli calibrate`, plus a per-machine scale and
   origin correction applied after placement and stored with the job preset.
@@ -205,16 +216,6 @@ Implemented in this repository:
 
 Not yet implemented from the product proposal:
 
-- AI import, and text outlining for PDF. EPS import keeps path curves,
-  converts arcs and rounded corners to curves, and outlines show text through
-  its findfont font, but reports and skips images, clipping, and shadings;
-  PDF import is path-only; text, images, forms, and some filters are
-  reported and skipped.
-- Text outlining for SVG and PDF text. CutBear text layers cut true glyph
-  outlines, while SVG text is reported and skipped and PDF text is path-only.
-- Boolean subtract, intersect, and exclude controls. The operations exist in
-  `cutbear-core`; only weld has app and CLI controls.
-- Per-layer through, score, and ignore roles, and true-shape nesting.
 - True-shape nesting with part-in-part placement.
 - Native USB bulk transfer and live carriage/roll controls.
 - Print-and-cut optical registration, barcode recall, job costing, inventory,

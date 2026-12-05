@@ -19,6 +19,7 @@ change document behavior.
 | :--- | :--- | :--- | :--- |
 | 0.1.0 | `v1.1.0` | 1.1.0 | Initial split; PhotoBear 1.1.0 bundled both apps |
 | 0.1.2 | `editor-core-v1.2.2` | 1.2.2 | First published split release; shared fixture suite |
+| 0.1.3 | `editor-core-v1.2.2` | 1.2.2 | Boolean controls, Illustrator import, cut-order preview |
 | `main` | `editor-core-v2.0.0` | 2.0.x | Next compatibility target; cutter geometry lives in CutBear |
 
 `editor-core-v1.2.1` was published as an engine contract, but no PhotoBear 1.2.1

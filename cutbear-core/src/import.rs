@@ -32,7 +32,8 @@ pub struct DxfImport {
 pub struct PdfImport {
     /// Ready-to-cut document in millimetre-scaled document pixels.
     pub doc: CanvasDoc,
-    /// Text, image, clipping, or filter features that were skipped.
+    /// Text with a missing font, plus image, clipping, or filter features that
+    /// were skipped.
     pub warnings: Vec<String>,
 }
 
@@ -48,9 +49,10 @@ pub fn load_dxf(path: &Path) -> Result<DxfImport, String> {
     import_dxf_str(&text, &name)
 }
 
-/// Reads a PDF file and extracts its vector path operators.
+/// Reads a PDF file and extracts its vector path and text operators.
 ///
-/// This is deliberately a path importer, not a full PDF renderer. Text,
+/// This is deliberately a vector importer, not a full PDF renderer. Text is
+/// outlined through the installed fonts, while text with a missing font,
 /// images, shadings, and unsupported filters are reported and skipped; path
 /// curves are flattened at import time because the cutter needs polylines
 /// anyway.
@@ -98,7 +100,7 @@ pub fn import_pdf_bytes(bytes: &[u8], name: &str) -> Result<PdfImport, String> {
     }
     if text_seen {
         warnings.push(
-            "PDF text is not outlined in this version and was skipped; outline text before cutting"
+            "PDF text could not be outlined because a font was unavailable; that text was skipped"
                 .to_string(),
         );
     }
@@ -796,6 +798,17 @@ impl PdfMatrix {
         }
     }
 
+    fn translation(x: f32, y: f32) -> Self {
+        Self {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: x,
+            f: y,
+        }
+    }
+
     fn transform(self, point: P) -> P {
         P {
             x: self.a * point.x + self.c * point.y + self.e,
@@ -973,7 +986,390 @@ fn parse_pdf_content(content: &[u8]) -> PdfParsed {
         }
     }
     parsed.paths = path.take();
+    outline_pdf_text(content, &mut parsed);
     parsed
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PdfTextState {
+    matrix: PdfMatrix,
+    line_matrix: PdfMatrix,
+    font_size: f32,
+    leading: f32,
+}
+
+impl Default for PdfTextState {
+    fn default() -> Self {
+        Self {
+            matrix: PdfMatrix::identity(),
+            line_matrix: PdfMatrix::identity(),
+            font_size: 12.0,
+            leading: 0.0,
+        }
+    }
+}
+
+impl PdfTextState {
+    fn reset(&mut self) {
+        self.matrix = PdfMatrix::identity();
+        self.line_matrix = PdfMatrix::identity();
+    }
+
+    fn next_line(&mut self) {
+        self.line_matrix = self
+            .line_matrix
+            .concat(PdfMatrix::translation(0.0, -self.leading));
+        self.matrix = self.line_matrix;
+    }
+}
+
+fn outline_pdf_text(content: &[u8], parsed: &mut PdfParsed) {
+    let mut numbers = Vec::new();
+    let mut names = Vec::new();
+    let mut strings = Vec::new();
+    let mut ctm = PdfMatrix::identity();
+    let mut stack = Vec::new();
+    let mut text = PdfTextState::default();
+    let mut font = "Helvetica".to_string();
+    let mut index = 0usize;
+
+    while index < content.len() {
+        let byte = content[index];
+        match byte {
+            b'\0' | b'\t' | b'\n' | b'\r' | b' ' | b'\x0c' => index += 1,
+            b'%' => {
+                while index < content.len() && content[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'(' => {
+                let (value, end) = read_pdf_string(content, index);
+                strings.push(value);
+                index = end;
+            }
+            b'<' => {
+                if content.get(index + 1) == Some(&b'<') {
+                    index = skip_pdf_dictionary(content, index);
+                } else {
+                    let (value, end) = read_pdf_hex_string(content, index);
+                    strings.push(value);
+                    index = end;
+                }
+            }
+            b'/' => {
+                let (value, end) = read_pdf_name(content, index);
+                names.push(value);
+                index = end;
+            }
+            b'[' => {
+                index = read_pdf_array_strings(content, index, &mut strings);
+            }
+            b']' => index += 1,
+            b'+' | b'-' | b'.' | b'0'..=b'9' => {
+                let start = index;
+                index += 1;
+                while index < content.len()
+                    && matches!(
+                        content[index],
+                        b'0'..=b'9' | b'.' | b'+' | b'-' | b'e' | b'E'
+                    )
+                {
+                    index += 1;
+                }
+                if let Some(value) = std::str::from_utf8(&content[start..index])
+                    .ok()
+                    .and_then(|value| value.parse::<f32>().ok())
+                {
+                    numbers.push(value);
+                }
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'*' | b'\'' | b'"' => {
+                let start = index;
+                index += 1;
+                while index < content.len()
+                    && matches!(
+                        content[index],
+                        b'a'..=b'z' | b'A'..=b'Z' | b'*' | b'\'' | b'"'
+                    )
+                {
+                    index += 1;
+                }
+                let operator = String::from_utf8_lossy(&content[start..index]);
+                apply_pdf_text_operator(
+                    &operator, &numbers, &names, &strings, &mut font, &mut text, &mut ctm,
+                    &mut stack, parsed,
+                );
+                numbers.clear();
+                names.clear();
+                strings.clear();
+            }
+            _ => index += 1,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_pdf_text_operator(
+    operator: &str,
+    numbers: &[f32],
+    names: &[String],
+    strings: &[String],
+    font: &mut String,
+    text: &mut PdfTextState,
+    ctm: &mut PdfMatrix,
+    stack: &mut Vec<PdfMatrix>,
+    parsed: &mut PdfParsed,
+) {
+    let last = |count: usize| -> Option<&[f32]> {
+        (numbers.len() >= count).then(|| &numbers[numbers.len() - count..])
+    };
+    match operator {
+        "q" => stack.push(*ctm),
+        "Q" => {
+            if let Some(saved) = stack.pop() {
+                *ctm = saved;
+            }
+        }
+        "cm" => {
+            if let Some(values) = last(6) {
+                *ctm = ctm.concat(PdfMatrix {
+                    a: values[0],
+                    b: values[1],
+                    c: values[2],
+                    d: values[3],
+                    e: values[4],
+                    f: values[5],
+                });
+            }
+        }
+        "BT" => text.reset(),
+        "Tf" => {
+            if let Some(name) = names.last() {
+                *font = name.clone();
+            }
+            if let Some(size) = numbers.last() {
+                text.font_size = size.abs();
+            }
+        }
+        "Td" => {
+            if let Some(values) = last(2) {
+                text.line_matrix = text
+                    .line_matrix
+                    .concat(PdfMatrix::translation(values[0], values[1]));
+                text.matrix = text.line_matrix;
+            }
+        }
+        "TD" => {
+            if let Some(values) = last(2) {
+                text.leading = -values[1];
+                text.line_matrix = text
+                    .line_matrix
+                    .concat(PdfMatrix::translation(values[0], values[1]));
+                text.matrix = text.line_matrix;
+            }
+        }
+        "Tm" => {
+            if let Some(values) = last(6) {
+                text.line_matrix = PdfMatrix {
+                    a: values[0],
+                    b: values[1],
+                    c: values[2],
+                    d: values[3],
+                    e: values[4],
+                    f: values[5],
+                };
+                text.matrix = text.line_matrix;
+            }
+        }
+        "T*" => text.next_line(),
+        "Tj" => show_pdf_text(text, *ctm, strings, font, parsed),
+        "'" => {
+            text.next_line();
+            show_pdf_text(text, *ctm, strings, font, parsed);
+        }
+        "\"" => {
+            text.next_line();
+            show_pdf_text(text, *ctm, strings, font, parsed);
+        }
+        "TJ" => show_pdf_text(text, *ctm, strings, font, parsed),
+        _ => {}
+    }
+}
+
+fn show_pdf_text(
+    text: &mut PdfTextState,
+    ctm: PdfMatrix,
+    strings: &[String],
+    font: &str,
+    parsed: &mut PdfParsed,
+) {
+    for value in strings {
+        if value.is_empty() {
+            continue;
+        }
+        let family = pdf_font_family(font);
+        if !crate::eps::font_available(family) {
+            parsed.text = true;
+            continue;
+        }
+        let Some((subpaths, advance)) = crate::eps::outline_text(value, family, text.font_size)
+        else {
+            parsed.text = true;
+            continue;
+        };
+        let transform = text.matrix.concat(ctm);
+        for subpath in subpaths {
+            if subpath.points.len() < 2 {
+                continue;
+            }
+            let points = subpath
+                .points
+                .iter()
+                .map(|anchor| {
+                    transform.transform(P {
+                        x: anchor.pos[0],
+                        y: anchor.pos[1],
+                    })
+                })
+                .collect();
+            parsed.paths.push(PathShape {
+                points,
+                closed: subpath.closed,
+            });
+        }
+        text.matrix = text.matrix.concat(PdfMatrix::translation(advance, 0.0));
+    }
+}
+
+fn pdf_font_family(resource: &str) -> &str {
+    let name = resource.trim_start_matches('/');
+    if name.is_empty()
+        || (name.len() > 1
+            && name.starts_with('F')
+            && name[1..].chars().all(|c| c.is_ascii_digit()))
+    {
+        "Helvetica"
+    } else {
+        name
+    }
+}
+
+fn read_pdf_string(content: &[u8], start: usize) -> (String, usize) {
+    let mut bytes = Vec::new();
+    let mut depth = 0usize;
+    let mut index = start + 1;
+    while index < content.len() {
+        match content[index] {
+            b'\\' => {
+                index += 1;
+                if index >= content.len() {
+                    break;
+                }
+                let escaped = content[index];
+                match escaped {
+                    b'n' => bytes.push(b'\n'),
+                    b'r' => bytes.push(b'\r'),
+                    b't' => bytes.push(b'\t'),
+                    b'b' => bytes.push(8),
+                    b'f' => bytes.push(12),
+                    b'(' | b')' | b'\\' => bytes.push(escaped),
+                    b'\n' => {}
+                    b'0'..=b'7' => {
+                        let mut value = escaped - b'0';
+                        for _ in 0..2 {
+                            let Some(next) = content.get(index + 1) else {
+                                break;
+                            };
+                            if !(b'0'..=b'7').contains(next) {
+                                break;
+                            }
+                            value = value.saturating_mul(8) + (next - b'0');
+                            index += 1;
+                        }
+                        bytes.push(value);
+                    }
+                    _ => bytes.push(escaped),
+                }
+                index += 1;
+            }
+            b'(' => {
+                depth += 1;
+                bytes.push(b'(');
+                index += 1;
+            }
+            b')' => {
+                if depth == 0 {
+                    return (String::from_utf8_lossy(&bytes).into_owned(), index + 1);
+                }
+                depth -= 1;
+                bytes.push(b')');
+                index += 1;
+            }
+            byte => {
+                bytes.push(byte);
+                index += 1;
+            }
+        }
+    }
+    (String::from_utf8_lossy(&bytes).into_owned(), index)
+}
+
+fn read_pdf_hex_string(content: &[u8], start: usize) -> (String, usize) {
+    let mut nibbles = Vec::new();
+    let mut index = start + 1;
+    while index < content.len() && content[index] != b'>' {
+        if let Some(value) = (content[index] as char).to_digit(16) {
+            nibbles.push(value as u8);
+        }
+        index += 1;
+    }
+    let mut bytes = Vec::with_capacity(nibbles.len() / 2);
+    for pair in nibbles.chunks(2) {
+        let high = pair[0];
+        let low = pair.get(1).copied().unwrap_or(0);
+        bytes.push(high * 16 + low);
+    }
+    (
+        String::from_utf8_lossy(&bytes).into_owned(),
+        (index + 1).min(content.len()),
+    )
+}
+
+fn read_pdf_name(content: &[u8], start: usize) -> (String, usize) {
+    let mut index = start + 1;
+    while index < content.len() && !pdf_delimiter(content[index]) {
+        index += 1;
+    }
+    (
+        String::from_utf8_lossy(&content[start + 1..index]).into_owned(),
+        index,
+    )
+}
+
+fn read_pdf_array_strings(content: &[u8], start: usize, strings: &mut Vec<String>) -> usize {
+    let mut index = start + 1;
+    while index < content.len() {
+        match content[index] {
+            b']' => return index + 1,
+            b'(' => {
+                let (value, end) = read_pdf_string(content, index);
+                strings.push(value);
+                index = end;
+            }
+            b'<' => {
+                if content.get(index + 1) == Some(&b'<') {
+                    index = skip_pdf_dictionary(content, index);
+                } else {
+                    let (value, end) = read_pdf_hex_string(content, index);
+                    strings.push(value);
+                    index = end;
+                }
+            }
+            b'[' => index = read_pdf_array_strings(content, index, strings),
+            _ => index += 1,
+        }
+    }
+    index
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1151,7 +1547,7 @@ fn apply_pdf_operator(
             path.paint();
         }
         "W" | "W*" => parsed.clipping = true,
-        "BT" | "Tj" | "TJ" | "'" | "\"" => parsed.text = true,
+        "BT" | "Tj" | "TJ" | "'" | "\"" => {}
         "Do" => {
             parsed.images = true;
             parsed.forms = true;
@@ -1277,6 +1673,18 @@ mod tests {
     use super::*;
 
     const HEADER: &str = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n";
+
+    fn pdf_path(doc: &CanvasDoc) -> &VectorPath {
+        let id = doc.active_layer_id;
+        let layer = doc.layer(id).expect("layer");
+        let editor_core::LayerKind::Vector(vector) = &layer.kind else {
+            panic!("expected vector layer");
+        };
+        let VectorContent::Path { path, .. } = &vector.content else {
+            panic!("expected path");
+        };
+        path
+    }
 
     fn square_dxf() -> String {
         format!(
@@ -1430,17 +1838,100 @@ mod tests {
     }
 
     #[test]
-    fn reports_pdf_text_without_dropping_paths() {
+    fn outlines_pdf_text_without_dropping_paths() {
+        if editor_core::list_system_font_families().is_empty() {
+            return;
+        }
         let pdf = pdf_with_stream(
             "<< /Length 50 >>",
             b"BT /F1 12 Tf 10 10 Td (hello) Tj ET 0 0 m 20 0 l 20 20 l 0 20 l h S",
         );
         let imported = import_pdf_bytes(&pdf, "text.pdf").expect("import");
+
+        assert!(
+            !imported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("text")),
+            "{:?}",
+            imported.warnings
+        );
+        let subpaths = &pdf_path(&imported.doc).subpaths;
+        assert!(subpaths.len() > 1, "the rectangle and outlined text");
+    }
+
+    #[test]
+    fn outlines_pdf_text_with_its_rotation() {
+        if editor_core::list_system_font_families().is_empty() {
+            return;
+        }
+        let upright_content =
+            b"BT /F1 20 Tf 0 0 0 1 10 20 Tm (H) Tj ET 0 0 m 20 0 l 20 20 l 0 20 l h S";
+        let upright = pdf_with_stream(
+            &format!("<< /Length {} >>", upright_content.len()),
+            upright_content,
+        );
+        let rotated_content =
+            b"BT /F1 20 Tf 0.866 0.5 -0.5 0.866 10 20 Tm (H) Tj ET 0 0 m 20 0 l 20 20 l 0 20 l h S";
+        let rotated = pdf_with_stream(
+            &format!("<< /Length {} >>", rotated_content.len()),
+            rotated_content,
+        );
+        let upright = import_pdf_bytes(&upright, "upright.pdf").expect("upright text");
+        let rotated = import_pdf_bytes(&rotated, "rotated.pdf").expect("rotated text");
+        let upright_path = pdf_path(&upright.doc);
+        let rotated_path = pdf_path(&rotated.doc);
+
+        assert!(upright_path.subpaths.len() > 1, "the path and the glyph");
+        assert_eq!(upright_path.subpaths.len(), rotated_path.subpaths.len());
+        let upright_points: Vec<_> = upright_path.subpaths[1]
+            .points
+            .iter()
+            .map(|point| point.pos)
+            .collect();
+        let rotated_points: Vec<_> = rotated_path.subpaths[1]
+            .points
+            .iter()
+            .map(|point| point.pos)
+            .collect();
+        assert_ne!(upright_points, rotated_points, "rotation moves the glyphs");
+    }
+
+    #[test]
+    fn missing_pdf_font_warns_and_keeps_the_path() {
+        let pdf = pdf_with_stream(
+            "<< /Length 48 >>",
+            b"BT /DefinitelyMissingFont 20 Tf 10 20 Td (H) Tj ET 0 0 m 20 0 l 20 20 l 0 20 l h S",
+        );
+        let imported = import_pdf_bytes(&pdf, "missing-font.pdf").expect("the path imports");
+
         assert!(
             imported
                 .warnings
                 .iter()
-                .any(|warning| warning.contains("text"))
+                .any(|warning| warning.contains("font")),
+            "{:?}",
+            imported.warnings
         );
+        let subpaths = &pdf_path(&imported.doc).subpaths;
+        assert_eq!(subpaths.len(), 1, "the rectangle is still cut");
+        assert!(subpaths[0].closed);
+    }
+
+    #[test]
+    fn pdf_text_does_not_replace_the_existing_path() {
+        if editor_core::list_system_font_families().is_empty() {
+            return;
+        }
+        let pdf = pdf_with_stream(
+            "<< /Length 52 >>",
+            b"BT /F1 20 Tf 0 0 0 1 30 20 Tm (H) Tj ET 0 0 m 20 0 l 20 20 l 0 20 l h S",
+        );
+        let imported = import_pdf_bytes(&pdf, "path-and-text.pdf").expect("import");
+        let subpaths = &pdf_path(&imported.doc).subpaths;
+
+        assert!(subpaths.len() > 1, "the path and outlined text");
+        assert!(subpaths[0].closed);
+        assert_eq!(subpaths[0].points.len(), 4, "the path keeps its corners");
     }
 }

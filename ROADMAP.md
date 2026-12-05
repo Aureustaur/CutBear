@@ -1,6 +1,6 @@
 # CutBear Roadmap
 
-Last updated: 2026-12-04
+Last updated: 2026-12-05
 
 This document covers CutBear and the cutter-facing plotter surface. It is a
 planning document, not a release commitment. "Shipped" means the feature is in
@@ -42,10 +42,11 @@ verified on a physical cutter.
   inspection, preflight, protocol export, TCP send, and CUPS raw send.
 - New Project creation in the standalone app with physical size and units, and
   Add Artwork import that fits vector or image files into the current project.
-- PDF, PostScript/EPS, and DXF vector import with unit conversion and
-  explicit warnings for text, images, forms, unsupported entities, and
-  clipping. EPS curves, arcs, rounded corners, and outlined text stay exact
-  Bezier anchors.
+- PDF, Adobe Illustrator, PostScript/EPS, and DXF vector import with unit
+  conversion. SVG and PDF text is outlined into glyph contours through the
+  installed fonts, including rotated text, and EPS curves, arcs, rounded
+  corners, and outlined text stay exact Bezier anchors. Missing fonts, images,
+  forms, unsupported entities, and clipping are reported.
 
 ## Current Constraints
 
@@ -55,23 +56,18 @@ verified on a physical cutter.
   until tested on hardware, and other brands are not supported merely by
   importing their profile metadata.
 - Selected artwork uses the pixel selection boundary when a selection exists.
-- AI import, Boolean subtract/intersect/exclude controls, true-shape nesting,
-  native USB bulk transfer, and live carriage controls are not implemented
-  yet. PDF import is path-only and does not outline text, and EPS import
-  outlines show text through its findfont font but skips images and clipping.
+- True-shape nesting, native USB bulk transfer, and live carriage controls
+  are not implemented yet. EPS import outlines show text through its findfont
+  font but skips images and clipping, and text whose font is unavailable is
+  reported and skipped.
 
 ## Phase 1 Remaining
 
 The standalone core and production pipeline are in place. The next Phase 1
 slice is:
 
-1. Boolean subtract, intersect, and exclude controls for editable closed
-   paths; weld is shipped in the app and CLI.
-2. AI import, then SVG and PDF text outlining. PostScript/EPS paths and
-   show text already import as exact glyph curves, and CutBear text layers
-   cut true glyph outlines; SVG text is still reported and skipped.
-3. Native USB discovery and a send path beyond serial, TCP, and CUPS.
-4. Hardware verification of GP-GL and DMPL output on their target machines.
+1. Native USB discovery and a send path beyond serial, TCP, and CUPS.
+2. Hardware verification of GP-GL and DMPL output on their target machines.
 
 ## Ranked Roadmap
 
@@ -148,8 +144,9 @@ and reports unsupported features before sending.
 `editor-core` as Bezier subpaths with element and group transforms baked in.
 Filled open contours are closed, stroke-only contours stay open, and the
 plotter flattens the result with the same tolerance as editable paths. Clip
-paths, masks, filters, text, and embedded images are reported on the cut plan
-and shown in CutBear. There is no SVG text outlining yet.
+paths, masks, filters, and embedded images are reported on the cut plan and
+shown in CutBear. SVG text is outlined through the installed fonts; missing
+fonts are reported and only that text is skipped.
 
 ### 4. Object-aware Selected artwork
 
@@ -303,7 +300,7 @@ depends on it. Implementation order should still use the hardware-free work:
 
 1. Boolean operations for closed editable paths.
 2. Object-aware selected artwork and a preview overlay for cut order.
-3. AI import, then SVG and PDF text outlining.
+3. SVG and PDF text outlining.
 4. Calibration and serial diagnostics when the CM-24 is available.
 5. Native USB and live carriage controls after calibration.
 6. True-shape nesting and color separation after the queue and registration

@@ -822,7 +822,11 @@ fn with_glyph_engine<R>(f: impl FnOnce(&mut GlyphEngine) -> R) -> R {
 /// Outlines a PostScript string in text space: the baseline is at the origin
 /// and y points up. Returns the contours and the advance width in the same
 /// units as `size`.
-fn outline_text(text: &str, family_name: &str, size: f32) -> Option<(Vec<VectorSubpath>, f32)> {
+pub(crate) fn outline_text(
+    text: &str,
+    family_name: &str,
+    size: f32,
+) -> Option<(Vec<VectorSubpath>, f32)> {
     if size <= 0.0 {
         return None;
     }
@@ -852,6 +856,18 @@ fn outline_text(text: &str, family_name: &str, size: f32) -> Option<(Vec<VectorS
             }
         }
         (!subpaths.is_empty()).then_some((subpaths, advance))
+    })
+}
+
+/// Whether a font name maps to a usable installed family.
+pub(crate) fn font_available(name: &str) -> bool {
+    with_glyph_engine(|engine| match font_family(engine, name) {
+        Family::Name(base) => engine.font_system.db().faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(family, _)| family.eq_ignore_ascii_case(base))
+        }),
+        _ => true,
     })
 }
 

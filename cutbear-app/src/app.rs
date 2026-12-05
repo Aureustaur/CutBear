@@ -15,6 +15,7 @@ use cutbear_plotter::{
 };
 use cutbear_ui::{CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, show_cutbear_panel};
 
+use crate::autosave::AutosaveState;
 use crate::design_tools::DesignTools;
 use editor_core::{
     Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, LayerId, LayerKind, StrokeCap, StrokeJoin,
@@ -94,6 +95,7 @@ pub struct CutBearApp {
     doc: Option<CanvasDoc>,
     doc_path: Option<PathBuf>,
     doc_sequence: u64,
+    autosave: AutosaveState,
     cut: CutBearState,
     status: Option<String>,
     new_project: NewProjectDialog,
@@ -126,6 +128,7 @@ impl CutBearApp {
             doc: None,
             doc_path: None,
             doc_sequence: 0,
+            autosave: AutosaveState::system(),
             cut,
             status: Some(
                 "Create a new project, open a PhotoBear project, or drop in SVG, PDF, AI, DXF, EPS, or image artwork."
@@ -137,8 +140,38 @@ impl CutBearApp {
         };
         if let Some(path) = initial_files.first() {
             app.open_path(path);
+        } else {
+            app.restore_recovery();
         }
         app
+    }
+
+    /// Restores an autosave left by an unclean shutdown.
+    fn restore_recovery(&mut self) -> bool {
+        let snapshot = match self.autosave.load_recovery() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.autosave.discard_recovery();
+                self.status = Some(format!("Could not restore autosave: {error}"));
+                return false;
+            }
+        };
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
+        self.doc = Some(snapshot.doc);
+        self.doc_path = snapshot.source_path;
+        self.doc_sequence = self.doc_sequence.saturating_add(1);
+        self.cut = CutBearState::default();
+        self.cut.host_is_photobear = false;
+        if let Some(doc) = self.doc.as_mut() {
+            self.autosave.begin_recovered();
+            self.status = Some(format!(
+                "Recovered {} after an unexpected shutdown; autosave is active",
+                doc.name
+            ));
+        }
+        true
     }
 
     fn open_project_dialog(&mut self) {
@@ -450,6 +483,8 @@ impl CutBearApp {
         self.doc = Some(doc);
         self.doc_path = None;
         self.doc_sequence = self.doc_sequence.saturating_add(1);
+        self.autosave
+            .begin_new(self.doc.as_ref().expect("new project"));
         self.cut = CutBearState::default();
         self.cut.host_is_photobear = false;
         self.new_project.open = false;
@@ -599,6 +634,8 @@ impl CutBearApp {
                 self.doc = Some(doc);
                 self.doc_path = Some(path.to_path_buf());
                 self.doc_sequence = self.doc_sequence.saturating_add(1);
+                self.autosave
+                    .begin_saved(self.doc.as_mut().expect("opened document"));
                 self.cut = CutBearState::default();
                 self.cut.host_is_photobear = false;
                 self.status = Some(if import_warnings.is_empty() {
@@ -773,9 +810,16 @@ impl CutBearApp {
             }
             if let Some(doc) = &self.doc {
                 ui.separator();
+                let dirty = self.autosave.is_dirty(doc);
                 ui.label(
-                    RichText::new(format!("{}  {} x {} px", doc.name, doc.width, doc.height))
-                        .color(TEXT),
+                    RichText::new(format!(
+                        "{}{}  {} x {} px",
+                        doc.name,
+                        if dirty { " *" } else { "" },
+                        doc.width,
+                        doc.height
+                    ))
+                    .color(TEXT),
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -977,6 +1021,25 @@ impl eframe::App for CutBearApp {
         }
         self.show_new_project_dialog(&ctx);
         self.show_raster_import_dialog(&ctx);
+
+        let autosave_result = self
+            .doc
+            .as_mut()
+            .and_then(|doc| self.autosave.poll(doc, self.doc_path.as_deref()));
+        if let Some(Err(error)) = autosave_result {
+            self.status = Some(format!("Autosave failed: {error}"));
+        }
+        if self
+            .doc
+            .as_ref()
+            .is_some_and(|doc| self.autosave.is_dirty(doc))
+        {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.autosave.shutdown();
     }
 }
 
@@ -1431,6 +1494,7 @@ mod tests {
             doc: None,
             doc_path: None,
             doc_sequence: 0,
+            autosave: AutosaveState::disabled(),
             cut: CutBearState::default(),
             status: None,
             new_project: NewProjectDialog {
@@ -1721,6 +1785,62 @@ mod tests {
         assert_close(top_left[1], 0.0);
         assert_close(bottom_right[0], 250.0);
         assert_close(bottom_right[1], 100.0);
+    }
+
+    #[test]
+    fn autosave_recovers_a_crashed_project_on_the_next_launch() {
+        let dir =
+            std::env::temp_dir().join(format!("cutbear-launch-recovery-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = crate::autosave::RecoveryStore::new(dir.clone());
+        let source = dir.join("crashed-project.rpsd");
+
+        let mut first = app_for_new_project("Before crash", 2.0, 2.0, CutUnits::Inches);
+        first.create_new_project();
+        first.autosave = AutosaveState::with_store(store.clone(), Duration::ZERO);
+        first.doc_path = Some(source.clone());
+        let doc = first.doc.as_mut().expect("first project");
+        doc.name = "Recovered draft".to_string();
+        first.autosave.begin_new(doc);
+        first
+            .autosave
+            .save_now(doc, Some(&source))
+            .expect("save crash snapshot");
+        drop(first);
+
+        let mut next_launch = app_for_new_project("Untitled", 2.0, 2.0, CutUnits::Inches);
+        next_launch.autosave = AutosaveState::with_store(store, Duration::ZERO);
+        assert!(next_launch.restore_recovery());
+        let recovered = next_launch.doc.as_ref().expect("recovered project");
+        assert_eq!(recovered.name, "Recovered draft");
+        assert_eq!(next_launch.doc_path.as_deref(), Some(source.as_path()));
+        assert!(next_launch.autosave.is_dirty(recovered));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn illustrator_files_keep_pdf_path_behavior() {
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../compatibility/fixtures/artwork.pdf");
+        let path =
+            std::env::temp_dir().join(format!("cutbear-ai-import-{}.ai", std::process::id()));
+        std::fs::copy(&source, &path).expect("copy the shared PDF fixture");
+        let mut target = CanvasDoc::new_blank("Project", 300, 100, None);
+        target.dpi = 25.4;
+
+        let result = add_artwork_to_doc(&mut target, &path);
+        let _ = std::fs::remove_file(&path);
+        let (count, warnings) = result.expect("AI should import through the PDF path reader");
+
+        assert!(count > 0);
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.contains("not a vector")),
+            "{:?}",
+            warnings
+        );
     }
 
     #[test]

@@ -2,8 +2,9 @@
 //!
 //! Element and group transforms are baked into every point. Filled paths are
 //! closed to match how the fill is drawn, while stroke-only paths stay open.
-//! Zero-opacity groups and fills are skipped, and unsupported features are
-//! reported once each.
+//! Text is outlined through the installed fonts, and zero-opacity groups and
+//! fills are skipped. Missing fonts and unsupported features are reported once
+//! each.
 
 use editor_core::{AnchorPoint, VectorPath, VectorSubpath};
 use resvg::{tiny_skia, usvg};
@@ -11,8 +12,8 @@ use resvg::{tiny_skia, usvg};
 /// SVG features that direct cutting cannot apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SvgCutFeature {
-    /// Text nodes are not converted to cutter paths.
-    Text,
+    /// Text had no usable font, so its glyphs could not be outlined.
+    MissingTextFont,
     /// Group masks are ignored.
     Masks,
     /// Group clip paths are ignored.
@@ -27,7 +28,9 @@ impl SvgCutFeature {
     /// Operator-facing description of how the feature affects the cut.
     pub const fn message(self) -> &'static str {
         match self {
-            Self::Text => "text is not cut; outline the text to paths first",
+            Self::MissingTextFont => {
+                "text was skipped because its font is not available; install the font or outline the text"
+            }
             Self::Masks => "masks are ignored; unclipped geometry is cut",
             Self::ClipPaths => "clip paths are ignored; unclipped geometry is cut",
             Self::Images => "embedded images are not cut",
@@ -57,17 +60,145 @@ pub struct SvgCutGeometry {
 /// as cutter geometry; the visible path geometry is still returned and each
 /// unsupported feature is reported for the operator.
 pub fn svg_cut_geometry(raw_svg: &str) -> Result<SvgCutGeometry, String> {
-    let opts = usvg::Options::default();
-    let tree = usvg::Tree::from_str(raw_svg, &opts).map_err(|e| format!("SVG parse error: {e}"))?;
+    svg_cut_geometry_with_fonts(raw_svg, true)
+}
+
+fn svg_cut_geometry_with_fonts(
+    raw_svg: &str,
+    load_system_fonts: bool,
+) -> Result<SvgCutGeometry, String> {
+    let mut opts = usvg::Options::default();
+    opts.font_resolver.select_font = Box::new(no_fallback_font_selector);
+    if load_system_fonts {
+        opts.fontdb_mut().load_system_fonts();
+    }
+    let missing_text_font =
+        raw_svg.contains("<text") && (!load_system_fonts || text_font_missing(raw_svg, &opts));
+    svg_cut_geometry_with_options(raw_svg, &opts, missing_text_font)
+}
+
+fn svg_cut_geometry_with_options(
+    raw_svg: &str,
+    opts: &usvg::Options<'_>,
+    missing_text_font: bool,
+) -> Result<SvgCutGeometry, String> {
+    let tree = usvg::Tree::from_str(raw_svg, opts).map_err(|e| format!("SVG parse error: {e}"))?;
     let mut geometry = SvgCutGeometry::default();
-    // usvg converts text to paths and drops it when no font can be resolved.
-    // Keep the warning available for text-only imports instead of reporting a
-    // generic empty cut.
-    if raw_svg.contains("<text") {
-        note_svg_feature(&mut geometry, SvgCutFeature::Text);
+    if missing_text_font {
+        note_svg_feature(&mut geometry, SvgCutFeature::MissingTextFont);
     }
     collect_svg_group(tree.root(), &mut geometry);
     Ok(geometry)
+}
+
+/// Whether any `<text>` element asks for a font that is not in `opts`.
+///
+/// `usvg` drops unresolvable text before it reaches the flattened tree, so the
+/// missing-font warning has to be decided from the source markup first.
+fn text_font_missing(raw_svg: &str, opts: &usvg::Options<'_>) -> bool {
+    raw_svg.split("<text").skip(1).any(|fragment| {
+        let Some(tag_end) = fragment.find('>') else {
+            return true;
+        };
+        let tag = &fragment[..tag_end];
+        let family = attribute_value(tag, "font-family").unwrap_or(&opts.font_family);
+        !font_family_available(&opts.fontdb, family)
+    })
+}
+
+fn attribute_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    tag.match_indices(name).find_map(|(index, _)| {
+        if index > 0 && !tag.as_bytes()[index - 1].is_ascii_whitespace() {
+            return None;
+        }
+        let rest = tag[index + name.len()..].trim_start();
+        let rest = rest.strip_prefix('=')?.trim_start();
+        let quote = rest.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let value = &rest[quote.len_utf8()..];
+        let end = value.find(quote)?;
+        Some(&value[..end])
+    })
+}
+
+fn font_family_available(db: &usvg::fontdb::Database, family_list: &str) -> bool {
+    family_list.split(',').any(|family| {
+        let family = family.trim().trim_matches(['\'', '"']);
+        let generic = match family.to_ascii_lowercase().as_str() {
+            "serif" => Some(usvg::fontdb::Family::Serif),
+            "sans-serif" => Some(usvg::fontdb::Family::SansSerif),
+            "cursive" => Some(usvg::fontdb::Family::Cursive),
+            "fantasy" => Some(usvg::fontdb::Family::Fantasy),
+            "monospace" => Some(usvg::fontdb::Family::Monospace),
+            _ => None,
+        };
+        let families = [generic.unwrap_or(usvg::fontdb::Family::Name(family))];
+        let query = usvg::fontdb::Query {
+            families: &families,
+            weight: usvg::fontdb::Weight::NORMAL,
+            stretch: usvg::fontdb::Stretch::Normal,
+            style: usvg::fontdb::Style::Normal,
+        };
+        db.query(&query).is_some()
+    })
+}
+
+/// Selects a font only from the requested families.
+///
+/// `usvg`'s default selector appends a serif font, so a missing family is
+/// silently outlined with an unrelated face. Text that asks for a font we do not
+/// have should be reported as missing instead.
+fn no_fallback_font_selector(
+    font: &usvg::Font,
+    db: &mut std::sync::Arc<usvg::fontdb::Database>,
+) -> Option<usvg::fontdb::ID> {
+    let families: Vec<_> = font
+        .families()
+        .iter()
+        .map(|family| match family {
+            usvg::FontFamily::Serif => usvg::fontdb::Family::Serif,
+            usvg::FontFamily::SansSerif => usvg::fontdb::Family::SansSerif,
+            usvg::FontFamily::Cursive => usvg::fontdb::Family::Cursive,
+            usvg::FontFamily::Fantasy => usvg::fontdb::Family::Fantasy,
+            usvg::FontFamily::Monospace => usvg::fontdb::Family::Monospace,
+            usvg::FontFamily::Named(name) => usvg::fontdb::Family::Name(name),
+        })
+        .collect();
+    let stretch = match font.stretch() {
+        usvg::FontStretch::UltraCondensed => usvg::fontdb::Stretch::UltraCondensed,
+        usvg::FontStretch::ExtraCondensed => usvg::fontdb::Stretch::ExtraCondensed,
+        usvg::FontStretch::Condensed => usvg::fontdb::Stretch::Condensed,
+        usvg::FontStretch::SemiCondensed => usvg::fontdb::Stretch::SemiCondensed,
+        usvg::FontStretch::Normal => usvg::fontdb::Stretch::Normal,
+        usvg::FontStretch::SemiExpanded => usvg::fontdb::Stretch::SemiExpanded,
+        usvg::FontStretch::Expanded => usvg::fontdb::Stretch::Expanded,
+        usvg::FontStretch::ExtraExpanded => usvg::fontdb::Stretch::ExtraExpanded,
+        usvg::FontStretch::UltraExpanded => usvg::fontdb::Stretch::UltraExpanded,
+    };
+    let style = match font.style() {
+        usvg::FontStyle::Normal => usvg::fontdb::Style::Normal,
+        usvg::FontStyle::Italic => usvg::fontdb::Style::Italic,
+        usvg::FontStyle::Oblique => usvg::fontdb::Style::Oblique,
+    };
+    let query = usvg::fontdb::Query {
+        families: &families,
+        weight: usvg::fontdb::Weight(font.weight()),
+        stretch,
+        style,
+    };
+    db.query(&query)
+}
+
+#[cfg(test)]
+fn svg_cut_geometry_with_test_font(raw_svg: &str) -> Result<SvgCutGeometry, String> {
+    let mut opts = usvg::Options::default();
+    opts.font_resolver.select_font = Box::new(no_fallback_font_selector);
+    opts.fontdb_mut()
+        .load_font_data(include_bytes!("../tests/fixtures/CutBearTestSans.ttf").to_vec());
+    let missing_text_font = raw_svg.contains("<text") && text_font_missing(raw_svg, &opts);
+    svg_cut_geometry_with_options(raw_svg, &opts, missing_text_font)
 }
 
 fn collect_svg_group(group: &usvg::Group, out: &mut SvgCutGeometry) {
@@ -102,7 +233,13 @@ fn collect_svg_group(group: &usvg::Group, out: &mut SvgCutGeometry) {
                 out.path_count += 1;
                 out.path.subpaths.extend(extracted.subpaths);
             }
-            usvg::Node::Text(_) => note_svg_feature(out, SvgCutFeature::Text),
+            usvg::Node::Text(text) => {
+                let before = out.path_count;
+                collect_svg_group(text.flattened(), out);
+                if out.path_count == before {
+                    note_svg_feature(out, SvgCutFeature::MissingTextFont);
+                }
+            }
             usvg::Node::Image(_) => note_svg_feature(out, SvgCutFeature::Images),
         }
     }
@@ -228,4 +365,80 @@ fn map_svg_point(transform: tiny_skia::Transform, point: tiny_skia::Point) -> [f
         transform.sx * point.x + transform.kx * point.y + transform.tx,
         transform.ky * point.x + transform.sy * point.y + transform.ty,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_svg(attributes: &str) -> String {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+                <text x="10" y="30" font-family="CutBearTestSans" font-size="12" {attributes}>A</text>
+            </svg>"##
+        )
+    }
+
+    #[test]
+    fn outlines_svg_text_with_its_rotation() {
+        let upright =
+            svg_cut_geometry_with_test_font(&text_svg("")).expect("upright text outlines");
+        let rotated = svg_cut_geometry_with_test_font(&text_svg("transform=\"rotate(30 10 30)\""))
+            .expect("rotated text outlines");
+
+        assert_eq!(upright.path_count, 1);
+        assert_eq!(rotated.path_count, 1);
+        assert!(!upright.path.subpaths.is_empty());
+        assert_eq!(upright.path.subpaths.len(), rotated.path.subpaths.len());
+        let upright_points: Vec<_> = upright.path.subpaths[0]
+            .points
+            .iter()
+            .map(|point| point.pos)
+            .collect();
+        let rotated_points: Vec<_> = rotated.path.subpaths[0]
+            .points
+            .iter()
+            .map(|point| point.pos)
+            .collect();
+        assert_ne!(upright_points, rotated_points, "rotation moves the glyphs");
+        assert!(upright.warnings.is_empty(), "{:?}", upright.warnings);
+        assert!(rotated.warnings.is_empty(), "{:?}", rotated.warnings);
+    }
+
+    #[test]
+    fn missing_svg_font_warns_and_leaves_paths_untouched() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+            <rect x="0" y="0" width="10" height="10" fill="#000"/>
+            <text x="10" y="30" font-family="sans-serif" font-size="12">A</text>
+        </svg>"##;
+        let geometry = svg_cut_geometry_with_fonts(svg, false).expect("the path still imports");
+
+        assert_eq!(geometry.path_count, 1);
+        assert_eq!(geometry.path.subpaths.len(), 1);
+        assert!(
+            geometry.warnings.contains(&SvgCutFeature::MissingTextFont),
+            "{:?}",
+            geometry.warnings
+        );
+    }
+
+    #[test]
+    fn outlining_text_does_not_change_path_geometry() {
+        let path_only = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+            <rect x="0" y="0" width="10" height="10" fill="#000"/>
+        </svg>"##;
+        let with_text = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+            <rect x="0" y="0" width="10" height="10" fill="#000"/>
+            <text x="20" y="30" font-family="CutBearTestSans" font-size="12">B</text>
+        </svg>"##;
+        let path_only = svg_cut_geometry_with_test_font(path_only).expect("path imports");
+        let with_text = svg_cut_geometry_with_test_font(with_text).expect("text outlines");
+
+        assert_eq!(path_only.path_count, 1);
+        assert_eq!(with_text.path_count, 2);
+        assert_eq!(
+            path_only.path.subpaths[0].points, with_text.path.subpaths[0].points,
+            "the existing path keeps its exact anchors"
+        );
+    }
 }

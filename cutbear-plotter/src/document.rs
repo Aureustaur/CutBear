@@ -4,9 +4,10 @@
 //! Editable [`VectorContent::Path`] layers and imported
 //! [`VectorContent::Svg`] layers are cut directly. SVG path elements are
 //! extracted from the parsed tree in `editor-core` with their transforms baked
-//! in; unsupported text, clip paths, masks, filters, and images are reported on
-//! the plan. Raster artwork and selections are traced to closed outlines before
-//! the shared placement and validation pass.
+//! in, and text is outlined through the installed fonts. Missing fonts, clip
+//! paths, masks, filters, and images are reported on the plan. Raster artwork
+//! and selections are traced to closed outlines before the shared placement and
+//! validation pass.
 
 use std::collections::HashMap;
 
@@ -1570,10 +1571,10 @@ mod tests {
     }
 
     #[test]
-    fn svg_without_cut_geometry_keeps_its_warnings_in_the_error() {
+    fn text_only_svg_with_a_missing_font_is_reported() {
         let mut doc = path_doc(100, 100);
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
-            <text x="10" y="20">Outline me</text>
+            <text x="10" y="20" font-family="CutBearMissingFont">Outline me</text>
         </svg>"##;
         let id = doc.add_vector_layer(
             "Text logo",
@@ -1584,23 +1585,19 @@ mod tests {
             Affine2D::IDENTITY,
         );
 
-        let error = build_cut_plan(
+        let result = build_cut_plan(
             &doc,
             &[id],
             CutLayout::default(),
             CutterSettings::new(80, 100),
-        )
-        .expect_err("text-only SVG should not produce a cut");
-
-        match error {
-            PlotterError::NoCutGeometry { warnings } => {
-                assert!(
-                    warnings
-                        .iter()
-                        .any(|warning| warning.contains("text is not cut")),
-                    "missing text warning: {warnings:?}"
-                );
-            }
+        );
+        match result.expect_err("text without a font should not produce a cut") {
+            PlotterError::NoCutGeometry { warnings } => assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains("font is not available")),
+                "missing font warning: {warnings:?}"
+            ),
             other => panic!("unexpected error: {other:?}"),
         }
     }
