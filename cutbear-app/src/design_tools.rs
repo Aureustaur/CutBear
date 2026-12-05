@@ -11,7 +11,7 @@
 //! document pixels at the project resolution, so a 12 mm letter stays 12 mm on
 //! the sheet at every dpi.
 
-use cutbear_core::{Bounds, offset_polylines, registration_marks};
+use cutbear_core::{BooleanOp, Bounds, boolean, offset_polylines, registration_marks};
 use cutbear_plotter::flatten_path;
 use cutbear_plotter::text_outline::outline_paths;
 use cutbear_plotter::{build_cut_plan, cut_layers};
@@ -59,6 +59,10 @@ pub(crate) struct DesignTools {
     type_error: Option<String>,
     offset_message: Option<String>,
     offset_error: Option<String>,
+    /// Second vector path layer for a Boolean operation.
+    boolean_operand: Option<LayerId>,
+    boolean_message: Option<String>,
+    boolean_error: Option<String>,
     mark_message: Option<String>,
     mark_error: Option<String>,
 }
@@ -79,6 +83,9 @@ impl Default for DesignTools {
             type_error: None,
             offset_message: None,
             offset_error: None,
+            boolean_operand: None,
+            boolean_message: None,
+            boolean_error: None,
             mark_message: None,
             mark_error: None,
         }
@@ -190,6 +197,77 @@ impl DesignTools {
         ui.label(
             RichText::new(
                 "Offsets the active vector layer into a new layer, so the original stays editable. Select a traced image or type outline first.",
+            )
+            .small()
+            .color(TEXT_MUTED),
+        );
+
+        ui.add_space(6.0);
+        section(ui, "Boolean");
+        if let Some(error) = &self.boolean_error {
+            ui.label(RichText::new(error).small().color(ERROR));
+        }
+        if let Some(message) = &self.boolean_message {
+            ui.label(RichText::new(message).small().color(TEXT_MUTED));
+        }
+        let subject = doc.active_layer_id;
+        let subject_is_path = doc
+            .active_layer()
+            .is_some_and(|layer| layer.visible && layer.as_vector().is_some());
+        let options: Vec<(LayerId, String)> = doc
+            .layers
+            .iter()
+            .filter(|layer| layer.id != subject && layer.visible)
+            .filter(|layer| layer.as_vector().is_some())
+            .map(|layer| (layer.id, layer.name.clone()))
+            .collect();
+        if self
+            .boolean_operand
+            .is_some_and(|id| !options.iter().any(|(candidate, _)| *candidate == id))
+        {
+            self.boolean_operand = None;
+        }
+        let operand_name = self
+            .boolean_operand
+            .and_then(|id| options.iter().find(|(candidate, _)| *candidate == id))
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| "Second layer".to_string());
+        let mut operand = self.boolean_operand;
+        ui.horizontal(|ui| {
+            ui.label("With");
+            egui::ComboBox::from_id_salt("cutbear_boolean_operand")
+                .selected_text(operand_name)
+                .show_ui(ui, |ui| {
+                    for (id, name) in &options {
+                        ui.selectable_value(&mut operand, Some(*id), name.as_str());
+                    }
+                });
+        });
+        self.boolean_operand = operand;
+        let can_apply = subject_is_path && self.boolean_operand.is_some();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(can_apply, egui::Button::new("Subtract"))
+                .clicked()
+            {
+                self.apply_boolean(doc, BooleanOp::Subtract);
+            }
+            if ui
+                .add_enabled(can_apply, egui::Button::new("Intersect"))
+                .clicked()
+            {
+                self.apply_boolean(doc, BooleanOp::Intersect);
+            }
+            if ui
+                .add_enabled(can_apply, egui::Button::new("Exclude"))
+                .clicked()
+            {
+                self.apply_boolean(doc, BooleanOp::Exclude);
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Combines the active vector layer with the chosen layer and replaces both with the result. Only closed editable paths can be combined.",
             )
             .small()
             .color(TEXT_MUTED),
@@ -410,6 +488,34 @@ impl DesignTools {
             }
         }
     }
+
+    fn apply_boolean(&mut self, doc: &mut CanvasDoc, op: BooleanOp) {
+        let Some(operand) = self.boolean_operand else {
+            self.boolean_message = None;
+            self.boolean_error = Some("Choose the second vector layer".to_string());
+            return;
+        };
+        let subject = doc.active_layer_id;
+        match boolean_layers(doc, op, subject, operand) {
+            Ok((contours, warnings)) => {
+                self.boolean_error = None;
+                let mut message = format!("{} left {contours} contour(s)", op.label());
+                if !warnings.is_empty() {
+                    message.push_str(&format!(
+                        " with {} warning(s): {}",
+                        warnings.len(),
+                        warnings.join("; ")
+                    ));
+                }
+                self.boolean_message = Some(message);
+                self.boolean_operand = None;
+            }
+            Err(error) => {
+                self.boolean_message = None;
+                self.boolean_error = Some(error);
+            }
+        }
+    }
 }
 
 fn section(ui: &mut egui::Ui, label: &str) {
@@ -609,6 +715,85 @@ fn offset_active_layer(
     Ok((contours, result.warnings))
 }
 
+/// Applies a Boolean operation to two editable vector path layers, adds the
+/// result, and removes both inputs so the canvas has one combined layer.
+fn boolean_layers(
+    doc: &mut CanvasDoc,
+    op: BooleanOp,
+    subject: LayerId,
+    operand: LayerId,
+) -> Result<(usize, Vec<String>), String> {
+    if subject == operand {
+        return Err("Choose a different layer for the second shape".to_string());
+    }
+    let (subject_name, subject_path, fill, stroke, subject_transform) = {
+        let layer = doc
+            .layer(subject)
+            .ok_or_else(|| "The active layer disappeared".to_string())?;
+        if !layer.visible {
+            return Err("Show the active layer before combining it".to_string());
+        }
+        let vector = layer.as_vector().ok_or_else(|| {
+            "Select an editable vector layer; traced images and converted type are vector layers"
+                .to_string()
+        })?;
+        let VectorContent::Path { path, fill, stroke } = &vector.content else {
+            return Err(
+                "Imported SVG layers cannot be combined; add the artwork as a path first"
+                    .to_string(),
+            );
+        };
+        if !path.subpaths.iter().any(|subpath| subpath.closed) {
+            return Err("Boolean needs at least one closed path".to_string());
+        }
+        (
+            layer.name.clone(),
+            path.clone(),
+            fill.clone(),
+            stroke.clone(),
+            vector.transform,
+        )
+    };
+    let (operand_name, operand_path, operand_transform) = {
+        let layer = doc
+            .layer(operand)
+            .ok_or_else(|| "The second layer disappeared".to_string())?;
+        if !layer.visible {
+            return Err("Show the second layer before combining it".to_string());
+        }
+        let vector = layer
+            .as_vector()
+            .ok_or_else(|| "Choose an editable vector layer as the second shape".to_string())?;
+        let VectorContent::Path { path, .. } = &vector.content else {
+            return Err("The second layer is an imported SVG; add it as a path first".to_string());
+        };
+        (layer.name.clone(), path.clone(), vector.transform)
+    };
+    let mm = mm_per_px(doc);
+    let tolerance = mm_to_px(0.05, mm).max(0.01);
+    let subject_polylines = flatten_path(&subject_path, subject_transform, tolerance);
+    let operand_polylines = flatten_path(&operand_path, operand_transform, tolerance);
+    let result = boolean(op, &subject_polylines, &operand_polylines);
+    if result.polylines.is_empty() {
+        let mut message = format!("{} left no drawable contour", op.label());
+        if !result.warnings.is_empty() {
+            message.push_str(&format!(": {}", result.warnings.join("; ")));
+        }
+        return Err(message);
+    }
+    let path = polylines_to_vector_path(&result.polylines);
+    let contours = path.subpaths.len();
+    let id = doc.add_vector_layer(
+        format!("{subject_name} {} {operand_name}", op.label()),
+        VectorContent::Path { path, fill, stroke },
+        Affine2D::IDENTITY,
+    );
+    doc.delete_layer(subject);
+    doc.delete_layer(operand);
+    doc.active_layer_id = id;
+    Ok((contours, result.warnings))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,5 +949,53 @@ mod tests {
         let error = offset_active_layer(&mut doc, 1.0, 1.0).expect_err("type is not a path");
 
         assert!(error.contains("vector layer"));
+    }
+
+    fn add_square(doc: &mut CanvasDoc, name: &str, x: f32, y: f32, size: f32) -> LayerId {
+        doc.add_vector_layer(
+            name,
+            VectorContent::Path {
+                path: VectorPath::rectangle(x, y, size, size, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        )
+    }
+
+    #[test]
+    fn boolean_controls_replace_both_layers_with_the_result() {
+        for op in [
+            BooleanOp::Subtract,
+            BooleanOp::Intersect,
+            BooleanOp::Exclude,
+        ] {
+            let mut doc = doc();
+            let subject = add_square(&mut doc, "Subject", 0.0, 0.0, 20.0);
+            let operand = add_square(&mut doc, "Operand", 10.0, 0.0, 20.0);
+            doc.active_layer_id = subject;
+
+            let (contours, warnings) =
+                boolean_layers(&mut doc, op, subject, operand).expect("the squares combine");
+
+            assert!(contours >= 1, "{op:?} left no contour");
+            assert!(warnings.is_empty(), "{op:?}: {warnings:?}");
+            assert!(doc.layer(subject).is_none(), "the subject is consumed");
+            assert!(doc.layer(operand).is_none(), "the operand is consumed");
+            let result = doc.active_layer().expect("the result is active");
+            assert!(result.is_vector());
+            assert!(result.name.contains(op.label()));
+        }
+    }
+
+    #[test]
+    fn boolean_needs_two_different_layers() {
+        let mut doc = doc();
+        let subject = add_square(&mut doc, "Subject", 0.0, 0.0, 20.0);
+        let operand = add_square(&mut doc, "Operand", 10.0, 0.0, 20.0);
+        doc.active_layer_id = subject;
+
+        assert!(boolean_layers(&mut doc, BooleanOp::Subtract, subject, subject).is_err());
+        assert!(boolean_layers(&mut doc, BooleanOp::Subtract, subject, operand).is_ok());
     }
 }
