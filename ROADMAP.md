@@ -45,9 +45,11 @@ No release has been cut for these yet, so they are in `main` and covered by
   capture, and `replay` sends those bytes unchanged. Control bytes are escaped
   so GP-GL's ETX survives the round trip.
 - A capture/replay corpus in `compatibility/captures` for HP-GL, GP-GL, and
-  DMPL. Every capture replays byte-for-byte, and the synthetic streams match
-  their encoders. Physical acceptance is still hardware-gated: no capture has
-  been recorded from a real cutter yet.
+  DMPL plus a two-pass cut and a score-then-cut flow. Every capture replays
+  byte-for-byte; the synthetic streams match their encoders, the multipass
+  capture checks its repeated path, and the flow checks its score settings and
+  score-before-cut composition. Physical acceptance is still hardware-gated:
+  no capture has been recorded from a real cutter yet.
 
 ## Shipped in 0.1.5
 

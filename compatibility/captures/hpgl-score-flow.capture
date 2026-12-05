@@ -1,0 +1,21 @@
+# CutBear recorded cutter session.
+# Synthetic score-then-cut flow: a score line at force 30, then the square at
+# force 80. Replace it with a real capture after hardware acceptance.
+version = 1
+profile = corpus-hpgl-score-flow
+name = Corpus HP-GL score then cut
+protocol = hpgl
+force_gf = 80
+speed_mm_s = 100
+passes = 1
+flow = score+cut
+score_force_gf = 30
+score_speed_mm_s = 60
+baud_rate = 9600
+parity = none
+stop_bits = 1
+flow_control = rts_cts
+write_timeout_ms = 2000
+bytes = 122
+---
+IN;PU;SP1;!FS30;VS6;PA;PU0,400;PD1200,400;PU;IN;PU;SP1;!FS80;VS10;PA;PU400,400;PD800,400;PD800,800;PD400,800;PD400,400;PU;

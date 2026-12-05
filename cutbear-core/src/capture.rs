@@ -14,6 +14,9 @@
 //! force_gf = 80
 //! speed_mm_s = 100
 //! passes = 1
+//! flow = score+cut
+//! score_force_gf = 30
+//! score_speed_mm_s = 60
 //! baud_rate = 9600
 //! parity = none
 //! stop_bits = 1
@@ -28,6 +31,10 @@
 //! control characters, and `\xNN` is one byte. Everything after the `---` line
 //! belongs to the stream, so a comment marker in a command cannot truncate it.
 //! Replay writes those bytes unchanged; it never re-encodes the job.
+//!
+//! A `flow = score+cut` capture holds the score job's stream followed by its
+//! outline's stream, with both score settings in the header. `passes` describes
+//! the outline. A cut capture omits both settings.
 
 use std::fmt;
 
@@ -43,6 +50,35 @@ pub const CAPTURE_VERSION: u32 = 1;
 /// Line that separates the header from the escaped stream.
 pub const CAPTURE_HEADER_END: &str = "---";
 
+/// What a captured stream contains.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureFlow {
+    /// One cut job.
+    #[default]
+    Cut,
+    /// A score job followed by its outline on the same loaded media.
+    ScoreThenCut,
+}
+
+impl CaptureFlow {
+    /// Stable key used by the capture header.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Cut => "cut",
+            Self::ScoreThenCut => "score+cut",
+        }
+    }
+
+    /// Parses a flow key.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "cut" => Some(Self::Cut),
+            "score+cut" | "score_then_cut" => Some(Self::ScoreThenCut),
+            _ => None,
+        }
+    }
+}
+
 /// One recorded cutter session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionCapture {
@@ -56,6 +92,10 @@ pub struct SessionCapture {
     pub settings: CutterSettings,
     /// Number of passes the job requested.
     pub passes: u8,
+    /// What the captured stream contains.
+    pub flow: CaptureFlow,
+    /// Score force and speed when the flow starts with a score job.
+    pub score: Option<CutterSettings>,
     /// Serial settings needed to replay the stream on that machine.
     pub serial: SerialConfig,
     /// Exact command stream that was sent.
@@ -71,9 +111,18 @@ impl SessionCapture {
             protocol: profile.protocol,
             settings: job.settings,
             passes: job.passes.clamp(1, 10),
+            flow: CaptureFlow::Cut,
+            score: None,
             serial: profile.serial,
             stream,
         }
+    }
+
+    /// Marks the capture as a score job followed by its outline.
+    pub fn with_score(mut self, score: CutterSettings) -> Self {
+        self.flow = CaptureFlow::ScoreThenCut;
+        self.score = Some(score);
+        self
     }
 
     /// The capture file text, including the escaped stream.
@@ -86,6 +135,13 @@ impl SessionCapture {
         out.push_str(&format!("force_gf = {}\n", self.settings.force_gf));
         out.push_str(&format!("speed_mm_s = {}\n", self.settings.speed_mm_s));
         out.push_str(&format!("passes = {}\n", self.passes));
+        if self.flow != CaptureFlow::Cut {
+            out.push_str(&format!("flow = {}\n", self.flow.key()));
+        }
+        if let Some(score) = self.score {
+            out.push_str(&format!("score_force_gf = {}\n", score.force_gf));
+            out.push_str(&format!("score_speed_mm_s = {}\n", score.speed_mm_s));
+        }
         out.push_str(&format!("baud_rate = {}\n", self.serial.baud_rate));
         out.push_str(&format!("parity = {}\n", parity_key(self.serial.parity)));
         out.push_str(&format!("stop_bits = {}\n", self.serial.stop_bits));
@@ -115,6 +171,9 @@ impl SessionCapture {
         let mut force = None;
         let mut speed = None;
         let mut passes = None;
+        let mut flow = None;
+        let mut score_force = None;
+        let mut score_speed = None;
         let mut baud_rate = None;
         let mut parity = None;
         let mut stop_bits = None;
@@ -179,6 +238,21 @@ impl SessionCapture {
                     }
                     passes = Some(value);
                 }
+                "flow" => {
+                    flow = Some(CaptureFlow::from_key(value).ok_or_else(|| {
+                        CaptureError::NotAChoice {
+                            key: "flow",
+                            value: value.to_string(),
+                            line: line_number,
+                        }
+                    })?);
+                }
+                "score_force_gf" => {
+                    score_force = Some(number::<u16>("score_force_gf", value, line_number)?);
+                }
+                "score_speed_mm_s" => {
+                    score_speed = Some(number::<u16>("score_speed_mm_s", value, line_number)?);
+                }
                 "baud_rate" => baud_rate = Some(number::<u32>("baud_rate", value, line_number)?),
                 "parity" => {
                     parity = Some(SerialParity::from_key(value).ok_or_else(|| {
@@ -219,6 +293,26 @@ impl SessionCapture {
         let force = required(force, "force_gf")?;
         let speed = required(speed, "speed_mm_s")?;
         let passes = required(passes, "passes")?;
+        let flow = flow.unwrap_or_default();
+        let score = match flow {
+            CaptureFlow::Cut => {
+                if score_force.is_some() {
+                    return Err(CaptureError::Unexpected {
+                        key: "score_force_gf",
+                    });
+                }
+                if score_speed.is_some() {
+                    return Err(CaptureError::Unexpected {
+                        key: "score_speed_mm_s",
+                    });
+                }
+                None
+            }
+            CaptureFlow::ScoreThenCut => Some(CutterSettings::new(
+                required(score_force, "score_force_gf")?,
+                required(score_speed, "score_speed_mm_s")?,
+            )),
+        };
         let baud_rate = required(baud_rate, "baud_rate")?;
         let parity = required(parity, "parity")?;
         let flow_control = required(flow_control, "flow_control")?;
@@ -247,6 +341,8 @@ impl SessionCapture {
             protocol,
             settings: CutterSettings::new(force, speed),
             passes,
+            flow,
+            score,
             serial: SerialConfig {
                 baud_rate,
                 parity,
@@ -413,6 +509,11 @@ pub enum CaptureError {
         /// Lower-case key name.
         key: &'static str,
     },
+    /// A cut-only capture carries a key that belongs to a score flow.
+    Unexpected {
+        /// Lower-case key name.
+        key: &'static str,
+    },
     /// Writing the recorded stream failed.
     Transport(String),
 }
@@ -445,6 +546,9 @@ impl fmt::Display for CaptureError {
                 )
             }
             Self::OutOfRange { key } => write!(out, "{key} is outside the recorded range"),
+            Self::Unexpected { key } => {
+                write!(out, "a cut capture cannot carry {key}")
+            }
             Self::Transport(message) => write!(out, "replay failed: {message}"),
         }
     }
@@ -481,6 +585,28 @@ mod tests {
         let job = square_job();
         let stream = encode_protocol(protocol, &profile, &job).expect("the job encodes");
         SessionCapture::new(&profile, &job, stream)
+    }
+
+    fn score_job() -> CutJob {
+        CutJob::new(
+            vec![Polyline {
+                points: vec![Point::new(0.0, 10.0), Point::new(30.0, 10.0)],
+                closed: false,
+            }],
+            CutterSettings::new(30, 60),
+        )
+    }
+
+    fn score_flow() -> SessionCapture {
+        let profile = CAMM1_CM24;
+        let cut_job = square_job();
+        let score =
+            encode_protocol(Protocol::Hpgl, &profile, &score_job()).expect("the score encodes");
+        let outline =
+            encode_protocol(Protocol::Hpgl, &profile, &cut_job).expect("the outline encodes");
+
+        SessionCapture::new(&profile, &cut_job, format!("{score}{outline}"))
+            .with_score(CutterSettings::new(30, 60))
     }
 
     #[test]
@@ -530,6 +656,45 @@ mod tests {
             assert_eq!(transport.written, original.stream.as_bytes());
             assert_eq!(transport.flush_count, 1);
         }
+    }
+
+    #[test]
+    fn score_flows_round_trip_with_their_score_settings() {
+        let original = score_flow();
+        let parsed = SessionCapture::parse(&original.write()).expect("the flow parses");
+
+        assert_eq!(parsed, original);
+        assert_eq!(parsed.flow, CaptureFlow::ScoreThenCut);
+        assert_eq!(parsed.score, Some(CutterSettings::new(30, 60)));
+    }
+
+    #[test]
+    fn a_cut_capture_rejects_score_settings() {
+        let text = capture(Protocol::Hpgl)
+            .write()
+            .replace("baud_rate", "score_force_gf = 30\nbaud_rate");
+
+        assert!(matches!(
+            SessionCapture::parse(&text),
+            Err(CaptureError::Unexpected {
+                key: "score_force_gf"
+            })
+        ));
+    }
+
+    #[test]
+    fn a_score_flow_needs_both_score_settings() {
+        let text = capture(Protocol::Hpgl).write().replace(
+            "baud_rate",
+            "flow = score+cut\nscore_force_gf = 30\nbaud_rate",
+        );
+
+        assert_eq!(
+            SessionCapture::parse(&text),
+            Err(CaptureError::Missing {
+                key: "score_speed_mm_s"
+            })
+        );
     }
 
     #[test]

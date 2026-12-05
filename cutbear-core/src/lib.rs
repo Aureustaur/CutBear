@@ -38,7 +38,7 @@ pub use boolean::{BooleanOp, BooleanResult, boolean};
 pub use calibration::{
     Calibration, calibration_pattern, correction_notes, solve_origin, solve_scale,
 };
-pub use capture::{CAPTURE_HEADER_END, CAPTURE_VERSION, CaptureError, SessionCapture};
+pub use capture::{CAPTURE_HEADER_END, CAPTURE_VERSION, CaptureError, CaptureFlow, SessionCapture};
 pub use encode::{encode_job, encode_job_chunks, send_job};
 pub use eps::{EpsImport, import_eps_str, load_eps};
 pub use error::PlotterError;

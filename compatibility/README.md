@@ -21,10 +21,14 @@ update the compatibility matrix.
 `captures/` holds text captures of encoded cutter streams. A capture records
 the profile, command dialect, force and speed, passes, serial settings, byte
 count, and the exact stream; control bytes are escaped so GP-GL's ETX survives.
-The three current files are synthetic corpus streams for the ten-to-twenty
-millimetre square, not real-machine recordings.
+A `flow = score+cut` capture adds the score job's force and speed and holds the
+score stream followed by the outline stream.
 
-The test suite replays every capture byte-for-byte and checks the synthetic
-streams against the HP-GL, GP-GL, and DMPL encoders. Replace them with real
+The current files are synthetic corpus streams for the ten-to-twenty millimetre
+square, a two-pass cut, and a score-then-cut flow—not real-machine recordings.
+
+The test suite replays every capture byte-for-byte, checks the synthetic
+streams against the HP-GL, GP-GL, and DMPL encoders, and checks the two-pass
+repetition and the score-before-cut composition. Replace them with real
 captures only after the same stream has been cut on the machine and verified;
 physical acceptance remains hardware-gated.

@@ -37,8 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per-path encoders, and the capture corpus. GP-GL and DMPL remain
   experimental until a real capture verifies a machine.
 - The capture corpus lives in `compatibility/captures` and holds synthetic
-  HP-GL, GP-GL, and DMPL streams. Every capture replays byte-for-byte and the
-  synthetic ones match their encoders; real-machine captures remain
+  HP-GL, GP-GL, and DMPL streams plus a two-pass cut and a score-then-cut
+  flow. Every capture replays byte-for-byte; the synthetic streams match their
+  encoders, the two-pass capture checks the repeated path, and the flow checks
+  score settings and score-before-cut composition. Real-machine captures remain
   hardware-gated.
 
 ## [0.1.5] - 2026-12-05
