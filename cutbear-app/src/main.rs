@@ -4,6 +4,7 @@ mod app;
 mod autosave;
 mod design_tools;
 mod queue_store;
+mod spool_watch;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;

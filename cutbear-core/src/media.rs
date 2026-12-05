@@ -7,13 +7,15 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// Largest roll length accepted by the media tracker, in millimetres.
 pub const MAX_ROLL_LENGTH_MM: f32 = 200_000.0;
 
 const EPSILON_MM: f32 = 1.0e-4;
 
 /// One loaded vinyl roll.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RollStock {
     /// Usable width across the roll, in millimetres.
     pub width_mm: f32,
@@ -83,6 +85,23 @@ impl RollStock {
         })
     }
 
+    /// Loaded length of the roll: consumed plus remaining, in millimetres.
+    pub fn total_mm(&self) -> f32 {
+        self.used_mm + self.remaining_mm
+    }
+
+    /// Changes the loaded length while keeping the consumed length.
+    ///
+    /// A length shorter than what was already consumed leaves no remaining
+    /// vinyl and does not reduce the consumed counter.
+    pub fn set_length_mm(&mut self, length_mm: f32) -> Result<(), RollError> {
+        if !length_mm.is_finite() || length_mm <= 0.0 {
+            return Err(RollError::InvalidRoll);
+        }
+        self.remaining_mm = (length_mm - self.used_mm).max(0.0);
+        Ok(())
+    }
+
     /// Plans a job without changing the roll.
     pub fn plan(&self, job_width_mm: f32, job_length_mm: f32) -> Result<RollUse, RollError> {
         if !job_width_mm.is_finite()
@@ -130,7 +149,7 @@ impl RollStock {
 
     /// Share of the roll's original length already consumed, in percent.
     pub fn utilization_percent(&self) -> f32 {
-        let total_mm = self.used_mm + self.remaining_mm;
+        let total_mm = self.total_mm();
         if total_mm > EPSILON_MM {
             self.used_mm / total_mm * 100.0
         } else {
@@ -179,6 +198,17 @@ mod tests {
         assert!((roll.remaining_mm - 750.0).abs() < 1e-4);
         assert!((roll.used_mm - 250.0).abs() < 1e-4);
         assert!((roll.utilization_percent() - 25.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn changing_the_loaded_length_keeps_the_consumed_length() {
+        let mut roll = RollStock::with_used(600.0, 750.0, 250.0).expect("roll");
+
+        roll.set_length_mm(2_000.0).expect("longer roll");
+
+        assert!((roll.used_mm - 250.0).abs() < 1e-4);
+        assert!((roll.remaining_mm - 1_750.0).abs() < 1e-4);
+        assert!((roll.total_mm() - 2_000.0).abs() < 1e-4);
     }
 
     #[test]

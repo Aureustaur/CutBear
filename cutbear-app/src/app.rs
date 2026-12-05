@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cutbear_core::{
     CaptureFlow, CutJob, CutterProfile, CutterSettings, Point, Polyline, SessionCapture,
@@ -19,6 +19,7 @@ use cutbear_ui::{CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, show
 use crate::autosave::AutosaveState;
 use crate::design_tools::DesignTools;
 use crate::queue_store::QueueStore;
+use crate::spool_watch::SpoolWatcher;
 use editor_core::{
     Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, LayerId, LayerKind, StrokeCap, StrokeJoin,
     VectorContent, VectorFill, VectorPath, VectorStroke, VectorSubpath, load_image_file,
@@ -104,6 +105,7 @@ pub struct CutBearApp {
     raster_import: RasterImportDialog,
     design: DesignTools,
     queue: QueueStore,
+    spool: SpoolWatcher,
 }
 
 impl CutBearApp {
@@ -141,7 +143,11 @@ impl CutBearApp {
             raster_import: RasterImportDialog::default(),
             design: DesignTools::default(),
             queue: QueueStore::system(),
+            spool: SpoolWatcher::system(),
         };
+        if let Some(error) = app.spool.take_error() {
+            app.status = Some(error);
+        }
         if let Some(path) = initial_files.first() {
             app.open_path(path);
         } else {
@@ -676,6 +682,70 @@ impl CutBearApp {
         }
     }
 
+    /// Polls the watched spool and opens a stable file when the project is
+    /// clean. A dirty project, an open dialog, or a running cut keeps the
+    /// file waiting instead of discarding the operator's work.
+    fn poll_spool_at(&mut self, now: Instant) -> bool {
+        if let Some(error) = self.spool.take_error() {
+            self.status = Some(error);
+        }
+        let Some(path) = self.spool.poll(now) else {
+            return false;
+        };
+        let reason = if self.new_project.open || self.raster_import.open {
+            Some("close the open dialog")
+        } else if self.cut.is_running() {
+            Some("wait for the current cut to finish")
+        } else if self
+            .doc
+            .as_ref()
+            .is_some_and(|doc| self.autosave.is_dirty(doc))
+        {
+            Some("save the current project")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let waiting = format!(
+                "Spooled {} is waiting; {reason} to open it.",
+                path.display()
+            );
+            if self.status.as_deref() != Some(waiting.as_str()) {
+                self.status = Some(waiting);
+            }
+            self.spool.defer(path, now);
+            return false;
+        }
+
+        let before = self.doc_sequence;
+        self.open_path(&path);
+        let opened =
+            self.doc_sequence != before && self.doc_path.as_deref() == Some(path.as_path());
+        match self.spool.finish(&path, opened) {
+            Ok(moved) => {
+                if opened {
+                    self.doc_path = Some(moved);
+                } else {
+                    let previous = self.status.take();
+                    self.status = Some(match previous {
+                        Some(status) => {
+                            format!("{status}; spooled file moved to {}", moved.display())
+                        }
+                        None => format!("Spooled file moved to {}", moved.display()),
+                    });
+                }
+            }
+            Err(error) => {
+                let previous = self.status.take();
+                self.status = Some(match previous {
+                    Some(status) => format!("{status}; {error}"),
+                    None => error,
+                });
+            }
+        }
+        opened
+    }
+
     fn reload_document(&mut self) {
         if let Some(path) = self.doc_path.clone() {
             self.open_path(&path);
@@ -883,6 +953,13 @@ impl CutBearApp {
             if ui.button("Open Project...").clicked() {
                 open_requested = true;
             }
+            if let Some(directory) = self.spool.directory() {
+                ui.label(RichText::new("Spool").small().color(TEXT_MUTED))
+                    .on_hover_text(format!(
+                        "Watching {}\nSave an RPSD, SVG, PDF, AI, DXF, EPS, PS, or PSD there from another app.",
+                        directory.display()
+                    ));
+            }
             if self.doc.is_some() && ui.button("Add Artwork...").clicked() {
                 add_artwork_requested = true;
             }
@@ -964,6 +1041,17 @@ impl CutBearApp {
                 )
                     .color(TEXT_MUTED),
             );
+            if let Some(directory) = self.spool.directory() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Watched spool: {}", directory.display()))
+                        .small()
+                        .color(TEXT_MUTED),
+                )
+                .on_hover_text(
+                    "Save an RPSD, SVG, PDF, AI, DXF, EPS, PS, or PSD here from another app; CutBear opens it when the current project is clean.",
+                );
+            }
             ui.add_space(20.0);
             ui.label(
                 RichText::new(
@@ -988,6 +1076,9 @@ impl CutBearApp {
 impl eframe::App for CutBearApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.spool.directory().is_some() {
+            ctx.request_repaint_after(crate::spool_watch::SCAN_INTERVAL);
+        }
         self.cut.poll();
         if self.cut.take_queue_dirty()
             && let Err(error) = self.queue.save(&self.cut.queue_snapshot())
@@ -1004,6 +1095,8 @@ impl eframe::App for CutBearApp {
         if self.cut.is_running() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+
+        self.poll_spool_at(Instant::now());
 
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
         if let Some(path) = dropped.first().map(|file| file.path()) {
@@ -1660,6 +1753,7 @@ mod tests {
             raster_import: RasterImportDialog::default(),
             design: DesignTools::default(),
             queue: QueueStore::new(PathBuf::new()),
+            spool: SpoolWatcher::new(None),
         }
     }
 
@@ -1909,6 +2003,30 @@ mod tests {
     }
 
     #[test]
+    fn a_stable_spool_file_opens_a_clean_project() {
+        let artwork = TempArtwork::svg(
+            "spool-open",
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50" viewBox="0 0 100 50">
+                <rect x="0" y="0" width="100" height="50" fill="#000"/>
+            </svg>"##,
+        );
+        let mut app = app_for_new_project("Spool", 2.0, 2.0, CutUnits::Inches);
+        app.new_project.open = false;
+        app.spool = SpoolWatcher::new(Some(artwork.dir.clone()));
+        let start = Instant::now();
+
+        assert!(!app.poll_spool_at(start));
+        assert!(!app.poll_spool_at(start + Duration::from_millis(600)));
+        assert!(app.poll_spool_at(start + Duration::from_millis(2_000)));
+
+        assert!(app.doc.is_some());
+        let processed = artwork.dir.join("processed").join("artwork.svg");
+        assert!(processed.exists());
+        assert!(!artwork.path.exists());
+        assert_eq!(app.doc_path.as_deref(), Some(processed.as_path()));
+    }
+
+    #[test]
     fn add_artwork_fits_and_centres_svg_on_the_project() {
         let artwork = TempArtwork::svg(
             "fit",
@@ -2031,7 +2149,9 @@ mod tests {
                 2,
                 None,
             )],
-            roll: None,
+            roll: Some(
+                cutbear_core::RollStock::with_used(584.0, 750.0, 250.0).expect("saved roll"),
+            ),
         };
         store.save(&saved).expect("save the queue");
 
@@ -2047,6 +2167,10 @@ mod tests {
         assert_eq!(batch.sheets[0].completed_paths, 1);
         assert_eq!(batch.sheets[0].job, job);
         assert_eq!(app.cut.ledger.len(), 1);
+        assert_eq!(
+            app.cut.roll,
+            cutbear_core::RollStock::with_used(584.0, 750.0, 250.0).expect("saved roll")
+        );
         assert!(app.cut.continue_batch().is_some());
         assert_eq!(app.cut.batch_resume_from(), 1);
         let _ = fs::remove_dir_all(&dir);

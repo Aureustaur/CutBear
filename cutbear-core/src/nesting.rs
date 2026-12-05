@@ -4,8 +4,9 @@
 //! placer compares the actual cut segments and closed contours, so two parts
 //! may share an interlocking region as long as their edges stay `gap_mm`
 //! apart. It places parts in input order with a bottom-left heuristic and
-//! tries 0/90/180/270 degree rotations. It does not yet place a part inside
-//! a hole or merge shared cut lines.
+//! tries 0/90/180/270 degree rotations. A closed hole is filled with an
+//! even-odd rule, so a part may sit inside it, but shared cut lines are not
+//! merged yet.
 
 use std::fmt;
 
@@ -315,8 +316,10 @@ fn shift_part(part: &[Polyline], offset: Point) -> Vec<Polyline> {
 
 /// Whether two parts overlap or come closer than `gap_mm`.
 ///
-/// Closed contours that contain one another count as overlapping, so a part
-/// inside a hole is not accepted until hole-aware placement exists.
+/// Closed contours use even-odd filling: a point inside an odd number of
+/// nested contours is material, so a part in the empty centre of a ring is
+/// accepted while a part crossing the ring wall is rejected. Open paths
+/// still use segment distance.
 pub fn parts_overlap(a: &[Polyline], b: &[Polyline], gap_mm: f32) -> bool {
     let (Some(a_bounds), Some(b_bounds)) = (Bounds::from_polylines(a), Bounds::from_polylines(b))
     else {
@@ -432,6 +435,18 @@ mod tests {
         }]
     }
 
+    /// A ten-millimetre square with square holes given by `(x, y, size)`.
+    ///
+    /// The holes keep the outer contour's winding, so these tests exercise
+    /// even-odd filling rather than relying on opposite contour directions.
+    fn ring_with_holes(holes: &[(f32, f32, f32)]) -> Vec<Polyline> {
+        let mut ring = square(10.0);
+        for &(x, y, size) in holes {
+            ring.push(shift_part(&square(size), Point::new(x, y)).remove(0));
+        }
+        ring
+    }
+
     #[test]
     fn an_l_shape_nests_a_square_into_its_notch() {
         let options = NestOptions {
@@ -532,6 +547,58 @@ mod tests {
 
         assert!(!parts_overlap(&ring, &inside_hole, 0.5));
         assert!(parts_overlap(&ring, &on_wall, 0.5));
+    }
+
+    #[test]
+    fn a_part_too_large_to_pass_through_a_ring_hole_is_reported() {
+        let ring = ring_with_holes(&[(3.0, 3.0, 4.0)]);
+        let options = NestOptions {
+            media_width_mm: 10.0,
+            media_length_mm: 10.0,
+            gap_mm: 0.5,
+            rotate: true,
+        };
+
+        let error = nest_parts(&[ring, square(5.0)], options)
+            .expect_err("a five-millimetre square cannot pass a four-millimetre hole");
+
+        assert_eq!(error, NestError::DoesNotFit { part: 1 });
+    }
+
+    #[test]
+    fn a_ring_hole_with_the_same_winding_still_fills_even_odd() {
+        let ring = ring_with_holes(&[(3.0, 3.0, 4.0)]);
+        let inside_hole = shift_part(&square(2.0), Point::new(4.0, 4.0));
+        let on_the_wall = shift_part(&square(2.0), Point::new(0.5, 0.5));
+
+        assert!(!material_contains(&ring, Point::new(5.0, 5.0)));
+        assert!(!parts_overlap(&ring, &inside_hole, 0.25));
+        assert!(parts_overlap(&ring, &on_the_wall, 0.25));
+    }
+
+    #[test]
+    fn multiple_ring_holes_fill_by_even_odd_parity() {
+        let ring = ring_with_holes(&[(1.0, 1.0, 2.0), (6.0, 6.0, 2.0)]);
+        let in_first_hole = shift_part(&square(1.0), Point::new(1.5, 1.5));
+        let in_second_hole = shift_part(&square(1.0), Point::new(6.5, 6.5));
+        let between_holes = shift_part(&square(1.0), Point::new(4.0, 4.0));
+
+        assert!(!material_contains(&ring, Point::new(2.0, 2.0)));
+        assert!(!material_contains(&ring, Point::new(7.0, 7.0)));
+        assert!(material_contains(&ring, Point::new(4.5, 4.5)));
+        assert!(!parts_overlap(&ring, &in_first_hole, 0.25));
+        assert!(!parts_overlap(&ring, &in_second_hole, 0.25));
+        assert!(parts_overlap(&ring, &between_holes, 0.25));
+    }
+
+    #[test]
+    fn a_part_cannot_touch_a_ring_hole_boundary() {
+        let ring = ring_with_holes(&[(3.0, 3.0, 4.0)]);
+        let fills_the_hole = shift_part(&square(3.0), Point::new(3.0, 3.0));
+        let spans_the_hole_wall = shift_part(&square(3.0), Point::new(2.5, 3.5));
+
+        assert!(parts_overlap(&ring, &fills_the_hole, 0.5));
+        assert!(parts_overlap(&ring, &spans_the_hole_wall, 0.5));
     }
 
     #[test]

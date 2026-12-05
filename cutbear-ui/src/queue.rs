@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cutbear_core::{
     CUSTOM_CUTTER_ID, CUTTER_PROFILES, CustomCutter, CutterLimits, CutterProfile, Protocol,
-    SerialConfig,
+    RollStock, SerialConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -42,15 +42,7 @@ pub struct SavedQueue {
     pub ledger: Vec<JobLedgerEntry>,
     /// The loaded roll, when one was tracked.
     #[serde(default)]
-    pub roll: Option<SavedRoll>,
-}
-
-/// A loaded roll copied into the queue file.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SavedRoll {
-    pub width_mm: f32,
-    pub remaining_mm: f32,
-    pub used_mm: f32,
+    pub roll: Option<RollStock>,
 }
 
 impl Default for SavedQueue {

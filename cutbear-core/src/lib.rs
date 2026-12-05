@@ -32,6 +32,7 @@ pub mod production;
 pub mod profile;
 pub mod protocols;
 pub mod serial;
+pub mod spool;
 pub mod transport;
 pub mod transports;
 pub mod units;
@@ -78,6 +79,10 @@ pub use profile::{
 };
 pub use protocols::{Protocol, ProtocolError, encode_protocol, encode_protocol_chunks};
 pub use serial::{CM24_SERIAL_CONFIG, SerialConfig, SerialFlowControl, SerialParity};
+pub use spool::{
+    MAX_SPOOL_FILES, SPOOL_DIR_ENV, SPOOL_EXTENSIONS, SpoolFile, is_supported_spool_file,
+    scan_spool, spool_directory,
+};
 pub use transport::{
     DMPL_PARK_COMMAND, MockTransport, MockTransportError, PEN_UP_COMMAND, Transport, pen_up_command,
 };

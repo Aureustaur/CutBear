@@ -9,12 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A local print-to-CutBear spool. The desktop app watches
+  `$XDG_STATE_HOME/cutbear/spool` (or
+  `$HOME/.local/state/cutbear/spool`), with `CUTBEAR_SPOOL` as an override.
+  It accepts RPSD, SVG, PDF, AI, DXF, EPS, PS, and PSD files, waits until
+  the size and modification time are stable, and opens a file only when the
+  current project is clean and no dialog or cut is active. Handled files move
+  into `processed` or `failed` beside the spool. Raster handoffs, CUPS/IPP,
+  and a virtual print queue remain.
 - Loaded-roll tracking. The CutBear panel records the physical vinyl
   length, the remaining length, and the consumed length. A cut length is
   limited to what is left, an empty roll stops the preview, and a finished
-  job deducts its sheet length. The roll, its use, and the remaining length
-  are saved with the send queue and restored after a restart. A stock of
-  separate rolls and offcut inventory are not tracked yet.
+  job deducts its sheet length. A New roll button clears consumption and
+  refills the loaded length while keeping the cut area. The roll, its use,
+  and the remaining length are saved with the send queue and restored after
+  a restart. A stock of separate rolls and offcut inventory are not tracked
+  yet.
 - True-shape copy nesting. A "True-shape copies" layout switch places
   copies by their actual cut segments instead of their bounding boxes and
   tries 0/90/180/270 degree rotations. The pass is capped at 100 parts and

@@ -226,6 +226,11 @@ Implemented in this repository:
   instead of as a traced raster. SVG and PDF text is outlined through the
   installed fonts, including rotated text; a missing font is reported and only
   that text is skipped. Images, forms, and clipping are reported.
+- A local print-to-CutBear spool. The standalone app watches a per-user
+  folder (`CUTBEAR_SPOOL` overrides it) for RPSD, SVG, PDF, AI, DXF, EPS,
+  PS, and PSD files. It waits for a stable write, opens only a clean
+  project, and moves handled files into `processed` or `failed`. Raster
+  handoffs, CUPS/IPP, and a virtual print queue are not implemented yet.
 - Direct SVG cutting, raster tracing, selection cuts, grid copies,
   true-shape nested copies with quarter-turn rotations, mirroring, tiling,
   registration crosses, and the operator-confirmed batch queue. Nesting is
