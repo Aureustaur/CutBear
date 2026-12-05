@@ -1720,6 +1720,13 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
                 .color(TEXT_MUTED),
             );
         }
+        if let Some(color) = cut.color_preview {
+            let label = match color {
+                Some((r, g, b)) => format!("Colour preview #{r:02X}{g:02X}{b:02X}"),
+                None => "Uncoloured preview".to_string(),
+            };
+            ui.label(RichText::new(label).small().color(TEXT_MUTED));
+        }
     });
     ui.add_space(4.0);
 

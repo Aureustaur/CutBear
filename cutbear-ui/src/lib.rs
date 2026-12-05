@@ -17,7 +17,7 @@ use cutbear_core::{
 };
 use cutbear_plotter::{
     CutFlow, CutLayerInfo, CutLayout, CutPlan, JobEvent, JobHandle, JobProgress, LayerRole,
-    RasterTraceMode, RasterTraceSettings, TiledCutPlan, available_ports, build_color_cut_plans,
+    RasterTraceMode, RasterTraceSettings, TiledCutPlan, available_ports, build_color_cut_plan,
     build_cut_flow, build_cut_plan, build_raster_cut_plan, build_selection_cut_plan, color_groups,
     cut_layers, tile_cut_plan,
 };
@@ -42,6 +42,8 @@ pub const MAX_VINYL_LENGTH_MM: f32 = 200_000.0;
 const MAX_SAVED_JOBS: usize = 32;
 /// Most automatic resumes attempted for one batch sheet.
 const MAX_BATCH_RESUME_ATTEMPTS: u8 = 2;
+/// Most copies one colour can cut in a single colour job.
+const MAX_COLOR_COPIES: u32 = 50;
 /// How often the detached port list is scanned again.
 const PORT_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -461,6 +463,10 @@ pub struct CutBearState {
     layer_roles: HashMap<LayerId, LayerRole>,
     /// Force and speed for fold lines scored before the outline.
     pub score_settings: CutterSettings,
+    /// Copies requested for each colour before its job is queued.
+    color_quantities: HashMap<Option<(u8, u8, u8)>, u32>,
+    /// Colour currently shown in the large preview, if a colour preview is active.
+    pub color_preview: Option<Option<(u8, u8, u8)>>,
     /// Machines loaded from the machines directory, in file order.
     machines: Vec<MachineProfile>,
     /// Index of the loaded machine that is active, if one is.
@@ -559,6 +565,8 @@ impl Default for CutBearState {
             trace: RasterTraceSettings::default(),
             trace_inside_selection: true,
             layer_roles: HashMap::new(),
+            color_quantities: HashMap::new(),
+            color_preview: None,
             score_settings: CutterSettings::new(30, 60),
             machines: Vec::new(),
             active_machine: None,
@@ -1220,6 +1228,7 @@ impl CutBearState {
                 completed_paths: 0,
             })
             .collect();
+        self.color_preview = None;
         self.batch = Some(CutBatch {
             sheets,
             current: None,
@@ -1246,25 +1255,33 @@ impl CutBearState {
         if self.is_running() || self.batch.is_some() {
             return Ok(None);
         }
-        let plans = build_color_cut_plans(doc, &self.layer_roles, self.layout, self.settings)?;
-        if plans.is_empty() {
+        let groups = color_groups(doc, &self.layer_roles);
+        if groups.is_empty() {
             return Err(PlotterError::NoCutLayers);
         }
-        let mut sheets = Vec::with_capacity(plans.len());
-        for (position, mut separated) in plans.into_iter().enumerate() {
-            self.apply_print_cut(&mut separated.plan);
+        let mut sheets = Vec::with_capacity(groups.len());
+        for (position, group) in groups.into_iter().enumerate() {
+            let color = group.color.map(|color| (color.r, color.g, color.b));
+            let copies = self.color_quantity(color);
+            let mut layout = self.layout;
+            layout.copies_x = copies;
+            layout.copies_y = 1;
+            let mut separated =
+                build_color_cut_plan(doc, &self.layer_roles, layout, self.settings, color)?;
+            self.apply_print_cut(&mut separated.plan, layout);
             self.apply_production_to_plan(&mut separated.plan);
             sheets.push(BatchSheet {
                 index: position as u32 + 1,
                 column: 1,
                 row: position as u32 + 1,
-                label: color_job_label(separated.color, separated.layer_count),
+                label: color_job_label(separated.color, separated.layer_count, copies),
                 height_mm: separated.plan.height_mm,
                 job: separated.plan.job,
                 status: BatchSheetStatus::Pending,
                 completed_paths: 0,
             });
         }
+        self.color_preview = None;
         self.batch = Some(CutBatch {
             sheets,
             current: None,
@@ -1315,6 +1332,7 @@ impl CutBearState {
                 completed_paths: 0,
             },
         ];
+        self.color_preview = None;
         self.batch = Some(CutBatch {
             sheets,
             current: None,
@@ -1679,6 +1697,8 @@ impl CutBearState {
         if self.last_doc != Some(tab_id) {
             self.last_doc = Some(tab_id);
             self.layer_roles.clear();
+            self.color_quantities.clear();
+            self.color_preview = None;
             let profile = self.profile();
             self.layout = CutLayout::for_document(doc, profile);
             let doc_width_mm = doc.width as f32 * 25.4 / doc.dpi.max(0.001);
@@ -1749,6 +1769,75 @@ impl CutBearState {
         self.preview_dirty = true;
     }
 
+    fn color_quantity(&self, color: Option<(u8, u8, u8)>) -> u32 {
+        self.color_quantities
+            .get(&color)
+            .copied()
+            .unwrap_or(1)
+            .clamp(1, MAX_COLOR_COPIES)
+    }
+
+    fn set_color_quantity(&mut self, color: Option<(u8, u8, u8)>, copies: u32) {
+        let copies = copies.clamp(1, MAX_COLOR_COPIES);
+        if copies == 1 {
+            self.color_quantities.remove(&color);
+        } else {
+            self.color_quantities.insert(color, copies);
+        }
+        self.preview_dirty = true;
+    }
+
+    /// Previews one colour with its requested copies in the large canvas.
+    pub fn preview_color(
+        &mut self,
+        doc: &CanvasDoc,
+        color: Option<(u8, u8, u8)>,
+    ) -> Result<(), PlotterError> {
+        if self.tiling.is_some() {
+            return Err(PlotterError::TiledColorQueue);
+        }
+        let copies = self.color_quantity(color);
+        let mut layout = self.layout;
+        layout.copies_x = copies;
+        layout.copies_y = 1;
+        let mut separated =
+            match build_color_cut_plan(doc, &self.layer_roles, layout, self.settings, color) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    self.preview = None;
+                    self.color_preview = None;
+                    self.preview_error = Some(error.to_string());
+                    self.preview_dirty = false;
+                    self.reset_simulation();
+                    self.refresh_preflight();
+                    return Err(error);
+                }
+            };
+        self.apply_print_cut(&mut separated.plan, layout);
+        self.apply_production_to_plan(&mut separated.plan);
+        if self.print_cut_enabled && self.outside_media(&separated.plan) {
+            self.preview = None;
+            self.color_preview = None;
+            self.preview_error = Some(
+                "The aligned colour job would run off the media; check the two marks".to_string(),
+            );
+            self.preview_dirty = false;
+            self.reset_simulation();
+            self.refresh_preflight();
+            return Ok(());
+        }
+        self.preview = Some(separated.plan);
+        self.color_preview = Some(color);
+        self.tiling = None;
+        self.sheet_index = 0;
+        self.preview_error = None;
+        self.preview_dirty = false;
+        self.status = CutStatus::Working(format!("Previewing colour job · {copies} copy/copies"));
+        self.reset_simulation();
+        self.refresh_preflight();
+        Ok(())
+    }
+
     /// Keeps a layer visible for editing but excludes it from the cut preview
     /// and job. Use this for a raster source after it has been traced.
     pub fn ignore_layer(&mut self, id: LayerId) {
@@ -1774,7 +1863,7 @@ impl CutBearState {
         let correction = flow
             .cut
             .as_mut()
-            .and_then(|plan| self.apply_print_cut(plan));
+            .and_then(|plan| self.apply_print_cut(plan, layout));
         if let (Some(correction), Some(plan)) = (correction, flow.score.as_mut()) {
             correction.apply(&mut plan.job.polylines);
         }
@@ -1787,13 +1876,17 @@ impl CutBearState {
     /// Moves the job onto the printed sheet and records the correction for
     /// the panel. Marks are derived from the job bounds, so a copied or
     /// mirrored layout has no single printed pair to measure.
-    fn apply_print_cut(&mut self, plan: &mut CutPlan) -> Option<PrintCutCorrection> {
+    fn apply_print_cut(
+        &mut self,
+        plan: &mut CutPlan,
+        layout: CutLayout,
+    ) -> Option<PrintCutCorrection> {
         self.print_cut = PrintCutCorrection::identity();
         self.print_cut_error = None;
         if !self.print_cut_enabled {
             return None;
         }
-        if self.layout.copies_x > 1 || self.layout.copies_y > 1 || self.layout.mirror_horizontal {
+        if layout.copies_x > 1 || layout.copies_y > 1 || layout.mirror_horizontal {
             self.print_cut_error =
                 Some("Print and cut aligns one sheet, so use one copy and no mirror".to_string());
             return None;
@@ -1838,6 +1931,7 @@ impl CutBearState {
     }
 
     fn refresh_preview(&mut self, doc: &CanvasDoc) {
+        self.color_preview = None;
         if self.roll.remaining_mm <= 1.0e-4 {
             self.preview = None;
             self.tiling = None;
@@ -1851,7 +1945,7 @@ impl CutBearState {
         let result = self.build_for_layout(doc, self.layout);
         match result {
             Ok(mut plan) => {
-                self.apply_print_cut(&mut plan);
+                self.apply_print_cut(&mut plan, self.layout);
                 self.apply_production_to_plan(&mut plan);
                 if self.print_cut_enabled && self.outside_media(&plan) {
                     self.preview = None;
@@ -1861,6 +1955,7 @@ impl CutBearState {
                     );
                 } else {
                     self.preview = Some(plan);
+                    self.color_preview = None;
                     self.tiling = None;
                     self.sheet_index = 0;
                     self.preview_error = None;
@@ -1874,6 +1969,7 @@ impl CutBearState {
                     Ok(mut tiled) if tiled.sheets.len() > 1 => {
                         self.apply_production_to_tiled(&mut tiled);
                         self.preview = None;
+                        self.color_preview = None;
                         self.sheet_index =
                             self.sheet_index.min(tiled.sheets.len().saturating_sub(1));
                         self.tiling = Some(tiled);
@@ -3345,12 +3441,16 @@ fn draw_swatch(ui: &mut egui::Ui, color: Option<ColorRgba8>) {
     );
 }
 
-fn color_job_label(color: Option<ColorRgba8>, layer_count: usize) -> String {
+fn color_job_label(color: Option<ColorRgba8>, layer_count: usize, copies: u32) -> String {
     let color = match color {
         Some(color) => format!("Colour #{:02X}{:02X}{:02X}", color.r, color.g, color.b),
         None => "Colour: uncoloured".to_string(),
     };
-    format!("{color} · {layer_count} layer(s)")
+    if copies > 1 {
+        format!("{color} · {copies} copies · {layer_count} layer(s)")
+    } else {
+        format!("{color} · {layer_count} layer(s)")
+    }
 }
 
 fn show_colors(
@@ -3369,13 +3469,37 @@ fn show_colors(
         return;
     }
     for group in &groups {
+        let color = group.color.map(|color| (color.r, color.g, color.b));
+        let copies = state.color_quantity(color);
         ui.horizontal(|ui| {
             draw_swatch(ui, group.color);
-            ui.label(color_job_label(group.color, group.layer_count));
+            ui.label(color_job_label(group.color, group.layer_count, copies));
+            let mut requested = copies;
+            if ui
+                .add(
+                    egui::DragValue::new(&mut requested)
+                        .range(1..=MAX_COLOR_COPIES)
+                        .speed(0.1),
+                )
+                .on_hover_text("Copies to cut for this colour")
+                .changed()
+            {
+                state.set_color_quantity(color, requested);
+            }
+            let can_preview =
+                state.tiling.is_none() && state.batch.is_none() && !state.is_running();
+            if ui
+                .add_enabled(can_preview, egui::Button::new("Preview"))
+                .on_hover_text("Show this colour and its copies in the large preview")
+                .clicked()
+                && let Err(error) = state.preview_color(doc, color)
+            {
+                state.preview_error = Some(error.to_string());
+            }
         });
     }
     ui.label(
-        RichText::new("The cutter uses one blade; colours group layers for checking and ordering.")
+        RichText::new("Set copies per colour and preview it before queueing the next job.")
             .small()
             .color(CS6_TEXT_MUTED),
     );
@@ -5746,6 +5870,60 @@ mod tests {
             vec![BatchSheetStatus::Sent, BatchSheetStatus::Pending]
         );
         assert!(state.continue_batch().is_some());
+    }
+
+    #[test]
+    fn colour_copies_and_preview_are_set_per_colour() {
+        let mut doc = CanvasDoc::new_blank("Colour copies", 60, 20, None);
+        doc.add_vector_layer(
+            "Black",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        doc.add_vector_layer(
+            "White",
+            VectorContent::Path {
+                path: VectorPath::rectangle(30.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::WHITE),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let black = Some((0, 0, 0));
+
+        let mut state = CutBearState::default();
+        state.set_color_quantity(black, 2);
+        state
+            .start_color_batch(&doc)
+            .expect("the colour queue should build")
+            .expect("the first colour should be ready");
+        let batch = state.batch.as_ref().expect("a colour batch");
+        assert_eq!(batch.sheets[0].job.polylines.len(), 2);
+        assert!(
+            batch.sheets[0]
+                .display_label()
+                .contains("2 copies · 1 layer(s)")
+        );
+        assert_eq!(batch.sheets[1].job.polylines.len(), 1);
+
+        let mut preview_state = CutBearState::default();
+        preview_state.set_color_quantity(black, 2);
+        preview_state
+            .preview_color(&doc, black)
+            .expect("the colour preview should build");
+        assert_eq!(preview_state.color_preview, Some(black));
+        assert_eq!(
+            preview_state
+                .preview
+                .as_ref()
+                .expect("a colour preview")
+                .path_count,
+            2
+        );
     }
 
     #[test]

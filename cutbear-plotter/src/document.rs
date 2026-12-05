@@ -509,6 +509,26 @@ pub fn color_groups(doc: &CanvasDoc, roles: &HashMap<LayerId, LayerRole>) -> Vec
 /// Each job shares the same layout and settings, so changing vinyl and cutting
 /// the next colour starts from the same origin. The returned order follows the
 /// first layer in each colour group.
+pub fn build_color_cut_plan(
+    doc: &CanvasDoc,
+    roles: &HashMap<LayerId, LayerRole>,
+    layout: CutLayout,
+    settings: CutterSettings,
+    color: Option<(u8, u8, u8)>,
+) -> Result<ColorCutPlan, PlotterError> {
+    let groups = collect_color_layers(doc, roles);
+    let (color, layers) = groups
+        .into_iter()
+        .find(|(group_color, _)| group_color.map(|color| (color.r, color.g, color.b)) == color)
+        .ok_or(PlotterError::NoCutLayers)?;
+    let plan = build_plan_for(doc, &layers, layout, settings)?;
+    Ok(ColorCutPlan {
+        color,
+        layer_count: layers.len(),
+        plan,
+    })
+}
+
 pub fn build_color_cut_plans(
     doc: &CanvasDoc,
     roles: &HashMap<LayerId, LayerRole>,
@@ -1390,6 +1410,30 @@ mod tests {
         .expect("plan should build");
         assert_eq!(plan.layer_count, 1);
         assert!((plan.width_mm - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn one_colour_plan_repeats_only_its_own_layers() {
+        let mut doc = path_doc(100, 100);
+        add_square(&mut doc, 0.0, 0.0, 10.0, 10.0, ColorRgba8::BLACK);
+        add_square(&mut doc, 40.0, 0.0, 10.0, 10.0, ColorRgba8::WHITE);
+        let roles = HashMap::new();
+        let layout = CutLayout {
+            copies_x: 3,
+            ..CutLayout::default()
+        };
+
+        let separated = build_color_cut_plan(
+            &doc,
+            &roles,
+            layout,
+            CutterSettings::new(80, 100),
+            Some((0, 0, 0)),
+        )
+        .expect("the black plan should build");
+        assert_eq!(separated.color, Some(ColorRgba8::BLACK));
+        assert_eq!(separated.layer_count, 1);
+        assert_eq!(separated.plan.path_count, 3);
     }
 
     #[test]

@@ -256,9 +256,10 @@ Implemented in this repository:
   registration crosses, and the operator-confirmed batch queue. Visible
   through-cut layers can be grouped by fill or stroke colour into one
   operator-confirmed job per colour, with a vinyl swap between jobs, while
-  oversized artwork stays with its tiled sheets instead. A mixed score/cut
-  job can also be queued as two steps with a blade or tool change before
-  the outline. Nesting is
+  oversized artwork stays with its tiled sheets instead. Each colour can
+  request 1–50 copies and be previewed before its job is queued. A mixed
+  score/cut job can also be queued as two steps with a blade or tool
+  change before the outline. Nesting is
   capped at 100 parts and 20,000 points, and a part can nest inside a
   larger closed hole. The panel tracks the loaded roll's width, remaining
   length, and consumption, persists it with the queue, and stops the
