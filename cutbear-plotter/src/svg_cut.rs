@@ -73,7 +73,7 @@ fn svg_cut_geometry_with_fonts(
         opts.fontdb_mut().load_system_fonts();
     }
     let missing_text_font =
-        raw_svg.contains("<text") && (!load_system_fonts || text_font_missing(raw_svg, &opts));
+        has_svg_text(raw_svg) && (!load_system_fonts || text_font_missing(raw_svg, &opts));
     svg_cut_geometry_with_options(raw_svg, &opts, missing_text_font)
 }
 
@@ -91,36 +91,151 @@ fn svg_cut_geometry_with_options(
     Ok(geometry)
 }
 
-/// Whether any `<text>` element asks for a font that is not in `opts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SvgTextTag {
+    Text,
+    Tspan,
+}
+
+/// Whether the source contains any opening `<text>` or `<tspan>` tag.
+fn has_svg_text(raw_svg: &str) -> bool {
+    visit_svg_text_tags(raw_svg, |_, _| true)
+}
+
+/// Whether any text tag asks for a font that is not in `opts`.
 ///
 /// `usvg` drops unresolvable text before it reaches the flattened tree, so the
-/// missing-font warning has to be decided from the source markup first.
+/// missing-font warning has to be decided from the source markup first. Only
+/// `<text>` falls back to `Options::font_family`; a `<tspan>` without an
+/// explicit family inherits from its parent and is checked there.
 fn text_font_missing(raw_svg: &str, opts: &usvg::Options<'_>) -> bool {
-    raw_svg.split("<text").skip(1).any(|fragment| {
-        let Some(tag_end) = fragment.find('>') else {
-            return true;
+    visit_svg_text_tags(raw_svg, |kind, tag| {
+        let family = style_font_family(tag)
+            .or_else(|| attribute_value(tag, "font-family"))
+            .or_else(|| (kind == SvgTextTag::Text).then_some(opts.font_family.as_str()));
+        family.is_some_and(|family| !font_family_available(&opts.fontdb, family))
+    })
+}
+
+/// Visits opening SVG text tags, stopping when `visit` returns true.
+///
+/// This is deliberately a small tag scanner rather than an XML parser. It still
+/// skips comments, CDATA, processing instructions, declarations, and closing
+/// tags, and it finds `>` only outside quoted attribute values.
+fn visit_svg_text_tags<'a>(
+    raw_svg: &'a str,
+    mut visit: impl FnMut(SvgTextTag, &'a str) -> bool,
+) -> bool {
+    let mut cursor = 0;
+    while cursor < raw_svg.len() {
+        let Some(offset) = raw_svg[cursor..].find('<') else {
+            return false;
         };
-        let tag = &fragment[..tag_end];
-        let family = attribute_value(tag, "font-family").unwrap_or(&opts.font_family);
-        !font_family_available(&opts.fontdb, family)
+        let start = cursor + offset;
+        let rest = &raw_svg[start..];
+
+        if let Some(body) = rest.strip_prefix("<!--") {
+            let Some(end) = body.find("-->") else {
+                return false;
+            };
+            cursor = start + "<!--".len() + end + "-->".len();
+            continue;
+        }
+        if let Some(body) = rest.strip_prefix("<![CDATA[") {
+            let Some(end) = body.find("]]>") else {
+                return false;
+            };
+            cursor = start + "<![CDATA[".len() + end + "]]>".len();
+            continue;
+        }
+        if let Some(body) = rest.strip_prefix("<?") {
+            let Some(end) = body.find("?>") else {
+                return false;
+            };
+            cursor = start + "<?".len() + end + "?>".len();
+            continue;
+        }
+
+        let Some(tag_end) = find_tag_end(raw_svg, start + 1) else {
+            return false;
+        };
+        let tag = &raw_svg[start + 1..tag_end];
+        cursor = tag_end + 1;
+
+        let tag = tag.trim_start();
+        if tag.is_empty() || tag.starts_with(['!', '?', '/']) {
+            continue;
+        }
+        let name_end = tag
+            .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .unwrap_or(tag.len());
+        let name = &tag[..name_end];
+        let local_name = name.rsplit(':').next().unwrap_or(name);
+        let kind = match local_name {
+            "text" => SvgTextTag::Text,
+            "tspan" => SvgTextTag::Tspan,
+            _ => continue,
+        };
+        if visit(kind, tag) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Finds the closing `>` of a start tag, skipping quoted attribute values.
+fn find_tag_end(raw_svg: &str, start: usize) -> Option<usize> {
+    let bytes = raw_svg.as_bytes();
+    let mut quote = None;
+    for (offset, byte) in bytes[start..].iter().copied().enumerate() {
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None if byte == b'\'' || byte == b'"' => quote = Some(byte),
+            None if byte == b'>' => return Some(start + offset),
+            None => {}
+        }
+    }
+    None
+}
+
+fn style_font_family(tag: &str) -> Option<&str> {
+    let style = attribute_value(tag, "style")?;
+    style.split(';').find_map(|declaration| {
+        let (name, value) = declaration.split_once(':')?;
+        if !name.trim().eq_ignore_ascii_case("font-family") {
+            return None;
+        }
+        let value = value.trim();
+        Some(value.strip_suffix("!important").unwrap_or(value).trim_end())
     })
 }
 
 fn attribute_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    tag.match_indices(name).find_map(|(index, _)| {
-        if index > 0 && !tag.as_bytes()[index - 1].is_ascii_whitespace() {
-            return None;
+    let bytes = tag.as_bytes();
+    let mut cursor = 0;
+    while let Some(offset) = tag[cursor..].find(name) {
+        let index = cursor + offset;
+        let after_name = index + name.len();
+        let before_ok = index == 0 || bytes[index - 1].is_ascii_whitespace();
+        let after = bytes.get(after_name).copied().unwrap_or(b' ');
+        let after_ok = after.is_ascii_whitespace() || after == b'=';
+        if !before_ok || !after_ok {
+            cursor = after_name;
+            continue;
         }
-        let rest = tag[index + name.len()..].trim_start();
-        let rest = rest.strip_prefix('=')?.trim_start();
-        let quote = rest.chars().next()?;
-        if quote != '"' && quote != '\'' {
-            return None;
-        }
+        let rest = tag[after_name..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            cursor = after_name;
+            continue;
+        };
+        let rest = rest.trim_start();
+        let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
         let value = &rest[quote.len_utf8()..];
         let end = value.find(quote)?;
-        Some(&value[..end])
-    })
+        return Some(&value[..end]);
+    }
+    None
 }
 
 fn font_family_available(db: &usvg::fontdb::Database, family_list: &str) -> bool {
@@ -192,12 +307,18 @@ fn no_fallback_font_selector(
 }
 
 #[cfg(test)]
-fn svg_cut_geometry_with_test_font(raw_svg: &str) -> Result<SvgCutGeometry, String> {
+fn test_font_options() -> usvg::Options<'static> {
     let mut opts = usvg::Options::default();
     opts.font_resolver.select_font = Box::new(no_fallback_font_selector);
     opts.fontdb_mut()
         .load_font_data(include_bytes!("../tests/fixtures/CutBearTestSans.ttf").to_vec());
-    let missing_text_font = raw_svg.contains("<text") && text_font_missing(raw_svg, &opts);
+    opts
+}
+
+#[cfg(test)]
+fn svg_cut_geometry_with_test_font(raw_svg: &str) -> Result<SvgCutGeometry, String> {
+    let opts = test_font_options();
+    let missing_text_font = has_svg_text(raw_svg) && text_font_missing(raw_svg, &opts);
     svg_cut_geometry_with_options(raw_svg, &opts, missing_text_font)
 }
 
@@ -420,6 +541,80 @@ mod tests {
             "{:?}",
             geometry.warnings
         );
+    }
+
+    fn svg_with_text(text: &str) -> String {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">{text}</svg>"##
+        )
+    }
+
+    #[test]
+    fn missing_tspan_font_is_reported() {
+        let svg = svg_with_text(
+            r##"<text x="10" y="30" font-family="CutBearTestSans" font-size="12">A<tspan font-family="CutBearMissing">B</tspan></text>"##,
+        );
+        let geometry = svg_cut_geometry_with_test_font(&svg).expect("the path still imports");
+
+        assert!(
+            geometry.warnings.contains(&SvgCutFeature::MissingTextFont),
+            "{:?}",
+            geometry.warnings
+        );
+    }
+
+    #[test]
+    fn missing_style_font_is_reported() {
+        let svg = svg_with_text(
+            r##"<text x="10" y="30" style="font-family: 'CutBearMissing'" font-size="12">A</text>"##,
+        );
+        let geometry = svg_cut_geometry_with_test_font(&svg).expect("the path still imports");
+
+        assert!(
+            geometry.warnings.contains(&SvgCutFeature::MissingTextFont),
+            "{:?}",
+            geometry.warnings
+        );
+    }
+
+    #[test]
+    fn one_available_family_in_a_fallback_list_outlines_the_text() {
+        let svg = svg_with_text(
+            r##"<text x="10" y="30" font-family='CutBearMissing, CutBearTestSans' font-size="12">A</text>"##,
+        );
+        let geometry = svg_cut_geometry_with_test_font(&svg).expect("the text outlines");
+
+        assert_eq!(geometry.path_count, 1);
+        assert!(!geometry.warnings.contains(&SvgCutFeature::MissingTextFont));
+    }
+
+    #[test]
+    fn available_test_font_text_outlines_and_ignores_unrelated_attributes() {
+        let svg = svg_with_text(
+            r##"<text x="10" y="30" font-family="CutBearTestSans" data-font-family="CutBearMissing" style="fill: black" font-size="12">A</text>"##,
+        );
+        let geometry = svg_cut_geometry_with_test_font(&svg).expect("the text outlines");
+
+        assert_eq!(geometry.path_count, 1);
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+    }
+
+    #[test]
+    fn text_without_a_family_uses_the_default_font() {
+        let svg = svg_with_text(r##"<text x="10" y="30" font-size="12">A</text>"##);
+        let mut opts = test_font_options();
+        opts.font_family = "CutBearTestSans".to_string();
+        assert!(!text_font_missing(&svg, &opts));
+        let geometry =
+            svg_cut_geometry_with_options(&svg, &opts, false).expect("the text outlines");
+        assert_eq!(geometry.path_count, 1);
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+
+        opts.font_family = "CutBearMissingDefault".to_string();
+        assert!(text_font_missing(&svg, &opts));
+        let geometry = svg_cut_geometry_with_options(&svg, &opts, true).expect("the path imports");
+        assert_eq!(geometry.path_count, 0);
+        assert!(geometry.warnings.contains(&SvgCutFeature::MissingTextFont));
     }
 
     #[test]

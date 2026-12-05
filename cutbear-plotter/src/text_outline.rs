@@ -1,4 +1,4 @@
-//! Cutter-specific glyph outlines for PhotoBear text layers.
+//! Cutter-specific glyph outlines for ImageBear text layers.
 //!
 //! Text layout uses the same cosmic-text settings as the editor, and swash
 //! supplies the font's true Bezier contours. Counters stay separately wound

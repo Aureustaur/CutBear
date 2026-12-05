@@ -1,4 +1,4 @@
-//! Plotter profiles, path flattening, and HP-GL command encoding for PhotoBear.
+//! Plotter profiles, path flattening, and HP-GL command encoding for ImageBear.
 //!
 //! The crate is transport-agnostic. A caller builds a [`CutJob`] from flattened
 //! polylines in millimetres, encodes it with [`encode_job`], and either sends it

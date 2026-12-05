@@ -1,6 +1,6 @@
 # CutBear Roadmap
 
-Last updated: 2026-12-05
+Last updated: 2026-12-05 (0.1.4)
 
 This document covers CutBear and the cutter-facing plotter surface. It is a
 planning document, not a release commitment. "Shipped" means the feature is in
@@ -15,6 +15,36 @@ verified on a physical cutter.
 - **Hardware-gated:** acceptance requires a physical cutter.
 - **Candidate:** recently discussed, not yet ranked.
 - **Later:** useful after the foundations above.
+
+## Shipped in 0.1.4
+
+- New layered SVG logo and app icon, plus a regenerated Windows `.ico`.
+- Current branding and engine references moved from PhotoBear to ImageBear,
+  while the upstream crate keeps its historical `photobear-editor-core` name.
+- Fail-closed sending: every stream starts with a pen-up, cancel/failure/drop
+  paths attempt `PU;` and flush, and TCP now has bounded read/write timeouts.
+- Byte-exact HP-GL, GP-GL, and DMPL conformance tests, including chunked
+  writes and parking behavior.
+- SVG missing-font detection for `<text>`, `<tspan>`, family fallbacks, and
+  inline `style="font-family: ..."`.
+- Autosave fsync, stale-temp cleanup, and corrupt-snapshot quarantine.
+- Reproducible Linux packages, post-publish asset verification, release-note
+  platform detection, and Windows/macOS workspace checks in CI.
+
+## Remaining After 0.1.4
+
+- Physical cutter acceptance on CM-24/GP-GL/DMPL hardware, including force,
+  speed, multi-pass, score/through, and stop-on-disconnect behavior. This is
+  hardware-gated and cannot be closed by automated tests alone.
+- Camera or scan-assisted print-and-cut instead of measuring two marks by hand.
+- Untrusted-file limits and fuzzing for SVG/PDF/EPS/DXF/AI import: file size,
+  path and segment caps, parse timeouts, and isolated parsing.
+- CSS `<style>` and external stylesheet font resolution for SVG text.
+- Travel-order optimization and a visible travel-distance estimate; the
+  existing cut-time estimate already ships.
+- SBOM or signed release artifacts. Build provenance attestations already ship.
+- Multi-instance autosave locking and Windows/macOS recovery testing.
+- Keyboard-first and accessibility checks for send, pause, cancel, and preview.
 
 ## Already Shipped
 

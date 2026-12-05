@@ -9,6 +9,14 @@ icon="${5:?icon path}"
 output="${6:?output .deb path}"
 extra_binary="${7:-}"
 
+epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || printf '0')}"
+if ! printf '%s' "$epoch" | grep -Eq '^[0-9]+$'; then
+  echo "SOURCE_DATE_EPOCH must be a Unix timestamp, got: $epoch" >&2
+  exit 1
+fi
+export SOURCE_DATE_EPOCH="$epoch"
+export TZ=UTC
+
 root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT
 chmod 0755 "$root"
@@ -38,5 +46,9 @@ Depends: libc6, libxkbcommon0, libwayland-client0, libx11-6, libxcursor1, libxra
 Description: $package desktop application
  A local-first, pure-Rust desktop application.
 CONTROL
+
+# Normalize every archive member so repeated builds from the same commit
+# produce the same package bytes.
+find "$root" -exec touch -h -d "@${epoch}" {} +
 
 dpkg-deb --build --root-owner-group "$root" "$output" >/dev/null

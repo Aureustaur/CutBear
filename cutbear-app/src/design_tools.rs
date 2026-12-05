@@ -1,5 +1,5 @@
 //! On-canvas type and path design tools, so a design is finished in CutBear
-//! instead of being typeset in PhotoBear and imported back.
+//! instead of being typeset in ImageBear and imported back.
 //!
 //! The Type section adds a live text layer that keeps editing like any other
 //! layer, offers every font installed on this machine, and converts to the

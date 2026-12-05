@@ -6,13 +6,17 @@
 //! removed, while a crash leaves them for the next launch.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use editor_core::{CanvasDoc, load_rpsd_file, save_rpsd_file};
 
 const SNAPSHOT_FILE: &str = "recovery.rpsd";
+const SNAPSHOT_TEMP_FILE: &str = "recovery.rpsd.tmp";
 const SOURCE_FILE: &str = "source.path";
+const SOURCE_TEMP_FILE: &str = "source.path.tmp";
+const CORRUPT_FILE: &str = "recovery.rpsd.corrupt";
 /// Delay between edits and the next recovery write.
 pub(crate) const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -56,37 +60,53 @@ impl RecoveryStore {
     }
 
     /// Writes a snapshot atomically enough that a crash never leaves a partial
-    /// archive under the recovery name.
+    /// archive under the recovery name. The temporary file is synced before the
+    /// rename, and the directory is synced after it where the platform supports
+    /// opening a directory as a file.
     pub(crate) fn save(&self, doc: &CanvasDoc, source: Option<&Path>) -> Result<(), String> {
         fs::create_dir_all(&self.root)
             .map_err(|error| format!("failed to create autosave directory: {error}"))?;
         let snapshot = self.snapshot_path();
-        let pending = self.root.join(format!("{SNAPSHOT_FILE}.tmp"));
-        save_rpsd_file(doc, &pending)?;
-        fs::rename(&pending, &snapshot)
-            .map_err(|error| format!("failed to finish autosave: {error}"))?;
+        let pending = self.root.join(SNAPSHOT_TEMP_FILE);
+        let result = (|| -> Result<(), String> {
+            save_rpsd_file(doc, &pending)?;
+            sync_file(&pending)?;
+            fs::rename(&pending, &snapshot)
+                .map_err(|error| format!("failed to finish autosave: {error}"))?;
+            sync_parent(&snapshot)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&pending);
+        }
+        result?;
 
         let source_file = self.source_path();
         if let Some(source) = source {
-            let pending_source = self.root.join(format!("{SOURCE_FILE}.tmp"));
-            fs::write(&pending_source, source.to_string_lossy().as_bytes())
-                .map_err(|error| format!("failed to write autosave source: {error}"))?;
-            fs::rename(&pending_source, &source_file)
-                .map_err(|error| format!("failed to finish autosave source: {error}"))?;
-        } else if source_file.exists() {
-            fs::remove_file(&source_file)
-                .map_err(|error| format!("failed to clear autosave source: {error}"))?;
+            write_atomic(&source_file, source.to_string_lossy().as_bytes())?;
+        } else {
+            remove_if_exists(&source_file)?;
+            sync_parent(&source_file)?;
         }
         Ok(())
     }
 
-    /// Reads the last snapshot, if one survived a crash.
+    /// Reads the last snapshot, if one survived a crash. A corrupt snapshot is
+    /// moved aside so it is kept for diagnosis but cannot block every launch.
     pub(crate) fn load(&self) -> Result<Option<RecoverySnapshot>, String> {
+        self.cleanup_temps();
         let snapshot = self.snapshot_path();
         if !snapshot.is_file() {
+            let _ = remove_if_exists(&self.source_path());
             return Ok(None);
         }
-        let doc = load_rpsd_file(&snapshot)?;
+        let doc = match load_rpsd_file(&snapshot) {
+            Ok(doc) => doc,
+            Err(_) => {
+                let _ = self.quarantine_corrupt();
+                let _ = remove_if_exists(&self.source_path());
+                return Ok(None);
+            }
+        };
         let source_path = fs::read_to_string(self.source_path())
             .ok()
             .map(|path| PathBuf::from(path.trim()))
@@ -99,16 +119,92 @@ impl RecoveryStore {
         for path in [
             self.snapshot_path(),
             self.source_path(),
-            self.root.join(format!("{SNAPSHOT_FILE}.tmp")),
-            self.root.join(format!("{SOURCE_FILE}.tmp")),
+            self.root.join(CORRUPT_FILE),
+            self.root.join(SNAPSHOT_TEMP_FILE),
+            self.root.join(SOURCE_TEMP_FILE),
         ] {
-            if path.exists() {
-                fs::remove_file(&path)
-                    .map_err(|error| format!("failed to clear autosave: {error}"))?;
-            }
+            remove_if_exists(&path)?;
         }
+        sync_parent(&self.snapshot_path())?;
         Ok(())
     }
+
+    fn cleanup_temps(&self) {
+        let _ = remove_if_exists(&self.root.join(SNAPSHOT_TEMP_FILE));
+        let _ = remove_if_exists(&self.root.join(SOURCE_TEMP_FILE));
+    }
+
+    fn quarantine_corrupt(&self) -> Result<(), String> {
+        let corrupt = self.root.join(CORRUPT_FILE);
+        remove_if_exists(&corrupt)?;
+        fs::rename(self.snapshot_path(), &corrupt)
+            .map_err(|error| format!("failed to quarantine autosave: {error}"))?;
+        sync_parent(&corrupt)
+    }
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("failed to remove {}: {error}", path.display())),
+    }
+}
+
+fn sync_file(path: &Path) -> Result<(), String> {
+    fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| format!("failed to sync {}: {error}", path.display()))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let Some(name) = path.file_name() else {
+        return Err(format!(
+            "cannot write a temporary file for {}",
+            path.display()
+        ));
+    };
+    let pending = path.with_file_name(format!("{}.tmp", name.to_string_lossy()));
+    let result = (|| -> Result<(), String> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&pending)
+            .map_err(|error| format!("failed to write {}: {error}", pending.display()))?;
+        file.write_all(bytes)
+            .map_err(|error| format!("failed to write {}: {error}", pending.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("failed to sync {}: {error}", pending.display()))?;
+        drop(file);
+        fs::rename(&pending, path)
+            .map_err(|error| format!("failed to finish {}: {error}", path.display()))?;
+        sync_parent(path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&pending);
+    }
+    result
+}
+
+#[cfg(unix)]
+fn sync_parent(path: &Path) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    match fs::File::open(parent) {
+        Ok(directory) => directory
+            .sync_all()
+            .map_err(|error| format!("failed to sync {}: {error}", parent.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        Err(error) => Err(format!("failed to open {}: {error}", parent.display())),
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// Autosave timing around the document's native history save point.
@@ -344,5 +440,89 @@ mod tests {
         );
         assert!(!temp.path.join(SNAPSHOT_FILE).exists());
         assert!(!temp.path.join(SOURCE_FILE).exists());
+    }
+
+    #[test]
+    fn atomic_save_leaves_no_temp_files() {
+        let temp = TempDir::new("atomic-save");
+        let store = RecoveryStore::new(temp.path.clone());
+        let doc = document("Atomic project");
+        let source = temp.path.join("atomic.rpsd");
+
+        store
+            .save(&doc, Some(&source))
+            .expect("save autosave snapshot");
+
+        assert!(temp.path.join(SNAPSHOT_FILE).is_file());
+        assert!(temp.path.join(SOURCE_FILE).is_file());
+        assert!(!temp.path.join(SNAPSHOT_TEMP_FILE).exists());
+        assert!(!temp.path.join(SOURCE_TEMP_FILE).exists());
+    }
+
+    #[test]
+    fn corrupt_snapshot_is_quarantined_and_ignored() {
+        let temp = TempDir::new("corrupt");
+        fs::create_dir_all(&temp.path).expect("create autosave directory");
+        fs::write(temp.path.join(SNAPSHOT_FILE), b"not an rpsd archive")
+            .expect("write corrupt snapshot");
+        fs::write(temp.path.join(SOURCE_FILE), b"/tmp/original.rpsd")
+            .expect("write stale source path");
+        let store = RecoveryStore::new(temp.path.clone());
+
+        assert!(
+            store
+                .load()
+                .expect("corrupt snapshot should not block startup")
+                .is_none()
+        );
+        assert!(temp.path.join(CORRUPT_FILE).is_file());
+        assert!(!temp.path.join(SNAPSHOT_FILE).exists());
+        assert!(!temp.path.join(SOURCE_FILE).exists());
+    }
+
+    #[test]
+    fn saving_without_a_source_removes_the_source_file() {
+        let temp = TempDir::new("source-cleanup");
+        let store = RecoveryStore::new(temp.path.clone());
+        let doc = document("Source cleanup");
+
+        store
+            .save(&doc, Some(&temp.path.join("original.rpsd")))
+            .expect("save with source");
+        assert!(temp.path.join(SOURCE_FILE).is_file());
+
+        store.save(&doc, None).expect("save without source");
+        assert!(!temp.path.join(SOURCE_FILE).exists());
+        assert!(!temp.path.join(SOURCE_TEMP_FILE).exists());
+        assert!(temp.path.join(SNAPSHOT_FILE).is_file());
+    }
+
+    #[test]
+    fn load_cleans_stale_temp_files() {
+        let temp = TempDir::new("stale-temps");
+        fs::create_dir_all(&temp.path).expect("create autosave directory");
+        fs::write(temp.path.join(SNAPSHOT_TEMP_FILE), b"partial")
+            .expect("write stale snapshot temp");
+        fs::write(temp.path.join(SOURCE_TEMP_FILE), b"partial").expect("write stale source temp");
+        let store = RecoveryStore::new(temp.path.clone());
+
+        assert!(store.load().expect("load without snapshot").is_none());
+        assert!(!temp.path.join(SNAPSHOT_TEMP_FILE).exists());
+        assert!(!temp.path.join(SOURCE_TEMP_FILE).exists());
+    }
+
+    #[test]
+    fn clean_shutdown_removes_corrupt_snapshots_and_temps() {
+        let temp = TempDir::new("clear-all");
+        fs::create_dir_all(&temp.path).expect("create autosave directory");
+        fs::write(temp.path.join(CORRUPT_FILE), b"corrupt").expect("write quarantined snapshot");
+        fs::write(temp.path.join(SNAPSHOT_TEMP_FILE), b"partial").expect("write snapshot temp");
+        fs::write(temp.path.join(SOURCE_TEMP_FILE), b"partial").expect("write source temp");
+        let store = RecoveryStore::new(temp.path.clone());
+
+        store.clear().expect("clear recovery state");
+        assert!(!temp.path.join(CORRUPT_FILE).exists());
+        assert!(!temp.path.join(SNAPSHOT_TEMP_FILE).exists());
+        assert!(!temp.path.join(SOURCE_TEMP_FILE).exists());
     }
 }

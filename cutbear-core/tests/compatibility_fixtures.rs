@@ -1,4 +1,4 @@
-//! Shared document fixtures used by both PhotoBear and CutBear.
+//! Shared document fixtures used by both ImageBear and CutBear.
 
 use std::path::PathBuf;
 

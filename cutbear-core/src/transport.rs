@@ -3,6 +3,9 @@
 use std::error::Error;
 use std::fmt;
 
+/// A pen-up command that is safe to send between paths or after a failure.
+pub const PEN_UP_COMMAND: &[u8] = b"PU;";
+
 /// A destination for an encoded HP-GL command stream.
 pub trait Transport {
     /// Transport-specific error.
@@ -13,6 +16,15 @@ pub trait Transport {
 
     /// Flushes buffered output.
     fn flush(&mut self) -> Result<(), Self::Error>;
+
+    /// Makes a best-effort attempt to lift the blade and flush it.
+    ///
+    /// The default implementation writes [`PEN_UP_COMMAND`] and flushes. A
+    /// transport that knows a stronger park sequence can override this.
+    fn park(&mut self) -> Result<(), Self::Error> {
+        self.write_all(PEN_UP_COMMAND)?;
+        self.flush()
+    }
 }
 
 /// In-memory transport used to verify the exact bytes sent to a cutter.

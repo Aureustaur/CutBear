@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-05
+
+### Added
+
+- New CutBear logo and app icon. The supplied raster artwork was converted
+  into layered SVGs for the README and release archives, and the Windows
+  installer icon was regenerated from the new 1024 px icon.
+- The ImageBear rename. Current documentation, UI copy, source comments,
+  engine-update scripts, and the Cargo git source now use
+  `github.com/morganlowe/ImageBear`; the upstream crate remains published
+  as `photobear-editor-core` for compatibility.
+- Fail-closed cutter sending. HP-GL streams start with an explicit pen-up,
+  cancellation and transport failures make a best-effort `PU;` plus flush,
+  and dropping a running job lifts the blade before the worker exits.
+- Byte-exact HP-GL, GP-GL, and DMPL conformance tests covering closed
+  paths, passes, coordinate scaling, chunked writes, failure parking, and
+  successful-send parking counts.
+- TCP read and write timeouts, so a stalled network cutter cannot block a
+  worker indefinitely.
+- SVG missing-font detection on `<text>`, `<tspan>`, fallback family lists,
+  and inline `style="font-family: ..."`, without accepting an unrelated
+  fallback face. CSS `<style>` rules and external stylesheets remain
+  unsupported.
+- Durable autosave writes. Snapshots and source paths are synced before
+  rename, stale temporary files are cleaned, and a corrupt snapshot is
+  quarantined as `recovery.rpsd.corrupt` instead of blocking startup.
+- Reproducible Linux release archives and Debian packages, a post-publish
+  verification job that checks both checksum manifests and every archive,
+  and Windows/macOS workspace checks in CI.
+
+### Changed
+
+- Release notes now derive the tested platform list from the artifacts that
+  were actually built, instead of always claiming Linux, Windows, and macOS.
+- The release workflow documents that normal releases use the tag-triggered
+  workflow with the protected-tag ruleset enabled; v0.1.3 needed a one-time
+  tag retarget after its CI fix.
+- README and compatibility docs describe the new branding, ImageBear rename,
+  fail-closed sending, and the remaining font-scanner limits.
+
 ## [0.1.3] - 2026-12-05
 
 ### Changed
@@ -152,6 +192,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CutBear now consumes PhotoBear's `editor-core` document engine at the tagged `v1.1.0` release instead of sharing a workspace with the PhotoBear application.
 - CutBear releases no longer depend on PhotoBear's release workflow or archive names.
 
+[0.1.4]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.4
 [0.1.0]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.0
 [0.1.2]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.2
 [0.1.3]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.3

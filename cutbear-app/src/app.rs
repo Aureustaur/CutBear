@@ -118,7 +118,7 @@ impl CutBearApp {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
 
         let mut cut = CutBearState::default();
-        cut.host_is_photobear = false;
+        cut.host_is_imagebear = false;
         if let Some(directory) = machines_directory() {
             let (machines, warnings) = load_machine_profiles(&directory);
             let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
@@ -131,7 +131,7 @@ impl CutBearApp {
             autosave: AutosaveState::system(),
             cut,
             status: Some(
-                "Create a new project, open a PhotoBear project, or drop in SVG, PDF, AI, DXF, EPS, or image artwork."
+                "Create a new project, open an ImageBear project, or drop in SVG, PDF, AI, DXF, EPS, or image artwork."
                     .to_string(),
             ),
             new_project: NewProjectDialog::default(),
@@ -163,7 +163,7 @@ impl CutBearApp {
         self.doc_path = snapshot.source_path;
         self.doc_sequence = self.doc_sequence.saturating_add(1);
         self.cut = CutBearState::default();
-        self.cut.host_is_photobear = false;
+        self.cut.host_is_imagebear = false;
         if let Some(doc) = self.doc.as_mut() {
             self.autosave.begin_recovered();
             self.status = Some(format!(
@@ -486,7 +486,7 @@ impl CutBearApp {
         self.autosave
             .begin_new(self.doc.as_ref().expect("new project"));
         self.cut = CutBearState::default();
-        self.cut.host_is_photobear = false;
+        self.cut.host_is_imagebear = false;
         self.new_project.open = false;
         self.new_project.error = None;
         let units = self.new_project.units;
@@ -637,7 +637,7 @@ impl CutBearApp {
                 self.autosave
                     .begin_saved(self.doc.as_mut().expect("opened document"));
                 self.cut = CutBearState::default();
-                self.cut.host_is_photobear = false;
+                self.cut.host_is_imagebear = false;
                 self.status = Some(if import_warnings.is_empty() {
                     format!("Opened {}", path.display())
                 } else {
@@ -771,7 +771,7 @@ impl CutBearApp {
             | CutBearAction::SelectArtwork
             | CutBearAction::ClearSelection => {
                 self.status = Some(
-                    "Selections are made in PhotoBear; open the project there, select the artwork, then use File > Open in CutBear."
+                    "Selections are made in ImageBear; open the project there, select the artwork, then use File > Open in CutBear."
                         .to_string(),
                 );
             }
@@ -849,7 +849,7 @@ impl CutBearApp {
             ui.add_space((ui.available_height() * 0.18).clamp(20.0, 140.0));
             ui.label(RichText::new("CutBear").size(46.0).strong().color(ACCENT));
             ui.label(
-                RichText::new("Standalone vinyl cutting for PhotoBear projects")
+                RichText::new("Standalone vinyl cutting for ImageBear projects")
                     .size(15.0)
                     .color(TEXT),
             );
@@ -876,14 +876,14 @@ impl CutBearApp {
             ui.add_space(12.0);
             ui.label(
                 RichText::new(
-                    "Drop a PhotoBear .rpsd, PSD, SVG, PDF, AI, DXF, EPS, or image into this window.",
+                    "Drop an ImageBear .rpsd, PSD, SVG, PDF, AI, DXF, EPS, or image into this window.",
                 )
                     .color(TEXT_MUTED),
             );
             ui.add_space(20.0);
             ui.label(
                 RichText::new(
-                    "From PhotoBear, use File > Open in CutBear to hand off the current project in one click.",
+                    "From ImageBear, use File > Open in CutBear to hand off the current project in one click.",
                 )
                 .small()
                 .color(TEXT_MUTED),
@@ -1619,7 +1619,7 @@ mod tests {
         assert_eq!(app.status.as_deref(), Some("Created Sticker: 10 x 20 in"));
         assert!(!app.new_project.open);
         assert_eq!(app.new_project.error, None);
-        assert!(!app.cut.host_is_photobear);
+        assert!(!app.cut.host_is_imagebear);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! CutBear panel colors, shared by the PhotoBear dock and the standalone app.
+//! CutBear panel colors, shared by the ImageBear dock and the standalone app.
 
 use egui::Color32;
 

@@ -1,25 +1,25 @@
 <div align="center">
-  <img src="assets/cutbear-logo.jpg" alt="CutBear logo" width="180" />
+  <img src="assets/cutbear-logo.svg" alt="CutBear logo" width="180" />
 
   # CutBear
 
   **Standalone, local-first sign-vinyl cutting for signs, decals, and apparel**
 </div>
 
-CutBear is version 0.1.2 and lives in its own repository at
+CutBear is version 0.1.4 and lives in its own repository at
 [github.com/morganlowe/CutBear](https://github.com/morganlowe/CutBear).
 
 CutBear is the local-first sign-vinyl cutting companion to
-[PhotoBear](https://github.com/morganlowe/PhotoBear). It is a pure-Rust
+[ImageBear](https://github.com/morganlowe/ImageBear) (formerly PhotoBear). It is a pure-Rust
 workspace with no accounts, cloud calls, telemetry, or generative AI. The
 desktop application uses `eframe`/`egui`; every cutter-facing calculation also
 runs headlessly through `cutbear-core` and `cutbear-cli`.
 
-CutBear uses PhotoBear's `editor-core` document engine at the dedicated
+CutBear uses ImageBear's `editor-core` document engine at the dedicated
 `editor-core-v1.2.2` engine tag for RPSD, PSD, SVG, PDF, DXF, and image import.
 EPS and PostScript are read by CutBear's own `cutbear-core` importer rather
 than the engine, so a vector file like `ohgeeze.eps` cuts its true cubic
-curves. It does not bundle or launch the PhotoBear application. The tagged
+curves. It does not bundle or launch the ImageBear application. The tagged
 engine is fetched by Cargo during a source build.
 
 ## Which App Do I Need?
@@ -27,16 +27,16 @@ engine is fetched by Cargo during a source build.
 | Goal | Application |
 | :--- | :--- |
 | Cut vinyl, make signs, or send jobs to a plotter | **CutBear** |
-| Edit photos, composites, vectors, text, and animation | **PhotoBear** |
-| Edit a design and then cut it | Save an RPSD or PSD in PhotoBear, then open it in CutBear |
+| Edit photos, composites, vectors, text, and animation | **ImageBear** |
+| Edit a design and then cut it | Save an RPSD or PSD in ImageBear, then open it in CutBear |
 
-## Coming from PhotoBear 1.1.0
+## Coming from ImageBear 1.1.0 (formerly PhotoBear)
 
-PhotoBear 1.1.0 included the cutter workspace. CutBear is now a separate
+ImageBear 1.1.0 included the cutter workspace. CutBear is now a separate
 application with its own releases. Download CutBear here; you do not need to
-install PhotoBear unless you also want to edit the artwork.
+install ImageBear unless you also want to edit the artwork.
 
-Existing PhotoBear RPSD and PSD projects open directly in CutBear. There is no
+Existing ImageBear RPSD and PSD projects open directly in CutBear. There is no
 project conversion step. See [COMPATIBILITY.md](COMPATIBILITY.md) for the
 engine tag and release matrix.
 
@@ -47,7 +47,7 @@ Download the latest CutBear build from the
 
 | Platform | Asset | Run |
 | :--- | :--- | :--- |
-| Linux x86_64 | `cutbear-linux-amd64.deb` | `sudo apt install ./cutbear-linux-amd64.deb` |
+| Linux x86_64 | `cutbear_0.1.4_amd64.deb` | `sudo apt install ./cutbear_0.1.4_amd64.deb` |
 | Linux x86_64 | `cutbear-linux-x86_64.tar.gz` | Extract, then run `./cutbear/cutbear` |
 | Windows x86_64 | `cutbear-windows-x86_64-setup.exe` | Run the installer |
 | Windows x86_64 | `cutbear-windows-x86_64.zip` | Extract, then run `cutbear.exe` |
@@ -70,7 +70,8 @@ launch may require right-clicking the app and choosing Open. The CLI is the
 | `cutbear-cli` | Headless inspection, preflight, protocol export, and TCP/CUPS/serial sending. |
 
 The CAD-like path and transport work stays testable without a window. The
-document model comes from PhotoBear's `editor-core`; the cutter production
+document model comes from ImageBear's `editor-core` (published upstream as
+`photobear-editor-core`); the cutter production
 layer is owned by this repository.
 
 ## Build From Source
@@ -98,7 +99,7 @@ cd CutBear
 cargo run -p cutbear-app --release
 ```
 
-Cargo fetches the pinned PhotoBear `editor-core` tag on the first build. The
+Cargo fetches the pinned ImageBear `editor-core` tag on the first build. The
 desktop binary is written to `target/release/cutbear`.
 
 ## Use
@@ -107,11 +108,11 @@ At launch, use New Project... to create a blank project from a name and a
 physical width and height in millimetres or inches. Add Artwork... then brings
 SVG, PDF, AI, DXF, EPS, or image files into that project without replacing it.
 
-Open a PhotoBear RPSD or PSD project directly to cut its vector layers, text
+Open an ImageBear RPSD or PSD project directly to cut its vector layers, text
 layers, and imported SVG paths. Text layers cut the font's true Bezier glyph
 outlines, counters included; raster layers reach the blade through Trace
 active layer, which traces the layer's cached pixels. Save the project in
-PhotoBear first, then open the `.rpsd` or `.psd` file here.
+ImageBear first, then open the `.rpsd` or `.psd` file here.
 
 Changed projects are autosaved as lossless recovery snapshots after a short
 delay, and the project name shows `*` while changes are pending. If CutBear
@@ -213,6 +214,17 @@ Implemented in this repository:
   configurable tolerance as duplicates.
 - Serial HP-GL sending in the app; HP-GL, GP-GL, and DMPL export; TCP and CUPS
   raw sending from the CLI.
+- Fail-closed sending. Every job starts with a pen-up, cancellation and
+  transport failures make a best-effort `PU;` plus flush, and dropping a
+  running job lifts the blade before the worker exits.
+- SVG text detection covers `<text>`, `<tspan>`, fallback family lists, and
+  inline `style="font-family: ..."`; CSS `<style>` rules and external
+  stylesheets are not resolved yet.
+- Durable autosaves. Snapshots and source paths are synced before rename;
+  stale temporary files are cleaned, and a corrupt snapshot is quarantined
+  as `recovery.rpsd.corrupt` instead of blocking startup.
+- Reproducible release archives and Debian packages, post-publish checksum
+  and archive verification, and Windows/macOS workspace checks in CI.
 
 Not yet implemented from the product proposal:
 
@@ -222,7 +234,7 @@ Not yet implemented from the product proposal:
   mockups, variable data, and watch folders.
 
 Those gaps are tracked in the [roadmap](ROADMAP.md) and the
-[product proposal](Product%20Proposal_%20CutBear%20%E2%80%94%20Sign%20Vinyl%20Cutting%20Companion%20to%20PhotoBear.md).
+[product proposal](Product%20Proposal_%20CutBear%20%E2%80%94%20Sign%20Vinyl%20Cutting%20Companion%20to%20ImageBear.md).
 
 ## Verification
 

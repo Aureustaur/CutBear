@@ -9,12 +9,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-editor-core = { package = "photobear-editor-core", version = "=1.2.2", git = "https://github.com/morganlowe/PhotoBear", tag = "editor-core-v1.2.2" }
+# ImageBear still publishes the editor as `photobear-editor-core`.
+editor-core = { package = "photobear-editor-core", version = "=1.2.2", git = "https://github.com/morganlowe/ImageBear", tag = "editor-core-v1.2.2" }
 serde = { version = "1", features = ["derive"] }
 serial2 = "0.2"
 resvg = "0.50"

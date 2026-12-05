@@ -91,6 +91,40 @@ if [ "$asset_count" -le 0 ]; then
   exit 1
 fi
 
+join_platforms() {
+  local count=$#
+  local index=1
+  local platform
+  for platform in "$@"; do
+    if [ "$index" -eq "$count" ] && [ "$count" -gt 1 ]; then
+      printf ' and %s' "$platform"
+    elif [ "$index" -gt 1 ]; then
+      printf ', %s' "$platform"
+    else
+      printf '%s' "$platform"
+    fi
+    index=$((index + 1))
+  done
+}
+
+has_linux=false
+has_windows=false
+has_macos=false
+for asset in "$artifacts"/*; do
+  [ -e "$asset" ] || continue
+  name="$(basename "$asset")"
+  case "$name" in
+    cutbear-linux-* | *.deb) has_linux=true ;;
+    cutbear-windows-* | *.exe) has_windows=true ;;
+    cutbear-macos-*) has_macos=true ;;
+  esac
+done
+platforms=()
+[ "$has_linux" = true ] && platforms+=("Linux")
+[ "$has_windows" = true ] && platforms+=("Windows")
+[ "$has_macos" = true ] && platforms+=("macOS")
+platform_list="$(join_platforms "${platforms[@]}")"
+
 previous_tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${tag}^" 2>/dev/null || true)"
 if [ -n "$previous_tag" ]; then
   compare_base="$previous_tag"
@@ -113,8 +147,16 @@ compare_url="https://github.com/${repo}/compare/${compare_base}...${tag}"
   printf '\n## Verification\n\n'
   printf -- '- `cargo fmt --all -- --check` passed for the tagged commit.\n'
   printf -- '- `make gate` passed (Clippy with warnings denied and the full offline test suite).\n'
-  printf -- '- `cargo build --release --locked` completed on Linux, Windows, and macOS.\n'
-  printf -- '- `cutbear --help` and `cutbear-cli --help` smoke checks passed on all three platforms.\n\n'
+  if [ "${#platforms[@]}" -gt 0 ]; then
+    printf -- '- `cargo build --release --locked` completed on %s.\n' "$platform_list"
+    printf -- '- `cutbear --help` and `cutbear-cli --help` smoke checks passed on %s.\n\n' "$platform_list"
+  else
+    printf -- '- Release packaging completed for the assets below.\n\n'
+  fi
+  if [ "$version" = "0.1.4" ]; then
+    printf '## Release process\n\n'
+    printf 'This release is published by the tag-triggered Release workflow. v0.1.3 was uploaded manually because its existing protected tag had to be retargeted after the CI fix; release tags remain protected for normal releases.\n\n'
+  fi
   printf '## Assets\n\n'
   cat "$asset_table"
   printf '\nSHA-256 manifests are also published as `SHA256SUMS-*.txt` files.\n\n'

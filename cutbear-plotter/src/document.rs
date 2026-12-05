@@ -1,4 +1,4 @@
-//! Builds cutter jobs from PhotoBear's editable vector layers, imported SVG
+//! Builds cutter jobs from ImageBear's editable vector layers, imported SVG
 //! layers, a raster trace, or a selection outline.
 //!
 //! Editable [`VectorContent::Path`] layers and imported
@@ -150,7 +150,7 @@ pub struct CutLayerInfo {
     pub visible: bool,
     /// Whether the layer is an editable path or imported SVG that can be cut directly.
     pub cuttable: bool,
-    /// Whether the layer is an imported SVG tree rather than a PhotoBear path.
+    /// Whether the layer is an imported SVG tree rather than an ImageBear path.
     pub is_svg: bool,
     /// Whether the layer is live editable text cut from its glyph outlines.
     pub is_text: bool,

@@ -1,13 +1,15 @@
 # Compatibility
 
-CutBear uses PhotoBear's `editor-core` document engine. The engine is versioned
-separately from the PhotoBear application so cutter releases do not silently
+CutBear uses ImageBear's `editor-core` document engine (ImageBear was renamed
+from PhotoBear; the upstream package keeps its historical
+`photobear-editor-core` name). The engine is versioned
+separately from the ImageBear application so cutter releases do not silently
 change document behavior.
 
 ## Engine contract
 
 - `editor-core` releases use annotated tags named `editor-core-vX.Y.Z`.
-- PhotoBear application releases use `vX.Y.Z`.
+- ImageBear application releases use `vX.Y.Z`.
 - CutBear pins one engine tag in its workspace `Cargo.toml`.
 - Moving an engine tag is never allowed. Fixes ship as a new engine tag.
 - A CutBear release must pass the compatibility fixture suite against the
@@ -15,14 +17,15 @@ change document behavior.
 
 ## Release matrix
 
-| CutBear | `editor-core` | PhotoBear | Notes |
+| CutBear | `editor-core` | ImageBear | Notes |
 | :--- | :--- | :--- | :--- |
-| 0.1.0 | `v1.1.0` | 1.1.0 | Initial split; PhotoBear 1.1.0 bundled both apps |
+| 0.1.0 | `v1.1.0` | 1.1.0 | Initial split; ImageBear 1.1.0 (then PhotoBear) bundled both apps |
 | 0.1.2 | `editor-core-v1.2.2` | 1.2.2 | First published split release; shared fixture suite |
 | 0.1.3 | `editor-core-v1.2.2` | 1.2.2 | Boolean controls, Illustrator import, cut-order preview |
+| 0.1.4 | `editor-core-v1.2.2` | 1.2.2 | SVG branding, ImageBear rename, fail-closed sending, release hardening |
 | `main` | `editor-core-v2.0.0` | 2.0.x | Next compatibility target; cutter geometry lives in CutBear |
 
-`editor-core-v1.2.1` was published as an engine contract, but no PhotoBear 1.2.1
+`editor-core-v1.2.1` was published as an engine contract, but no ImageBear 1.2.1
 or CutBear 0.1.1 desktop archive was published. Versions 1.2.2 and 0.1.2
 supersede them with identical engine code.
 
@@ -62,7 +65,7 @@ Verify an archive with:
 
 ```bash
 gh attestation verify cutbear-linux-x86_64.tar.gz --repo morganlowe/CutBear
-gh attestation verify photobear-linux-x86_64.tar.gz --repo morganlowe/PhotoBear
+gh attestation verify imagebear-linux-x86_64.tar.gz --repo morganlowe/ImageBear
 ```
 
 ## Updating CutBear's engine

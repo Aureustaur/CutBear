@@ -31,7 +31,10 @@ pub fn encode_job_chunks(
     validate_force(profile, job.settings.force_gf)?;
     let speed_cm_s = validate_speed(profile, job.settings.speed_mm_s)?;
 
-    let header = format!("IN;SP1;!FS{};VS{};PA;", job.settings.force_gf, speed_cm_s);
+    let header = format!(
+        "IN;PU;SP1;!FS{};VS{};PA;",
+        job.settings.force_gf, speed_cm_s
+    );
     let passes = job.passes.clamp(1, 10) as usize;
     let mut chunks = Vec::with_capacity(job.polylines.len().saturating_mul(passes) + 1);
     chunks.push(header);
@@ -54,12 +57,14 @@ pub fn send_job<T: Transport>(
     transport: &mut T,
 ) -> Result<(), PlotterError> {
     let stream = encode_job(profile, job)?;
-    transport
-        .write_all(stream.as_bytes())
-        .map_err(|error| PlotterError::Transport(error.to_string()))?;
-    transport
-        .flush()
-        .map_err(|error| PlotterError::Transport(error.to_string()))?;
+    if let Err(error) = transport.write_all(stream.as_bytes()) {
+        let _ = transport.park();
+        return Err(PlotterError::Transport(error.to_string()));
+    }
+    if let Err(error) = transport.flush() {
+        let _ = transport.park();
+        return Err(PlotterError::Transport(error.to_string()));
+    }
     Ok(())
 }
 
@@ -180,7 +185,7 @@ mod tests {
 
         assert_eq!(
             stream,
-            "IN;SP1;!FS80;VS10;PA;PU400,400;PD800,400;PD800,800;PD400,800;PD400,400;PU;"
+            "IN;PU;SP1;!FS80;VS10;PA;PU400,400;PD800,400;PD800,800;PD400,800;PD400,400;PU;"
         );
     }
 
@@ -251,7 +256,7 @@ mod tests {
         let chunks = encode_job_chunks(&CAMM1_CM24, &job).expect("square job should encode");
 
         assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[0], "IN;SP1;!FS80;VS10;PA;");
+        assert_eq!(chunks[0], "IN;PU;SP1;!FS80;VS10;PA;");
         assert_eq!(chunks.concat(), encode_job(&CAMM1_CM24, &job).unwrap());
     }
 }

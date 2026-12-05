@@ -3,7 +3,9 @@
 //! The worker owns its [`Transport`], so a serial port can be moved off the UI
 //! thread. It writes the encoded header and then one polyline at a time. A
 //! cancellation request is checked before each polyline, so it never starts a
-//! new path, and progress events are sent after each completed path.
+//! new path, and progress events are sent after each completed path. Whenever
+//! a job stops early or its transport fails, the worker makes a best-effort
+//! pen-up and flush before reporting the terminal event.
 
 use std::error::Error;
 use std::fmt;
@@ -106,7 +108,8 @@ pub struct JobHandle {
 
 impl JobHandle {
     /// Requests cancellation. The worker checks this before each path. A path
-    /// that is already being written or flushed is allowed to finish.
+    /// that is already being written or flushed is allowed to finish, then the
+    /// worker lifts the blade before reporting [`JobEvent::Cancelled`].
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
     }
@@ -131,8 +134,9 @@ impl JobHandle {
 }
 
 impl Drop for JobHandle {
-    /// Cancels the job and waits for the worker, so dropping a handle does not
-    /// leave a hidden sender behind.
+    /// Cancels the job and waits for the worker. The cancellation path lifts
+    /// the blade, so dropping a handle does not leave a hidden sender or a
+    /// machine in the cutting state.
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
@@ -160,7 +164,7 @@ where
     let worker_cancel = Arc::clone(&cancel);
     let (tx, rx) = mpsc::channel();
     let thread = thread::Builder::new()
-        .name("photobear-cut".to_string())
+        .name("imagebear-cut".to_string())
         .spawn(move || run_job(chunks, transport, worker_cancel, tx))
         .map_err(JobStartError::Spawn)?;
 
@@ -196,7 +200,7 @@ where
     let worker_cancel = Arc::clone(&cancel);
     let (tx, rx) = mpsc::channel();
     let thread = thread::Builder::new()
-        .name("photobear-cut-flow".to_string())
+        .name("imagebear-cut-flow".to_string())
         .spawn(move || run_flow(streams, transport, worker_cancel, tx))
         .map_err(JobStartError::Spawn)?;
 
@@ -229,10 +233,12 @@ fn run_flow<T: Transport>(
         let mut chunks = chunks.into_iter();
         let header = chunks.next().expect("encoded job includes a header");
         if cancel.load(Ordering::SeqCst) {
+            park(&mut transport);
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
         if let Err(error) = transport.write_all(header.as_bytes()) {
+            park(&mut transport);
             send_failure(&tx, error, progress);
             return;
         }
@@ -240,15 +246,18 @@ fn run_flow<T: Transport>(
 
         for chunk in chunks {
             if cancel.load(Ordering::SeqCst) {
+                park(&mut transport);
                 let _ = tx.send(JobEvent::Cancelled(progress));
                 return;
             }
             if let Err(error) = transport.write_all(chunk.as_bytes()) {
+                park(&mut transport);
                 send_failure(&tx, error, progress);
                 return;
             }
             progress.bytes_written += chunk.len();
             if let Err(error) = transport.flush() {
+                park(&mut transport);
                 send_failure(&tx, error, progress);
                 return;
             }
@@ -278,6 +287,7 @@ fn run_job<T: Transport>(
     };
 
     if cancel.load(Ordering::SeqCst) {
+        park(&mut transport);
         let _ = tx.send(JobEvent::Cancelled(progress));
         return;
     }
@@ -285,6 +295,7 @@ fn run_job<T: Transport>(
     let mut chunks = chunks.into_iter();
     let header = chunks.next().expect("encoded job includes a header");
     if let Err(error) = transport.write_all(header.as_bytes()) {
+        park(&mut transport);
         send_failure(&tx, error, progress);
         return;
     }
@@ -292,15 +303,18 @@ fn run_job<T: Transport>(
 
     for chunk in chunks {
         if cancel.load(Ordering::SeqCst) {
+            park(&mut transport);
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
         if let Err(error) = transport.write_all(chunk.as_bytes()) {
+            park(&mut transport);
             send_failure(&tx, error, progress);
             return;
         }
         progress.bytes_written += chunk.len();
         if let Err(error) = transport.flush() {
+            park(&mut transport);
             send_failure(&tx, error, progress);
             return;
         }
@@ -311,6 +325,12 @@ fn run_job<T: Transport>(
     }
 
     let _ = tx.send(JobEvent::Finished(progress));
+}
+
+/// Best-effort pen-up after a stop or transport failure. The park failure is
+/// deliberately ignored so the original cancellation or transport error is kept.
+fn park<T: Transport>(transport: &mut T) {
+    let _ = transport.park();
 }
 
 fn send_failure<E: fmt::Display>(tx: &Sender<JobEvent>, error: E, progress: JobProgress) {
@@ -397,10 +417,9 @@ mod tests {
         let events = collect_events(&handle);
         handle.join().expect("worker should exit cleanly");
 
-        assert_eq!(
-            written.lock().expect("recording lock poisoned").as_slice(),
-            expected.as_bytes()
-        );
+        let bytes = written.lock().expect("recording lock poisoned");
+        assert_eq!(bytes.as_slice(), expected.as_bytes());
+        assert_eq!(String::from_utf8_lossy(&bytes).matches("PU;").count(), 3);
         assert_eq!(flush_count.load(Ordering::SeqCst), 2);
         assert_eq!(
             events,
@@ -515,7 +534,7 @@ mod tests {
     fn cancellation_stops_before_the_next_path() {
         let job = two_path_job();
         let chunks = encode_job_chunks(&CAMM1_CM24, &job).expect("job should encode");
-        let expected = format!("{}{}", chunks[0], chunks[1]);
+        let expected = format!("{}{}PU;", chunks[0], chunks[1]);
         let written = Arc::new(Mutex::new(Vec::new()));
         let (blocked_tx, blocked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -547,13 +566,33 @@ mod tests {
         ));
     }
 
-    struct FailingTransport;
+    struct FailingTransport {
+        written: Arc<Mutex<Vec<u8>>>,
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl FailingTransport {
+        fn new() -> Self {
+            Self {
+                written: Arc::new(Mutex::new(Vec::new())),
+                writes: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
 
     impl Transport for FailingTransport {
         type Error = String;
 
-        fn write_all(&mut self, _bytes: &[u8]) -> Result<(), Self::Error> {
-            Err("serial write failed".to_string())
+        fn write_all(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+            let write = self.writes.fetch_add(1, Ordering::SeqCst);
+            if write == 1 {
+                return Err("serial write failed".to_string());
+            }
+            self.written
+                .lock()
+                .expect("failure recording lock poisoned")
+                .extend_from_slice(bytes);
+            Ok(())
         }
 
         fn flush(&mut self) -> Result<(), Self::Error> {
@@ -562,10 +601,13 @@ mod tests {
     }
 
     #[test]
-    fn transport_failure_is_reported() {
-        let handle =
-            spawn_job(CAMM1_CM24, two_path_job(), FailingTransport).expect("worker should start");
+    fn transport_failure_is_reported_after_a_pen_up_attempt() {
+        let job = two_path_job();
+        let chunks = encode_job_chunks(&CAMM1_CM24, &job).expect("job should encode");
+        let transport = FailingTransport::new();
+        let written = Arc::clone(&transport.written);
 
+        let handle = spawn_job(CAMM1_CM24, job, transport).expect("worker should start");
         let events = collect_events(&handle);
         handle.join().expect("worker should exit cleanly");
 
@@ -574,6 +616,42 @@ mod tests {
             Some(JobEvent::Failed { message, progress })
                 if message.contains("serial write failed") && progress.completed_paths == 0
         ));
+        assert_eq!(
+            written
+                .lock()
+                .expect("failure recording lock poisoned")
+                .as_slice(),
+            format!("{}PU;", chunks[0]).as_bytes()
+        );
+    }
+
+    #[test]
+    fn dropping_a_running_handle_lifts_the_blade() {
+        let job = two_path_job();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let transport = GatedTransport {
+            written: Arc::clone(&written),
+            writes: Arc::new(AtomicUsize::new(0)),
+            blocked: blocked_tx,
+            release: release_rx,
+        };
+
+        let handle = spawn_job(CAMM1_CM24, job, transport).expect("worker should start");
+        blocked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker should reach the first path");
+        let dropped = thread::spawn(move || drop(handle));
+        release_tx.send(()).expect("release worker");
+        dropped.join().expect("drop should join the worker");
+
+        let bytes = written.lock().expect("recording lock poisoned");
+        assert!(
+            bytes.ends_with(b"PU;"),
+            "dropping a job should finish with a pen-up: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
     }
 
     #[test]

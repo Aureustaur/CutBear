@@ -195,7 +195,7 @@ mod tests {
     #[test]
     fn hpgl_matches_the_existing_camm_gl_stream() {
         let stream = encode_protocol(Protocol::Hpgl, &CAMM1_CM24, &job()).unwrap();
-        assert!(stream.starts_with("IN;SP1;!FS80;"));
+        assert!(stream.starts_with("IN;PU;SP1;!FS80;"));
         assert!(stream.contains("PD800,400"));
         assert!(stream.ends_with("PU;"));
     }

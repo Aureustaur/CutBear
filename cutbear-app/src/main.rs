@@ -15,7 +15,7 @@ fn main() -> eframe::Result {
         match arg {
             "-h" | "--help" => {
                 println!(
-                    "CutBear {}\n\nUsage: cutbear [FILE...]\n\nOpens PhotoBear RPSD/PSD projects, SVG, PDF, DXF, EPS, or images.",
+                    "CutBear {}\n\nUsage: cutbear [FILE...]\n\nOpens ImageBear RPSD/PSD projects, SVG, PDF, DXF, EPS, or images.",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());

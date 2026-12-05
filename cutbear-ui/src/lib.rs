@@ -1,5 +1,5 @@
 //! CutBear: the cutter workspace for placing and sending cut jobs. This is
-//! shared by PhotoBear's right dock and the standalone CutBear application.
+//! shared by ImageBear's right dock and the standalone CutBear application.
 
 mod theme;
 
@@ -326,9 +326,9 @@ pub struct CutBearState {
     pub preflight: Option<PreflightReport>,
     /// Sheet index the current preflight report describes.
     preflight_sheet: usize,
-    /// Whether this panel is hosted inside PhotoBear and can offer the
+    /// Whether this panel is hosted inside ImageBear and can offer the
     /// Essentials workspace and the standalone CutBear handoff.
-    pub host_is_photobear: bool,
+    pub host_is_imagebear: bool,
     /// Named layouts saved for repeat cuts.
     saved_jobs: Vec<CutJobPreset>,
     /// Name typed for the next saved job.
@@ -418,7 +418,7 @@ impl Default for CutBearState {
             material_id: String::new(),
             preflight: None,
             preflight_sheet: 0,
-            host_is_photobear: true,
+            host_is_imagebear: true,
             saved_jobs: Vec::new(),
             job_name: String::new(),
             selected_saved_job: None,
@@ -1476,7 +1476,7 @@ pub fn show_cutbear_panel(
             ui.horizontal(|ui| {
                 ui.label(RichText::new("CutBear").heading().color(CS6_TEXT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if state.host_is_photobear && ui.small_button("Essentials").clicked() {
+                    if state.host_is_imagebear && ui.small_button("Essentials").clicked() {
                         action = CutBearAction::ShowEssentials;
                     }
                 });
@@ -1516,7 +1516,7 @@ pub fn show_cutbear_panel(
             if show_source(ui, doc, state) {
                 state.preview_dirty = true;
             }
-            if state.host_is_photobear {
+            if state.host_is_imagebear {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Click select").clicked() {
                         action = CutBearAction::SelectArtwork;
@@ -1545,13 +1545,13 @@ pub fn show_cutbear_panel(
             } else {
                 ui.label(
                     RichText::new(
-                        "Standalone CutBear cuts the visible vector layers. To limit a cut to selected artwork, select it in PhotoBear and use File > Open in CutBear.",
+                        "Standalone CutBear cuts the visible vector layers. To limit a cut to selected artwork, select it in ImageBear and use File > Open in CutBear.",
                     )
                     .small()
                     .color(CS6_TEXT_MUTED),
                 );
             }
-            if state.host_is_photobear {
+            if state.host_is_imagebear {
                 ui.label(
                     RichText::new(
                         "Orange lines on the canvas are the cutter path; when tiling, they show the full artwork and the sheet preview shows the selected cut.",
@@ -1666,7 +1666,7 @@ fn show_source(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> 
                 CutSourceMode::VectorLayers,
                 CutSourceMode::RasterTrace,
             ];
-            if state.host_is_photobear {
+            if state.host_is_imagebear {
                 sources.push(CutSourceMode::Selection);
             }
             for source in sources {
@@ -3762,7 +3762,7 @@ fn show_job(
         } else {
             "Send Cut".to_string()
         };
-        if state.host_is_photobear
+        if state.host_is_imagebear
             && ui
                 .button("Open in CutBear")
                 .on_hover_text(
