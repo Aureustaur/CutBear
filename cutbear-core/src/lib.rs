@@ -24,6 +24,7 @@ pub mod protocols;
 pub mod serial;
 pub mod transport;
 pub mod transports;
+pub mod units;
 pub mod weeding;
 
 pub use blade::BladeSettings;
@@ -45,4 +46,5 @@ pub use protocols::{Protocol, encode_protocol};
 pub use serial::{CM24_SERIAL_CONFIG, SerialConfig, SerialFlowControl, SerialParity};
 pub use transport::{MockTransport, MockTransportError, Transport};
 pub use transports::{TcpTransport, cups_queues, send_cups_raw, write_protocol_file};
+pub use units::CutUnits;
 pub use weeding::{WeedingReport, WeedingSettings};
