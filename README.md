@@ -246,9 +246,11 @@ Implemented in this repository:
   responsive and shows each opening or waiting attempt. A batch sheet that
   loses its port after a flushed path automatically reopens the saved port
   and resumes from that queue checkpoint, up to two times; with no flushed
-  path the sheet fails normally. Other systems keep the serial-path list
-  without USB metadata. A direct USB bulk transport and live cutter state
-  query are not implemented yet.
+  path the sheet fails normally. The built-in CAMM-1 profiles can query the
+  cutter with the documented `ESC.O` buffer and `ESC.E` error commands and
+  show ready, cutting, or fault in the panel; a profile without a documented
+  status command says so instead. Other systems keep the serial-path list
+  without USB metadata. A direct USB bulk transport is not implemented yet.
 - Direct SVG cutting, raster tracing, selection cuts, grid copies,
   true-shape nested copies with quarter-turn rotations, mirroring, tiling,
   registration crosses, and the operator-confirmed batch queue. Nesting is

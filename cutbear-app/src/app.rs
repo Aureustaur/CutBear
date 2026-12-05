@@ -7,9 +7,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use cutbear_core::{
-    CaptureFlow, CutJob, CutterProfile, CutterSettings, Point, Polyline, SessionCapture,
-    check_import_file, encode_protocol, load_dxf, load_eps, load_machine_profiles, load_pdf,
-    machines_directory, polyline_length,
+    CaptureFlow, CutJob, CutterCondition, CutterProfile, CutterSettings, Point, Polyline,
+    SessionCapture, check_import_file, encode_protocol, load_dxf, load_eps, load_machine_profiles,
+    load_pdf, machines_directory, polyline_length,
 };
 use cutbear_plotter::{
     JobHandle, RasterTraceMode, RasterTraceSettings, SerialTransport, cut_layers, spawn_flow,
@@ -121,7 +121,14 @@ enum ConnectEvent {
         port: String,
         resumed: Option<(usize, usize)>,
     },
-    Failed(String),
+    Queried {
+        port: String,
+        condition: CutterCondition,
+    },
+    Failed {
+        message: String,
+        query: bool,
+    },
 }
 
 impl CutBearApp {
@@ -783,9 +790,10 @@ impl CutBearApp {
         port: PathBuf,
         profile: CutterProfile,
         resumed: Option<(usize, usize)>,
+        query: bool,
         build: F,
     ) where
-        F: FnOnce(SerialTransport) -> Result<JobHandle, String> + Send + 'static,
+        F: FnOnce(SerialTransport, &str) -> Result<ConnectEvent, String> + Send + 'static,
     {
         let port_label = port.display().to_string();
         let initial = match resumed {
@@ -822,16 +830,12 @@ impl CutBearApp {
                             {
                                 return;
                             }
-                            match build(transport) {
-                                Ok(job) => {
-                                    let _ = tx.send(ConnectEvent::Connected {
-                                        job,
-                                        port: thread_label,
-                                        resumed,
-                                    });
+                            match build(transport, &thread_label) {
+                                Ok(event) => {
+                                    let _ = tx.send(event);
                                 }
-                                Err(error) => {
-                                    let _ = tx.send(ConnectEvent::Failed(error));
+                                Err(message) => {
+                                    let _ = tx.send(ConnectEvent::Failed { message, query });
                                 }
                             }
                             return;
@@ -852,15 +856,23 @@ impl CutBearApp {
                         }
                     }
                 }
-                let _ = tx.send(ConnectEvent::Failed(format!(
-                    "Could not open {thread_label} after {SERIAL_OPEN_ATTEMPTS} attempts: {last_error}"
-                )));
+                let _ = tx.send(ConnectEvent::Failed {
+                    message: format!(
+                        "Could not open {thread_label} after {SERIAL_OPEN_ATTEMPTS} attempts: {last_error}"
+                    ),
+                    query,
+                });
             });
         match spawn {
             Ok(_) => self.connect = Some(rx),
             Err(error) => {
                 let message = format!("Could not start the connection worker: {error}");
-                self.cut.set_error(&message);
+                if query {
+                    self.cut.set_cutter_status_error(message.clone());
+                    self.cut.finish_status_query();
+                } else {
+                    self.cut.set_error(&message);
+                }
                 self.status = Some(message);
             }
         }
@@ -900,8 +912,19 @@ impl CutBearApp {
                     self.status = Some(format!("Sending cut to {port}"));
                 }
             }
-            ConnectEvent::Failed(message) => {
-                self.cut.set_error(&message);
+            ConnectEvent::Queried { port, condition } => {
+                let label = condition.label().to_string();
+                self.cut.set_cutter_condition(condition);
+                self.cut.finish_status_query();
+                self.status = Some(format!("Cutter is {label} ({port})"));
+            }
+            ConnectEvent::Failed { message, query } => {
+                if query {
+                    self.cut.set_cutter_status_error(message.clone());
+                    self.cut.finish_status_query();
+                } else {
+                    self.cut.set_error(&message);
+                }
                 self.status = Some(message);
             }
         }
@@ -918,9 +941,35 @@ impl CutBearApp {
             self.status = Some("A cut is already running".to_string());
             return;
         }
-        self.start_serial_connect(port, profile, None, move |transport| {
+        self.start_serial_connect(port, profile, None, false, move |transport, port| {
             spawn_job_from(profile, job, completed_paths, transport)
+                .map(|job| ConnectEvent::Connected {
+                    job,
+                    port: port.to_string(),
+                    resumed: None,
+                })
                 .map_err(|error| format!("Could not start cut: {error}"))
+        });
+    }
+
+    fn start_status_query(&mut self, port: PathBuf, profile: CutterProfile) {
+        if self.cut.is_running() || self.connect.is_some() {
+            self.status = Some("A cut or status query is already running".to_string());
+            return;
+        }
+        let Some(query) = profile.status_query else {
+            self.cut
+                .set_cutter_status_error("no supported status query for this machine".to_string());
+            return;
+        };
+        self.start_serial_connect(port, profile, None, true, move |mut transport, port| {
+            transport
+                .query_status(query)
+                .map(|condition| ConnectEvent::Queried {
+                    port: port.to_string(),
+                    condition,
+                })
+                .map_err(|error| format!("Could not query cutter status: {error}"))
         });
     }
 
@@ -940,8 +989,14 @@ impl CutBearApp {
             port,
             profile,
             Some((completed_paths, total_paths)),
-            move |transport| {
+            false,
+            move |transport, port| {
                 spawn_job_from(profile, job, completed_paths, transport)
+                    .map(|job| ConnectEvent::Connected {
+                        job,
+                        port: port.to_string(),
+                        resumed: Some((completed_paths, total_paths)),
+                    })
                     .map_err(|error| format!("Could not resume cut: {error}"))
             },
         );
@@ -952,8 +1007,13 @@ impl CutBearApp {
             self.status = Some("A cut is already running".to_string());
             return;
         }
-        self.start_serial_connect(port, profile, None, move |transport| {
+        self.start_serial_connect(port, profile, None, false, move |transport, port| {
             spawn_flow(profile, jobs, transport)
+                .map(|job| ConnectEvent::Connected {
+                    job,
+                    port: port.to_string(),
+                    resumed: None,
+                })
                 .map_err(|error| format!("Could not start cut: {error}"))
         });
     }
@@ -1040,6 +1100,9 @@ impl CutBearApp {
     fn handle_action(&mut self, action: CutBearAction) {
         match action {
             CutBearAction::None | CutBearAction::OpenInCutBear => {}
+            CutBearAction::QueryStatus { port, profile } => {
+                self.start_status_query(port, profile);
+            }
             CutBearAction::Send { port, profile, job } => {
                 self.start_cut_job(port, profile, job, 0);
             }

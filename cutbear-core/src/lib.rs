@@ -33,6 +33,7 @@ pub mod profile;
 pub mod protocols;
 pub mod serial;
 pub mod spool;
+pub mod status;
 pub mod transport;
 pub mod transports;
 pub mod units;
@@ -84,6 +85,7 @@ pub use spool::{
     MAX_SPOOL_FILES, SPOOL_DIR_ENV, SPOOL_EXTENSIONS, SpoolFile, is_supported_spool_file,
     scan_spool, spool_directory,
 };
+pub use status::{CAMM1_STATUS_QUERY, CutterCondition, CutterStatusQuery, parse_camm1_status};
 pub use transport::{
     DMPL_PARK_COMMAND, MockTransport, MockTransportError, PEN_UP_COMMAND, Transport, pen_up_command,
 };

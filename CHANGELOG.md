@@ -32,8 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Reconnected" with the attempt number. A batch sheet that loses its
   port after a flushed path now reopens the captured port and resumes
   from that saved queue checkpoint, up to two times, instead of failing
-  the whole sheet; a sheet with no flushed path still fails. A direct USB
-  bulk transport and live cutter state query remain hardware-gated.
+  the whole sheet; a sheet with no flushed path still fails. Built-in
+  CAMM-1 profiles also have a live status query: `ESC.O` reports the buffer
+  and pause state, `ESC.E` reports the RS-232C error, and the panel shows
+  ready, cutting, or fault. A profile with no documented status command
+  reports that clearly instead of guessing. A direct USB bulk transport
+  remains hardware-gated.
 - Loaded-roll tracking. The CutBear panel records the physical vinyl
   length, the remaining length, and the consumed length. A cut length is
   limited to what is left, an empty roll stops the preview, and a finished

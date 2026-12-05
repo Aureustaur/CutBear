@@ -9,11 +9,11 @@ use std::path::PathBuf;
 
 use cutbear_core::{
     Bounds, CUSTOM_CUTTER_ID, CUTTER_PROFILES, Calibration as CutBearCalibration, CustomCutter,
-    CutJob, CutterProfile, CutterSelection, CutterSettings, MATERIAL_PRESETS, MachineProfile,
-    MaterialPreset, PlotterError, Point, Polyline, PreflightOptions, PreflightReport,
-    PrintCutCorrection, ProductionSettings, Protocol, RollStock, SerialFlowControl, SerialParity,
-    Severity, UsbDevice, apply_production, cutter_profile, discover_usb_serial_ports, inspect,
-    material, polyline_length,
+    CutJob, CutterCondition, CutterProfile, CutterSelection, CutterSettings, MATERIAL_PRESETS,
+    MachineProfile, MaterialPreset, PlotterError, Point, Polyline, PreflightOptions,
+    PreflightReport, PrintCutCorrection, ProductionSettings, Protocol, RollStock,
+    SerialFlowControl, SerialParity, Severity, UsbDevice, apply_production, cutter_profile,
+    discover_usb_serial_ports, inspect, material, polyline_length,
 };
 use cutbear_plotter::{
     CutFlow, CutLayerInfo, CutLayout, CutPlan, JobEvent, JobHandle, JobProgress, LayerRole,
@@ -140,6 +140,13 @@ pub enum CutBearAction {
         /// Score settings when the first job scores before the outline.
         score: Option<CutterSettings>,
     },
+    /// Query the selected cutter's live status without starting a job.
+    QueryStatus {
+        /// Native serial port path.
+        port: PathBuf,
+        /// Cutter model and its serial settings.
+        profile: CutterProfile,
+    },
     /// Resume a batch sheet after the listed number of flushed paths.
     Resume {
         /// Native serial port path.
@@ -182,6 +189,42 @@ pub enum CutStatus {
     Failed(String),
     /// The operator cancelled the job.
     Cancelled(String),
+}
+
+/// The live condition reported by the cutter.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CutterStatusReading {
+    /// No status query has run for this machine.
+    #[default]
+    Unknown,
+    /// A status query is in flight.
+    Querying,
+    /// The cutter buffer is empty and the machine is not paused.
+    Ready,
+    /// The cutter still has data in its buffer.
+    Cutting,
+    /// The cutter reported an error or is paused.
+    Fault(String),
+}
+
+impl CutterStatusReading {
+    fn label(&self) -> String {
+        match self {
+            Self::Unknown => "Cutter status: not queried".to_string(),
+            Self::Querying => "Cutter status: querying...".to_string(),
+            Self::Ready => "Cutter status: ready".to_string(),
+            Self::Cutting => "Cutter status: cutting".to_string(),
+            Self::Fault(message) => format!("Cutter status: fault — {message}"),
+        }
+    }
+
+    fn color(&self) -> Color32 {
+        match self {
+            Self::Ready => Color32::from_rgb(130, 205, 135),
+            Self::Fault(_) => Color32::from_rgb(225, 120, 120),
+            Self::Querying | Self::Cutting | Self::Unknown => CS6_TEXT_MUTED,
+        }
+    }
 }
 
 /// What CutBear turns into cutter geometry.
@@ -448,6 +491,8 @@ pub struct CutBearState {
     pub batch_confirm: bool,
     /// Last status shown to the operator.
     pub status: CutStatus,
+    /// Latest live condition reported by the selected cutter.
+    pub cutter_status: CutterStatusReading,
     /// Latest worker progress.
     pub progress: Option<JobProgress>,
     /// Distance already drawn by the cut simulation, in millimetres.
@@ -524,6 +569,7 @@ impl Default for CutBearState {
             batch: None,
             batch_confirm: false,
             status: CutStatus::Idle,
+            cutter_status: CutterStatusReading::Unknown,
             progress: None,
             simulation_mm: 0.0,
             simulating: false,
@@ -775,6 +821,7 @@ impl CutBearState {
         self.selection.select_custom();
         self.selection.set_custom(machine.cutter());
         self.active_machine = Some(index);
+        self.cutter_status = CutterStatusReading::Unknown;
         self.settings = self.profile().default_settings();
         self.clamp_layout_to_profile();
         self.preview_dirty = true;
@@ -937,6 +984,7 @@ impl CutBearState {
         }
         self.selection.select_built_in(profile);
         self.active_machine = None;
+        self.cutter_status = CutterStatusReading::Unknown;
         self.settings = self.profile().default_settings();
         self.clamp_layout_to_profile();
         self.preview_dirty = true;
@@ -946,6 +994,7 @@ impl CutBearState {
     pub fn select_custom(&mut self) {
         self.selection.select_custom();
         self.active_machine = None;
+        self.cutter_status = CutterStatusReading::Unknown;
         self.settings = self.profile().default_settings();
         self.clamp_layout_to_profile();
         self.preview_dirty = true;
@@ -1058,6 +1107,25 @@ impl CutBearState {
             "Resumed after path {completed_paths} of {total_paths}"
         ));
         self.job = Some(job);
+    }
+
+    /// Records a live condition returned by a status query.
+    pub fn set_cutter_condition(&mut self, condition: CutterCondition) {
+        self.cutter_status = match condition {
+            CutterCondition::Ready => CutterStatusReading::Ready,
+            CutterCondition::Cutting => CutterStatusReading::Cutting,
+            CutterCondition::Fault(message) => CutterStatusReading::Fault(message),
+        };
+    }
+
+    /// Records a status-query failure, separate from the cut job.
+    pub fn set_cutter_status_error(&mut self, message: String) {
+        self.cutter_status = CutterStatusReading::Fault(message);
+    }
+
+    /// Returns the job line to idle after a status query finishes.
+    pub fn finish_status_query(&mut self) {
+        self.status = CutStatus::Idle;
     }
 
     /// Records a started worker and resets progress.
@@ -1960,6 +2028,40 @@ pub fn show_cutbear_panel(
                     .small()
                     .color(CS6_TEXT_MUTED),
             );
+            let profile = state.profile();
+            ui.horizontal_wrapped(|ui| {
+                if profile.status_query.is_none() {
+                    ui.label(
+                        RichText::new(
+                            "Cutter status: no supported status query for this machine",
+                        )
+                        .small()
+                        .color(CS6_TEXT_MUTED),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(state.cutter_status.label())
+                            .small()
+                            .color(state.cutter_status.color()),
+                    );
+                    let port = state.effective_port();
+                    let can_query = port.is_some()
+                        && state.batch.is_none()
+                        && !state.is_running()
+                        && !matches!(state.cutter_status, CutterStatusReading::Querying);
+                    if ui
+                        .add_enabled(can_query, egui::Button::new("Query status"))
+                        .on_hover_text(
+                            "Ask the cutter for its buffer and error status; this does not start a cut",
+                        )
+                        .clicked()
+                        && let Some(port) = port
+                    {
+                        state.cutter_status = CutterStatusReading::Querying;
+                        action = CutBearAction::QueryStatus { port, profile };
+                    }
+                }
+            });
             ui.add_space(4.0);
 
             section(ui, "Cutter Setup");
@@ -4865,6 +4967,29 @@ mod tests {
             batch_statuses(&state),
             vec![BatchSheetStatus::Sent, BatchSheetStatus::Pending]
         );
+    }
+
+    #[test]
+    fn a_status_query_reports_ready_cutting_and_fault() {
+        let mut state = tiled_state();
+        state.set_cutter_condition(CutterCondition::Ready);
+        assert_eq!(state.cutter_status.label(), "Cutter status: ready");
+        state.set_cutter_condition(CutterCondition::Cutting);
+        assert_eq!(state.cutter_status.label(), "Cutter status: cutting");
+        state.set_cutter_condition(CutterCondition::Fault("error code 15".to_string()));
+        assert_eq!(
+            state.cutter_status.label(),
+            "Cutter status: fault — error code 15"
+        );
+    }
+
+    #[test]
+    fn a_custom_machine_has_no_supported_status_query() {
+        let mut state = tiled_state();
+        assert!(state.profile().status_query.is_some());
+        state.select_custom();
+        assert!(state.profile().status_query.is_none());
+        assert_eq!(state.cutter_status, CutterStatusReading::Unknown);
     }
 
     #[test]

@@ -108,6 +108,7 @@ impl SavedProfile {
             serial: self.serial,
             protocol: self.protocol,
             setup_note: Box::leak(self.setup_note.into_boxed_str()),
+            status_query: None,
         }
     }
 }

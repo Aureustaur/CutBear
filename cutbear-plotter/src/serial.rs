@@ -5,11 +5,16 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub use cutbear_core::{CM24_SERIAL_CONFIG, SerialConfig, SerialFlowControl, SerialParity};
+use cutbear_core::{CutterCondition, CutterStatusQuery, parse_camm1_status};
 use serial2::{CharSize, FlowControl, Parity, SerialPort, Settings, StopBits};
 
 use crate::transport::Transport;
+
+/// Upper bound for one status-query response read.
+const STATUS_READ_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// A native serial port that implements [`Transport`].
 pub struct SerialTransport {
@@ -51,8 +56,50 @@ impl SerialTransport {
             Ok(settings)
         })?;
         port.set_write_timeout(config.write_timeout)?;
+        port.set_read_timeout(STATUS_READ_TIMEOUT)?;
 
         Ok(Self { port })
+    }
+
+    /// Queries a cutter status and parses the documented response.
+    ///
+    /// The request and both reads are bounded by the serial read timeout. This
+    /// runs on the connection worker, so an absent response cannot freeze the
+    /// panel.
+    pub fn query_status(&mut self, query: CutterStatusQuery) -> Result<CutterCondition, String> {
+        self.port
+            .write_all(query.buffer_command)
+            .and_then(|()| self.port.flush())
+            .map_err(|error| format!("status request failed: {error}"))?;
+        let buffer = self
+            .read_status_response()
+            .map_err(|error| format!("buffer status read failed: {error}"))?;
+
+        self.port
+            .write_all(query.error_command)
+            .and_then(|()| self.port.flush())
+            .map_err(|error| format!("error status request failed: {error}"))?;
+        let error = self
+            .read_status_response()
+            .map_err(|error| format!("error status read failed: {error}"))?;
+
+        parse_camm1_status(&buffer, &error)
+    }
+
+    fn read_status_response(&mut self) -> io::Result<String> {
+        let mut response = Vec::new();
+        let mut buffer = [0u8; 16];
+        loop {
+            let count = self.port.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            response.extend_from_slice(&buffer[..count]);
+            if response.contains(&b'\r') || response.contains(&b'\n') || response.len() >= 16 {
+                break;
+            }
+        }
+        Ok(String::from_utf8_lossy(&response).trim().to_string())
     }
 }
 

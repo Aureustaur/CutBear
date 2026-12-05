@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocols::Protocol;
 use crate::serial::{CM24_SERIAL_CONFIG, SerialConfig};
+use crate::status::{CAMM1_STATUS_QUERY, CutterStatusQuery};
 
 /// Cutting limits shared by built-in and custom machines.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,6 +65,8 @@ pub struct CutterProfile {
     pub protocol: Protocol,
     /// Optional setup step the operator must perform on the cutter.
     pub setup_note: &'static str,
+    /// Documented live status command, when the profile has one.
+    pub status_query: Option<CutterStatusQuery>,
 }
 
 impl Deref for CutterProfile {
@@ -226,6 +229,7 @@ impl CustomCutter {
             serial: custom.serial,
             protocol: custom.protocol,
             setup_note: CUSTOM_CUTTER_SETUP_NOTE,
+            status_query: None,
         }
     }
 }
@@ -269,6 +273,7 @@ pub const CAMM1_CM12: CutterProfile = CutterProfile {
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
     setup_note: "",
+    status_query: Some(CAMM1_STATUS_QUERY),
 };
 
 /// Roland CAMM-1 CM-24 profile.
@@ -292,6 +297,7 @@ pub const CAMM1_CM24: CutterProfile = CutterProfile {
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
     setup_note: "",
+    status_query: Some(CAMM1_STATUS_QUERY),
 };
 
 /// Roland CAMM-1 Servo GX-24 profile.
@@ -316,6 +322,7 @@ pub const CAMM1_GX24: CutterProfile = CutterProfile {
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
     setup_note: "Set !FS CMD to ON in GX-24 soft mode (hold Left, Right, and MENU while powering on) so software force settings take effect.",
+    status_query: Some(CAMM1_STATUS_QUERY),
 };
 
 /// Cutters offered in the CutBear machine menu.
@@ -440,6 +447,7 @@ mod tests {
             assert!(profile.default_speed_mm_s <= profile.max_speed_mm_s);
             assert!(profile.serial.baud_rate > 0);
             assert_eq!(profile.protocol, Protocol::Hpgl);
+            assert!(profile.status_query.is_some());
         }
     }
 
@@ -464,6 +472,7 @@ mod tests {
         }
 
         assert!(CAMM1_GX24.setup_note.contains("!FS CMD"));
+        assert!(CAMM1_GX24.status_query.is_some());
         assert!(CAMM1_GX24.setup_note.contains("soft mode"));
     }
 
@@ -580,6 +589,7 @@ mod tests {
 
         let profile = selection.profile();
         assert_eq!(profile.id, CUSTOM_CUTTER_ID);
+        assert!(profile.status_query.is_none());
         assert_eq!(profile.max_media_width_mm, 320.0);
         assert_eq!(profile.units_per_mm, 20);
         assert_eq!(profile.max_speed_mm_s, 300);
