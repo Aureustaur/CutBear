@@ -11,6 +11,8 @@ use std::path::Path;
 
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 
+use crate::limits::{check_import_byte_len, check_import_path_count, check_import_size};
+
 use editor_core::{
     Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, HistoryStack, PaintTarget, StrokeCap, StrokeJoin,
     VectorContent, VectorFill, VectorPath, VectorStroke, VectorSubpath,
@@ -39,6 +41,7 @@ pub struct PdfImport {
 
 /// Reads an ASCII DXF file and builds a vector-only document.
 pub fn load_dxf(path: &Path) -> Result<DxfImport, String> {
+    check_import_size(path, "DXF")?;
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("failed to read DXF file: {error}"))?;
     let name = path
@@ -57,6 +60,7 @@ pub fn load_dxf(path: &Path) -> Result<DxfImport, String> {
 /// curves are flattened at import time because the cutter needs polylines
 /// anyway.
 pub fn load_pdf(path: &Path) -> Result<PdfImport, String> {
+    check_import_size(path, "PDF")?;
     let bytes = std::fs::read(path).map_err(|error| format!("failed to read PDF file: {error}"))?;
     let name = path
         .file_name()
@@ -69,6 +73,7 @@ pub fn load_pdf(path: &Path) -> Result<PdfImport, String> {
 /// Parses PDF bytes. Exposed for tests and callers that already have the file
 /// contents in memory.
 pub fn import_pdf_bytes(bytes: &[u8], name: &str) -> Result<PdfImport, String> {
+    check_import_byte_len(bytes.len(), "PDF")?;
     if !bytes.starts_with(b"%PDF-") {
         return Err("the file does not start with a PDF header".to_string());
     }
@@ -121,6 +126,7 @@ pub fn import_pdf_bytes(bytes: &[u8], name: &str) -> Result<PdfImport, String> {
     if shading_seen {
         warnings.push("PDF shadings are not cuttable and were skipped".to_string());
     }
+    check_import_path_count(paths.len(), "PDF")?;
     if paths.is_empty() {
         return Err("the PDF contains no supported vector paths".to_string());
     }
@@ -131,6 +137,7 @@ pub fn import_pdf_bytes(bytes: &[u8], name: &str) -> Result<PdfImport, String> {
 /// Parses ASCII DXF text. Exposed for tests and callers that already have the
 /// file contents in memory.
 pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
+    check_import_byte_len(text.len(), "DXF")?;
     if text
         .trim_start_matches('\u{feff}')
         .starts_with("AutoCAD Binary DXF")
@@ -263,6 +270,7 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
             "{approximated_bulges} DXF polyline bulge(s) were approximated as curves"
         ));
     }
+    check_import_path_count(paths.len(), "DXF")?;
     if paths.is_empty() {
         return Err("the DXF contains no supported cut paths".to_string());
     }

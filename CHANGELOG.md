@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per-sheet completed-path checkpoint are saved to `queue.json`; a restart
   restores the unfinished batch and resumes after the paths already flushed.
   A corrupt queue is quarantined so it cannot block launch.
+- Imports have an untrusted-input boundary. A file or in-memory buffer above
+  64 MiB is refused before it is read or parsed, and a DXF, PDF, or
+  PostScript import with more than 50,000 paths is refused before building a
+  document. The desktop app and the CLI apply the same file limit to SVG,
+  PSD, RPSD, raster, and the vector importers.
 - The CutBear panel shows a recent-job ledger of up to 50 finished, failed,
   and cancelled jobs with path counts and messages. The ledger is restored
   with the queue and survives a project switch.

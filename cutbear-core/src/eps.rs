@@ -27,6 +27,8 @@ use editor_core::{
     VectorFill, VectorPath, VectorSubpath,
 };
 
+use crate::limits::{check_import_byte_len, check_import_path_count, check_import_size};
+
 /// PostScript points per millimetre: the format measures in 1/72 inch.
 const MM_PER_POINT: f32 = 25.4 / 72.0;
 
@@ -45,6 +47,7 @@ pub struct EpsImport {
 /// Reads an EPS or PostScript file and builds a document whose curves stay
 /// exactly as the file describes them.
 pub fn load_eps(path: &Path) -> Result<EpsImport, String> {
+    check_import_size(path, "PostScript")?;
     let text = std::fs::read_to_string(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::InvalidData {
             format!(
@@ -70,12 +73,14 @@ pub fn load_eps(path: &Path) -> Result<EpsImport, String> {
 /// painted paths are imported: a path that is never filled or stroked would
 /// not print either.
 pub fn import_eps_str(text: &str, name: &str) -> Result<EpsImport, String> {
+    check_import_byte_len(text.len(), "PostScript")?;
     if !text.starts_with("%!") {
         return Err("the file does not start with a PostScript header".to_string());
     }
     let page = page_bounds(text);
     let mut parser = Parser::new();
     parser.run(text);
+    check_import_path_count(parser.shapes.len(), "PostScript")?;
     if parser.shapes.is_empty() {
         return Err(
             "the PostScript file contains no supported vector paths; outline text and flatten images first"

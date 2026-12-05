@@ -8,8 +8,8 @@ use std::time::Duration;
 use cutbear_core::{
     Bounds, CAMM1_CM24, CutJob, CutUnits, CutterProfile, CutterSettings, MATERIAL_PRESETS,
     PreflightOptions, ProductionSettings, Protocol, SessionCapture, TcpTransport, Transport,
-    apply_production, calibration_pattern, encode_protocol, inspect, load_dxf, load_eps, load_pdf,
-    material, send_cups_raw, write_protocol_file,
+    apply_production, calibration_pattern, check_import_size, encode_protocol, inspect, load_dxf,
+    load_eps, load_pdf, material, send_cups_raw, write_protocol_file,
 };
 use cutbear_plotter::{CutLayout, CutPlan, SerialTransport, build_cut_plan, cut_layers};
 use editor_core::{CanvasDoc, load_image_file, load_psd_file, load_rpsd_file, open_svg_file};
@@ -692,6 +692,7 @@ fn print_plan_summary(
 }
 
 fn load_document(path: &Path) -> Result<CanvasDoc, String> {
+    check_import_size(path, "artwork")?;
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())

@@ -260,6 +260,10 @@ Implemented in this repository:
 - A recent-job ledger in the CutBear panel. It records finished, failed, and
   cancelled jobs with their path counts and messages, keeps the newest 50, and
   survives a restart with the queue.
+- Import limits. The app and CLI refuse a file over 64 MiB before an importer
+  reads it, including SVG, PSD, RPSD, raster, PDF/AI, DXF, and EPS/PS. The
+  in-memory importers refuse an oversized buffer, and DXF, PDF, and PostScript
+  refuse more than 50,000 paths before building a document.
 - Fail-closed sending. Every job starts with a pen-up, cancellation and
   transport failures make a best-effort `PU;` plus flush, and dropping a
   running job lifts the blade before the worker exits.

@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use cutbear_core::{
     CaptureFlow, CutJob, CutterProfile, CutterSettings, Point, Polyline, SessionCapture,
-    encode_protocol, load_dxf, load_eps, load_machine_profiles, load_pdf, machines_directory,
-    polyline_length,
+    check_import_size, encode_protocol, load_dxf, load_eps, load_machine_profiles, load_pdf,
+    machines_directory, polyline_length,
 };
 use cutbear_plotter::{
     RasterTraceMode, RasterTraceSettings, SerialTransport, cut_layers, spawn_flow, spawn_job_from,
@@ -614,6 +614,10 @@ impl CutBearApp {
     }
 
     fn open_path(&mut self, path: &Path) {
+        if let Err(error) = check_import_size(path, "artwork") {
+            self.status = Some(format!("Open failed: {error}"));
+            return;
+        }
         let extension = path
             .extension()
             .and_then(|value| value.to_str())
@@ -1235,6 +1239,33 @@ fn add_artwork_to_doc(target: &mut CanvasDoc, path: &Path) -> Result<(usize, Vec
         .and_then(|value| value.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
+    let supported = matches!(
+        extension.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "tif"
+            | "tiff"
+            | "bmp"
+            | "tga"
+            | "ico"
+            | "svg"
+            | "pdf"
+            | "ai"
+            | "dxf"
+            | "eps"
+            | "ps"
+            | "psd"
+            | "rpsd"
+    );
+    if !supported {
+        return Err(format!(
+            "{extension} is not a vector or image format; use Open Project for layered documents"
+        ));
+    }
+    check_import_size(path, "artwork")?;
     if matches!(
         extension.as_str(),
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "tif" | "tiff" | "bmp" | "tga" | "ico"
@@ -1920,6 +1951,22 @@ mod tests {
         assert!(next_launch.autosave.is_dirty(recovered));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_artwork_is_refused_before_an_importer_runs() {
+        let path =
+            std::env::temp_dir().join(format!("cutbear-app-oversize-{}.svg", std::process::id()));
+        let file = fs::File::create(&path).expect("create the sparse file");
+        file.set_len(cutbear_core::MAX_IMPORT_BYTES + 1)
+            .expect("make the file too large");
+        let mut app = app_for_new_project("Oversize", 2.0, 2.0, CutUnits::Inches);
+
+        app.open_path(&path);
+
+        let status = app.status.as_deref().expect("the open reports a failure");
+        assert!(status.contains("import limit"), "{status}");
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
