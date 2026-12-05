@@ -55,7 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PostScript stop collecting at 50,000 paths, so a compact file cannot
   allocate millions before rejection. The desktop app and the CLI apply the
   file limit to SVG, PSD, raster, and the vector importers; native `.rpsd`
-  projects are exempt so a large legitimate project still opens.
+  projects are exempt so a large legitimate project still opens, including
+  when one is added as artwork to another project.
 - The CutBear panel shows a recent-job ledger of up to 50 finished, failed,
   and cancelled jobs with path counts and messages. The ledger is restored
   with the queue and survives a project switch.

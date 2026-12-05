@@ -8,9 +8,8 @@ use std::time::Duration;
 use cutbear_core::{
     Bounds, CAMM1_CM24, CutJob, CutUnits, CutterProfile, CutterSettings, MATERIAL_PRESETS,
     PreflightOptions, ProductionSettings, Protocol, SessionCapture, TcpTransport, Transport,
-    apply_production, calibration_pattern, check_import_size, encode_protocol, inspect,
-    is_native_project_path, load_dxf, load_eps, load_pdf, material, send_cups_raw,
-    write_protocol_file,
+    apply_production, calibration_pattern, check_import_file, encode_protocol, inspect, load_dxf,
+    load_eps, load_pdf, material, send_cups_raw, write_protocol_file,
 };
 use cutbear_plotter::{CutLayout, CutPlan, SerialTransport, build_cut_plan, cut_layers};
 use editor_core::{CanvasDoc, load_image_file, load_psd_file, load_rpsd_file, open_svg_file};
@@ -698,11 +697,8 @@ fn load_document(path: &Path) -> Result<CanvasDoc, String> {
         .and_then(|extension| extension.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    // Native `.rpsd` projects are not imported artwork, so they are exempt
-    // from the untrusted-input size cap.
-    if !is_native_project_path(path) {
-        check_import_size(path, "artwork")?;
-    }
+    // Native `.rpsd` projects are exempt from the untrusted-input cap.
+    check_import_file(path, "artwork")?;
     match extension.as_str() {
         "rpsd" => load_rpsd_file(path),
         "psd" => load_psd_file(path),

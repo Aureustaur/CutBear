@@ -3,8 +3,9 @@
 //! Imported artwork is the largest untrusted-input surface in CutBear. A
 //! format parser runs on data that may come from a download, a messaging app,
 //! or a shared folder, so a single huge file must not consume the process's
-//! memory before its contents are even understood. These checks run before a
-//! file is read and before an in-memory buffer is parsed.
+//! memory before its contents are even understood. Size checks run before a
+//! file is read or an in-memory buffer is parsed; path checks run while the
+//! geometry is collected, before the extra path is inserted.
 
 use std::path::Path;
 
@@ -17,7 +18,7 @@ pub const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest number of separate paths accepted from one import: 50,000.
 ///
 /// This keeps a small file with an enormous number of entities from turning
-/// into an equally enormous cut plan after parsing.
+/// into an equally enormous cut plan while it is being parsed.
 pub const MAX_IMPORT_PATHS: usize = 50_000;
 
 /// Whether `path` is CutBear's own layered project format.
@@ -31,7 +32,19 @@ pub fn is_native_project_path(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("rpsd"))
 }
 
-/// Checks the size of a file before an importer reads it.
+/// Checks a file before an importer reads it, exempting native projects.
+///
+/// This is the boundary the app and CLI use for Open and Add Artwork. A
+/// native `.rpsd` project is not imported artwork and is left to its own
+/// loader without this cap.
+pub fn check_import_file(path: &Path, format: &str) -> Result<(), String> {
+    if is_native_project_path(path) {
+        return Ok(());
+    }
+    check_import_size(path, format)
+}
+
+/// Checks the size of an imported file before its importer reads it.
 ///
 /// `format` names the importer in the error, such as `DXF` or `SVG`.
 pub fn check_import_size(path: &Path, format: &str) -> Result<(), String> {
@@ -54,13 +67,12 @@ pub fn import_path_limit_error(format: &str) -> String {
     )
 }
 
-/// Checks the number of paths an importer has collected.
-pub fn check_import_path_count(count: usize, format: &str) -> Result<(), String> {
-    if count > MAX_IMPORT_PATHS {
-        return Err(format!(
-            "the {format} file has {count} paths, above the {MAX_IMPORT_PATHS} path import limit"
-        ));
+/// Adds one collected path, refusing it before the vector grows past the cap.
+pub fn push_import_path<T>(paths: &mut Vec<T>, path: T, format: &str) -> Result<(), String> {
+    if paths.len() >= MAX_IMPORT_PATHS {
+        return Err(import_path_limit_error(format));
     }
+    paths.push(path);
     Ok(())
 }
 
@@ -112,11 +124,25 @@ mod tests {
     }
 
     #[test]
-    fn oversized_path_lists_are_refused_before_building_a_document() {
-        let error = check_import_path_count(MAX_IMPORT_PATHS + 1, "DXF")
-            .expect_err("the path list is too long");
+    fn native_projects_skip_the_import_file_limit() {
+        let path = std::env::temp_dir().join(format!("cutbear-native-{}.rpsd", std::process::id()));
+        let file = std::fs::File::create(&path).expect("create the sparse project");
+        file.set_len(MAX_IMPORT_BYTES + 1)
+            .expect("make the project too large for an import");
+
+        assert!(check_import_file(&path, "artwork").is_ok());
+        assert!(check_import_file(&path.with_extension("svg"), "artwork").is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn path_lists_stop_before_the_extra_path_is_added() {
+        let mut paths = vec![(); MAX_IMPORT_PATHS];
+
+        let error =
+            push_import_path(&mut paths, (), "DXF").expect_err("the path list is at its limit");
 
         assert!(error.contains("path import limit"), "{error}");
-        assert!(check_import_path_count(MAX_IMPORT_PATHS, "DXF").is_ok());
+        assert_eq!(paths.len(), MAX_IMPORT_PATHS);
     }
 }

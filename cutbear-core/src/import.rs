@@ -12,7 +12,7 @@ use std::path::Path;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 
 use crate::limits::{
-    check_import_byte_len, check_import_path_count, check_import_size, import_path_limit_error,
+    check_import_byte_len, check_import_size, import_path_limit_error, push_import_path,
 };
 
 use editor_core::{
@@ -100,7 +100,6 @@ pub fn import_pdf_bytes(bytes: &[u8], name: &str) -> Result<PdfImport, String> {
         let remaining = crate::limits::MAX_IMPORT_PATHS.saturating_sub(paths.len());
         let parsed = parse_pdf_content(&content, remaining)?;
         paths.extend(parsed.paths);
-        check_import_path_count(paths.len(), "PDF")?;
         text_seen |= parsed.text;
         image_seen |= parsed.images;
         clipping_seen |= parsed.clipping;
@@ -130,7 +129,6 @@ pub fn import_pdf_bytes(bytes: &[u8], name: &str) -> Result<PdfImport, String> {
     if shading_seen {
         warnings.push("PDF shadings are not cuttable and were skipped".to_string());
     }
-    check_import_path_count(paths.len(), "PDF")?;
     if paths.is_empty() {
         return Err("the PDF contains no supported vector paths".to_string());
     }
@@ -168,16 +166,14 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                 if let (Some(a), Some(b)) =
                     (point(&entity.fields, 10, 20), point(&entity.fields, 11, 21))
                 {
-                    check_import_path_count(paths.len() + 1, "DXF")?;
-                    paths.push(PathShape::open(vec![a, b]));
+                    push_import_path(&mut paths, PathShape::open(vec![a, b]), "DXF")?;
                 }
             }
             "LWPOLYLINE" => {
                 let closed = flag(&entity.fields, 70) & 1 != 0;
                 let vertices = lwpolyline_vertices(&entity.fields, &mut approximated_bulges);
                 if let Some(shape) = shape_from_vertices(vertices, closed) {
-                    check_import_path_count(paths.len() + 1, "DXF")?;
-                    paths.push(shape);
+                    push_import_path(&mut paths, shape, "DXF")?;
                 }
             }
             "POLYLINE" => {
@@ -194,8 +190,7 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                     next += 1;
                 }
                 if let Some(shape) = shape_from_vertices(vertices, closed) {
-                    check_import_path_count(paths.len() + 1, "DXF")?;
-                    paths.push(shape);
+                    push_import_path(&mut paths, shape, "DXF")?;
                 }
                 index = next;
                 continue;
@@ -205,8 +200,7 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                     (point(&entity.fields, 10, 20), number(&entity.fields, 40))
                 {
                     let points = arc_points(center, radius, 0.0, TAU, 64);
-                    check_import_path_count(paths.len() + 1, "DXF")?;
-                    paths.push(PathShape::closed(points));
+                    push_import_path(&mut paths, PathShape::closed(points), "DXF")?;
                 }
             }
             "ARC" => {
@@ -222,8 +216,7 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                     }
                     let points =
                         arc_points(center, radius, start.to_radians(), end.to_radians(), 48);
-                    check_import_path_count(paths.len() + 1, "DXF")?;
-                    paths.push(PathShape::open(points));
+                    push_import_path(&mut paths, PathShape::open(points), "DXF")?;
                 }
             }
             "ELLIPSE" => {
@@ -238,12 +231,15 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                         end += TAU;
                     }
                     let points = ellipse_points(center, major, ratio, start, end, 64);
-                    check_import_path_count(paths.len() + 1, "DXF")?;
-                    paths.push(if (end - start - TAU).abs() < 1e-4 {
-                        PathShape::closed(points)
-                    } else {
-                        PathShape::open(points)
-                    });
+                    push_import_path(
+                        &mut paths,
+                        if (end - start - TAU).abs() < 1e-4 {
+                            PathShape::closed(points)
+                        } else {
+                            PathShape::open(points)
+                        },
+                        "DXF",
+                    )?;
                 }
             }
             "SPLINE" => {
@@ -251,12 +247,15 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                 if controls.len() >= 2 {
                     approximated_splines += 1;
                     let closed = flag(&entity.fields, 70) & 1 != 0;
-                    check_import_path_count(paths.len() + 1, "DXF")?;
-                    paths.push(if closed {
-                        PathShape::closed(controls)
-                    } else {
-                        PathShape::open(controls)
-                    });
+                    push_import_path(
+                        &mut paths,
+                        if closed {
+                            PathShape::closed(controls)
+                        } else {
+                            PathShape::open(controls)
+                        },
+                        "DXF",
+                    )?;
                 }
             }
             "SEQEND" | "POINT" | "ENDBLK" => {}
@@ -281,7 +280,6 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
             "{approximated_bulges} DXF polyline bulge(s) were approximated as curves"
         ));
     }
-    check_import_path_count(paths.len(), "DXF")?;
     if paths.is_empty() {
         return Err("the DXF contains no supported cut paths".to_string());
     }
@@ -1044,15 +1042,12 @@ fn parse_pdf_content(content: &[u8], max_paths: usize) -> Result<PdfParsed, Stri
                     &mut index,
                 );
                 operands.clear();
-                if path.limit_hit || parsed.limit_hit {
+                if path.limit_hit {
                     return Err(import_path_limit_error("PDF"));
                 }
             }
             _ => index += 1,
         }
-    }
-    if path.limit_hit {
-        return Err(import_path_limit_error("PDF"));
     }
     parsed.paths = path.take();
     outline_pdf_text(content, &mut parsed);

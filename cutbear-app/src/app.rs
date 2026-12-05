@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use cutbear_core::{
     CaptureFlow, CutJob, CutterProfile, CutterSettings, Point, Polyline, SessionCapture,
-    check_import_size, encode_protocol, is_native_project_path, load_dxf, load_eps,
-    load_machine_profiles, load_pdf, machines_directory, polyline_length,
+    check_import_file, encode_protocol, load_dxf, load_eps, load_machine_profiles, load_pdf,
+    machines_directory, polyline_length,
 };
 use cutbear_plotter::{
     RasterTraceMode, RasterTraceSettings, SerialTransport, cut_layers, spawn_flow, spawn_job_from,
@@ -619,11 +619,7 @@ impl CutBearApp {
             .and_then(|value| value.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        // `.rpsd` is CutBear's own project format, not imported artwork.
-        // Apply the untrusted-input cap only to the formats it protects.
-        if !is_native_project_path(path)
-            && let Err(error) = check_import_size(path, "artwork")
-        {
+        if let Err(error) = check_import_file(path, "artwork") {
             self.status = Some(format!("Open failed: {error}"));
             return;
         }
@@ -1269,7 +1265,7 @@ fn add_artwork_to_doc(target: &mut CanvasDoc, path: &Path) -> Result<(usize, Vec
             "{extension} is not a vector or image format; use Open Project for layered documents"
         ));
     }
-    check_import_size(path, "artwork")?;
+    check_import_file(path, "artwork")?;
     if matches!(
         extension.as_str(),
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "tif" | "tiff" | "bmp" | "tga" | "ico"

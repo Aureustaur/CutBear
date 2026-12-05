@@ -27,9 +27,7 @@ use editor_core::{
     VectorFill, VectorPath, VectorSubpath,
 };
 
-use crate::limits::{
-    check_import_byte_len, check_import_path_count, check_import_size, import_path_limit_error,
-};
+use crate::limits::{check_import_byte_len, check_import_size, import_path_limit_error};
 
 /// PostScript points per millimetre: the format measures in 1/72 inch.
 const MM_PER_POINT: f32 = 25.4 / 72.0;
@@ -85,7 +83,6 @@ pub fn import_eps_str(text: &str, name: &str) -> Result<EpsImport, String> {
     if parser.limit_hit {
         return Err(import_path_limit_error("PostScript"));
     }
-    check_import_path_count(parser.shapes.len(), "PostScript")?;
     if parser.shapes.is_empty() {
         return Err(
             "the PostScript file contains no supported vector paths; outline text and flatten images first"
