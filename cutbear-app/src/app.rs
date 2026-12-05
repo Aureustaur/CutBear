@@ -12,19 +12,20 @@ use cutbear_core::{
 use cutbear_plotter::{SerialTransport, cut_layers, spawn_flow, spawn_job};
 use cutbear_ui::{CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, show_cutbear_panel};
 
+use crate::design_tools::DesignTools;
 use editor_core::{
-    Affine2D, CanvasDoc, LayerKind, load_image_file, load_psd_file, load_rpsd_file, open_svg_file,
-    place_image_layer_from_file,
+    Affine2D, AnchorPoint, CanvasDoc, LayerKind, VectorPath, VectorSubpath, load_image_file,
+    load_psd_file, load_rpsd_file, open_svg_file, place_image_layer_from_file,
 };
 use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, pos2, vec2};
 
 const BAR_BG: Color32 = Color32::from_rgb(56, 56, 56);
 const CANVAS_BG: Color32 = Color32::from_rgb(40, 40, 40);
 const BORDER: Color32 = Color32::from_rgb(80, 80, 80);
-const TEXT: Color32 = Color32::from_rgb(225, 225, 225);
-const TEXT_MUTED: Color32 = Color32::from_rgb(160, 160, 160);
-const ACCENT: Color32 = Color32::from_rgb(232, 146, 74);
-const ERROR: Color32 = Color32::from_rgb(225, 120, 120);
+pub(crate) const TEXT: Color32 = Color32::from_rgb(225, 225, 225);
+pub(crate) const TEXT_MUTED: Color32 = Color32::from_rgb(160, 160, 160);
+pub(crate) const ACCENT: Color32 = Color32::from_rgb(232, 146, 74);
+pub(crate) const ERROR: Color32 = Color32::from_rgb(225, 120, 120);
 const MAX_NEW_PROJECT_MM: f32 = 10_000.0;
 
 #[derive(Clone)]
@@ -57,6 +58,7 @@ pub struct CutBearApp {
     cut: CutBearState,
     status: Option<String>,
     new_project: NewProjectDialog,
+    design: DesignTools,
 }
 
 impl CutBearApp {
@@ -90,6 +92,7 @@ impl CutBearApp {
                     .to_string(),
             ),
             new_project: NewProjectDialog::default(),
+            design: DesignTools::default(),
         };
         if let Some(path) = initial_files.first() {
             app.open_path(path);
@@ -624,6 +627,25 @@ impl eframe::App for CutBearApp {
         }
 
         if self.doc.is_some() {
+            egui::Panel::left("cutbear_design")
+                .default_size(280.0)
+                .min_size(250.0)
+                .resizable(true)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("cutbear_design_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let (doc, design, cut) =
+                                (&mut self.doc, &mut self.design, &mut self.cut);
+                            if let Some(doc) = doc.as_mut() {
+                                design.show(ui, doc, cut);
+                            }
+                        });
+                });
+        }
+
+        if self.doc.is_some() {
             let doc_sequence = self.doc_sequence;
             let mut action = CutBearAction::None;
             {
@@ -679,6 +701,28 @@ fn status_summary(status: &str) -> String {
     let mut summary: String = status.chars().take(MAX_CHARS - 1).collect();
     summary.push('…');
     summary
+}
+
+/// Converts traced, document-space polylines into a vector path with corner anchors.
+pub(crate) fn polylines_to_vector_path(polylines: &[Polyline]) -> VectorPath {
+    VectorPath {
+        subpaths: polylines
+            .iter()
+            .filter_map(|polyline| {
+                if polyline.points.len() < 2 {
+                    return None;
+                }
+                Some(VectorSubpath {
+                    points: polyline
+                        .points
+                        .iter()
+                        .map(|point| AnchorPoint::corner(point.x, point.y))
+                        .collect(),
+                    closed: polyline.closed,
+                })
+            })
+            .collect(),
+    }
 }
 
 /// Adds the visible vector layers of `path` to `target`, fitted and centred on the project.
@@ -956,6 +1000,7 @@ mod tests {
                 units,
                 error: None,
             },
+            design: DesignTools::default(),
         }
     }
 

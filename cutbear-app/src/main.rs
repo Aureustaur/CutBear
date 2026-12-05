@@ -1,6 +1,7 @@
 //! Standalone CutBear desktop entrypoint.
 
 mod app;
+mod design_tools;
 
 use std::path::PathBuf;
 
