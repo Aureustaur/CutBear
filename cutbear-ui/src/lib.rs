@@ -1240,6 +1240,9 @@ impl CutBearState {
     /// share the current layout and cut settings, so changing vinyl and
     /// confirming the next job cuts the next color from the same origin.
     pub fn start_color_batch(&mut self, doc: &CanvasDoc) -> Result<Option<CutJob>, PlotterError> {
+        if self.tiling.is_some() {
+            return Err(PlotterError::TiledColorQueue);
+        }
         if self.is_running() || self.batch.is_some() {
             return Ok(None);
         }
@@ -3378,7 +3381,19 @@ fn show_colors(
     );
     if groups.len() > 1 {
         let port = state.effective_port();
-        let can_queue = port.is_some() && state.batch.is_none() && !state.is_running();
+        let can_queue = port.is_some()
+            && state.tiling.is_none()
+            && state.batch.is_none()
+            && !state.is_running();
+        if state.tiling.is_some() {
+            ui.label(
+                RichText::new(
+                    "Colour jobs are unavailable while oversized artwork is tiled; cut the tiled sheets instead.",
+                )
+                .small()
+                .color(Color32::from_rgb(225, 160, 80)),
+            );
+        }
         if ui
             .add_enabled(
                 can_queue,
@@ -5731,6 +5746,37 @@ mod tests {
             vec![BatchSheetStatus::Sent, BatchSheetStatus::Pending]
         );
         assert!(state.continue_batch().is_some());
+    }
+
+    #[test]
+    fn colour_queue_is_rejected_while_tiling_is_active() {
+        let mut state = tiled_state();
+        let mut doc = CanvasDoc::new_blank("Tiled colours", 60, 20, None);
+        doc.add_vector_layer(
+            "Black",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        doc.add_vector_layer(
+            "White",
+            VectorContent::Path {
+                path: VectorPath::rectangle(20.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::WHITE),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+
+        assert_eq!(
+            state.start_color_batch(&doc),
+            Err(PlotterError::TiledColorQueue)
+        );
+        assert!(state.batch.is_none());
+        assert!(state.tiling.is_some());
     }
 
     #[test]

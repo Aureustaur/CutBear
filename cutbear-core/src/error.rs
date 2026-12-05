@@ -53,6 +53,8 @@ pub enum PlotterError {
     InvalidGap,
     /// The tile overlap is negative, not finite, or removes the whole tile.
     InvalidOverlap,
+    /// Colour-separated jobs cannot be built while oversized artwork is tiled.
+    TiledColorQueue,
     /// Splitting the artwork would produce too many sheets.
     TooManyTiles {
         /// Number of sheets requested.
@@ -139,6 +141,12 @@ impl fmt::Display for PlotterError {
                 write!(
                     f,
                     "tile overlap must be smaller than the sheet width and length"
+                )
+            }
+            Self::TiledColorQueue => {
+                write!(
+                    f,
+                    "colour-separated jobs are unavailable while oversized artwork is tiled; cut the tiled sheets instead"
                 )
             }
             Self::TooManyTiles { count, max } => write!(
