@@ -8,3 +8,4 @@ license.workspace = true
 editor-core.workspace = true
 serde.workspace = true
 flate2.workspace = true
+cosmic-text.workspace = true

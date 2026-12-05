@@ -31,6 +31,11 @@ supersede them with identical engine code.
 the same SVG, PDF, DXF, PSD, and RPSD artwork. `SHA256SUMS` verifies that both
 copies stay byte-identical.
 
+EPS and PostScript import is CutBear-only, so it is not part of the shared
+suite: `cutbear-core` reads the path operators, exact cubic curves, and show
+text through the font selected by `findfont`, and the mirrored fixtures keep
+no EPS file, so both copies still hash the same.
+
 The fixture contract covers:
 
 - SVG paths, holes, and fill rules.

@@ -5,6 +5,18 @@ All notable changes to **CutBear** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- EPS and PostScript import. Filled and stroked paths keep their exact cubic
+  Bezier curves, so a vector file like `ohgeeze.eps` cuts as drawn instead of
+  tracing a raster companion. The page comes from the file's bounding box,
+  arcs and rounded corners become curves, `show` text is outlined through the
+  font selected by `findfont` as glyph curves, and images, clipping, and
+  shadings are reported and skipped. `cutbear-cli inspect` reads the same
+  files.
+
 ## [0.1.2] - 2026-12-05
 
 ### Changed

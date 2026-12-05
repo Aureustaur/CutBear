@@ -42,8 +42,10 @@ verified on a physical cutter.
   inspection, preflight, protocol export, TCP send, and CUPS raw send.
 - New Project creation in the standalone app with physical size and units, and
   Add Artwork import that fits vector or image files into the current project.
-- PDF and DXF vector import with unit conversion and explicit warnings for
-  text, images, forms, unsupported entities, and approximated geometry.
+- PDF, PostScript/EPS, and DXF vector import with unit conversion and
+  explicit warnings for text, images, forms, unsupported entities, and
+  clipping. EPS curves, arcs, rounded corners, and outlined `show` text stay
+  exact Bezier anchors.
 
 ## Current Constraints
 
@@ -53,9 +55,10 @@ verified on a physical cutter.
   until tested on hardware, and other brands are not supported merely by
   importing their profile metadata.
 - Selected artwork uses the pixel selection boundary when a selection exists.
-- EPS and AI import, Boolean operations, true-shape nesting, native USB bulk
+- AI import, Boolean operations, true-shape nesting, native USB bulk
   transfer, live carriage controls, and print-and-cut alignment are not
-  implemented yet. PDF import is path-only and does not outline text.
+  implemented yet. PDF import is path-only and does not outline text, and
+  EPS import still skips images, clipping, and shadings.
 
 ## Phase 1 Remaining
 
@@ -63,7 +66,8 @@ The standalone core and production pipeline are in place. The next Phase 1
 slice is:
 
 1. Boolean weld, subtract, intersect, and exclude for editable closed paths.
-2. EPS and AI import, then PDF text outlining.
+2. AI import, then PDF text outlining. PostScript/EPS paths and `show` text
+   already import as exact curves.
 3. Native USB discovery and a send path beyond serial, TCP, and CUPS.
 4. Hardware verification of GP-GL and DMPL output on their target machines.
 

@@ -16,9 +16,11 @@ desktop application uses `eframe`/`egui`; every cutter-facing calculation also
 runs headlessly through `cutbear-core` and `cutbear-cli`.
 
 CutBear uses PhotoBear's `editor-core` document engine at the dedicated
-`editor-core-v1.2.2` engine tag for RPSD, PSD, SVG, PDF, DXF, and image import. It does not
-bundle or launch the PhotoBear application. The tagged engine is fetched by
-Cargo during a source build.
+`editor-core-v1.2.2` engine tag for RPSD, PSD, SVG, PDF, DXF, and image import.
+EPS and PostScript are read by CutBear's own `cutbear-core` importer rather than
+the engine, so a vector file like `ohgeeze.eps` cuts its true cubic curves. It
+does not bundle or launch the PhotoBear application. The tagged engine is
+fetched by Cargo during a source build.
 
 ## Which App Do I Need?
 
@@ -103,7 +105,7 @@ desktop binary is written to `target/release/cutbear`.
 
 At launch, use New Project... to create a blank project from a name and a
 physical width and height in millimetres or inches. Add Artwork... then brings
-SVG, PDF, DXF, or image files into that project without replacing it.
+SVG, PDF, DXF, EPS, or image files into that project without replacing it.
 
 Open a PhotoBear RPSD or PSD project directly to cut its vector, text, and
 raster layers. Save the project in PhotoBear first, then open the `.rpsd` or
@@ -169,8 +171,11 @@ Implemented in this repository:
 
 - Standalone app and headless CLI.
 - New Project creation and Add Artwork import for blank standalone projects.
-- PDF and DXF vector import with warnings for text, images, forms, and
-  unsupported DXF entities.
+- PDF, PostScript/EPS, and DXF vector import with warnings for text, images,
+  forms, unsupported DXF entities, and clipping. EPS lines, curves, and arcs
+  stay exact Bezier anchors, and a `show` string is outlined through the font
+  selected by `findfont` as glyph Bezier anchors, so the text cuts as drawn
+  instead of as a traced raster.
 - Direct SVG cutting, raster tracing, selection cuts, copies, mirroring,
   tiling, registration crosses, and the operator-confirmed batch queue.
 - Smart cleanup, blade offset, overcut, inside-out ordering, weeding box and
@@ -180,8 +185,9 @@ Implemented in this repository:
 
 Not yet implemented from the product proposal:
 
-- EPS and AI import. PDF import is path-only; text, images, forms, and some
-  filters are reported and skipped.
+- AI import, and text outlining for PDF. PDF import is path-only; text,
+  images, forms, and some filters are reported and skipped. EPS import
+  outlines `show` text, but still skips images, clipping, and shadings.
 - Boolean weld/subtract/intersect/exclude operations.
 - True-shape nesting with part-in-part placement.
 - Native USB bulk transfer and live carriage/roll controls.

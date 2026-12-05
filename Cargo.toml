@@ -17,6 +17,7 @@ license = "Apache-2.0"
 editor-core = { package = "photobear-editor-core", version = "=1.2.2", git = "https://github.com/morganlowe/PhotoBear", tag = "editor-core-v1.2.2" }
 serde = { version = "1", features = ["derive"] }
 serial2 = "0.2"
+cosmic-text = "0.19"
 flate2 = "1.1"
 eframe = "0.38"
 egui = "0.38"

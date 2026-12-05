@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cutbear_core::{
-    CutJob, CutterProfile, Point, Polyline, Protocol, encode_protocol, load_dxf, load_pdf,
+    CutJob, CutterProfile, Point, Polyline, Protocol, encode_protocol, load_dxf, load_eps, load_pdf,
 };
 use cutbear_plotter::{SerialTransport, cut_layers, spawn_job};
 use cutbear_ui::{
@@ -81,7 +81,7 @@ impl CutBearApp {
             doc_sequence: 0,
             cut,
             status: Some(
-                "Create a new project, open a PhotoBear project, or drop in SVG, PDF, DXF, or image artwork."
+                "Create a new project, open a PhotoBear project, or drop in SVG, PDF, DXF, EPS, or image artwork."
                     .to_string(),
             ),
             new_project: NewProjectDialog::default(),
@@ -97,8 +97,8 @@ impl CutBearApp {
             .add_filter(
                 "Projects, vector & images",
                 &[
-                    "rpsd", "psd", "svg", "pdf", "dxf", "png", "jpg", "jpeg", "webp", "gif", "tif",
-                    "tiff", "bmp", "tga", "ico",
+                    "rpsd", "psd", "svg", "pdf", "dxf", "eps", "ps", "png", "jpg", "jpeg", "webp",
+                    "gif", "tif", "tiff", "bmp", "tga", "ico",
                 ],
             )
             .pick_file()
@@ -113,8 +113,8 @@ impl CutBearApp {
             .add_filter(
                 "Vector & images",
                 &[
-                    "svg", "pdf", "dxf", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "bmp",
-                    "tga", "ico",
+                    "svg", "pdf", "dxf", "eps", "ps", "png", "jpg", "jpeg", "webp", "gif", "tif",
+                    "tiff", "bmp", "tga", "ico",
                 ],
             )
             .pick_file()
@@ -233,7 +233,7 @@ impl CutBearApp {
                 }
                 ui.label(
                     RichText::new(
-                        "Creates a transparent, one-pixel-per-millimetre project. Add SVG, PDF, DXF, or image artwork from the header.",
+                        "Creates a transparent, one-pixel-per-millimetre project. Add SVG, PDF, DXF, EPS, or image artwork from the header.",
                     )
                     .small()
                     .color(TEXT_MUTED),
@@ -280,6 +280,10 @@ impl CutBearApp {
                 imported.doc
             }),
             "pdf" => load_pdf(path).map(|imported| {
+                import_warnings = imported.warnings;
+                imported.doc
+            }),
+            "eps" | "ps" => load_eps(path).map(|imported| {
                 import_warnings = imported.warnings;
                 imported.doc
             }),
@@ -483,7 +487,7 @@ impl CutBearApp {
             ui.add_space(12.0);
             ui.label(
                 RichText::new(
-                    "Drop a PhotoBear .rpsd, PSD, SVG, PDF, DXF, or image into this window.",
+                    "Drop a PhotoBear .rpsd, PSD, SVG, PDF, DXF, EPS, or image into this window.",
                 )
                     .color(TEXT_MUTED),
             );
@@ -627,6 +631,10 @@ fn add_artwork_to_doc(target: &mut CanvasDoc, path: &Path) -> Result<(usize, Vec
         }
         "dxf" => {
             let imported = load_dxf(path)?;
+            (imported.doc, imported.warnings)
+        }
+        "eps" | "ps" => {
+            let imported = load_eps(path)?;
             (imported.doc, imported.warnings)
         }
         "psd" => (load_psd_file(path)?, Vec::new()),

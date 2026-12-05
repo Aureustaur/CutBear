@@ -10,6 +10,7 @@
 
 pub mod blade;
 pub mod encode;
+pub mod eps;
 pub mod error;
 pub mod geometry;
 pub mod import;
@@ -27,6 +28,7 @@ pub mod weeding;
 
 pub use blade::BladeSettings;
 pub use encode::{encode_job, encode_job_chunks, send_job};
+pub use eps::{EpsImport, import_eps_str, load_eps};
 pub use error::PlotterError;
 pub use geometry::{Bounds, polyline_length};
 pub use import::{DxfImport, PdfImport, import_dxf_str, import_pdf_bytes, load_dxf, load_pdf};
