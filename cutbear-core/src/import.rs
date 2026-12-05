@@ -12,8 +12,8 @@ use std::path::Path;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 
 use crate::limits::{
-    ImportTimer, check_import_byte_len, check_import_size, import_path_limit_error,
-    push_import_path,
+    ImportTimer, MAX_IMPORT_POINTS_PER_PATH, check_import_byte_len, check_import_path_points,
+    check_import_size, import_path_limit_error, import_path_point_limit_error, push_import_path,
 };
 
 use editor_core::{
@@ -178,8 +178,8 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
             }
             "LWPOLYLINE" => {
                 let closed = flag(&entity.fields, 70) & 1 != 0;
-                let vertices = lwpolyline_vertices(&entity.fields, &mut approximated_bulges);
-                if let Some(shape) = shape_from_vertices(vertices, closed) {
+                let vertices = lwpolyline_vertices(&entity.fields, &mut approximated_bulges)?;
+                if let Some(shape) = shape_from_vertices(vertices, closed)? {
                     push_import_path(&mut paths, shape, "DXF")?;
                 }
             }
@@ -188,6 +188,9 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                 let mut vertices = Vec::new();
                 let mut next = index + 1;
                 while next < entities.len() && entities[next].kind == "VERTEX" {
+                    if vertices.len() >= MAX_IMPORT_POINTS_PER_PATH {
+                        return Err(import_path_point_limit_error("DXF"));
+                    }
                     if let Some(vertex) = vertex(&entities[next].fields) {
                         vertices.push(vertex);
                     }
@@ -196,7 +199,7 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                 if next < entities.len() && entities[next].kind == "SEQEND" {
                     next += 1;
                 }
-                if let Some(shape) = shape_from_vertices(vertices, closed) {
+                if let Some(shape) = shape_from_vertices(vertices, closed)? {
                     push_import_path(&mut paths, shape, "DXF")?;
                 }
                 index = next;
@@ -250,7 +253,11 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                 }
             }
             "SPLINE" => {
-                let controls = points(&entity.fields, 10, 20);
+                let declared = integer(&entity.fields, 72).max(integer(&entity.fields, 73));
+                if let Some(count) = declared {
+                    check_import_path_points(count, "DXF")?;
+                }
+                let controls = points(&entity.fields, 10, 20)?;
                 if controls.len() >= 2 {
                     approximated_splines += 1;
                     let closed = flag(&entity.fields, 70) & 1 != 0;
@@ -554,6 +561,17 @@ fn flag(fields: &[Pair], code: i32) -> i32 {
         .unwrap_or(0)
 }
 
+fn integer(fields: &[Pair], code: i32) -> Option<usize> {
+    let value = fields
+        .iter()
+        .find(|pair| pair.code == code)?
+        .value
+        .trim()
+        .parse::<i64>()
+        .ok()?;
+    usize::try_from(value.max(0)).ok()
+}
+
 fn point(fields: &[Pair], x_code: i32, y_code: i32) -> Option<P> {
     Some(P {
         x: number(fields, x_code)?,
@@ -561,7 +579,7 @@ fn point(fields: &[Pair], x_code: i32, y_code: i32) -> Option<P> {
     })
 }
 
-fn points(fields: &[Pair], x_code: i32, y_code: i32) -> Vec<P> {
+fn points(fields: &[Pair], x_code: i32, y_code: i32) -> Result<Vec<P>, String> {
     let mut out = Vec::new();
     let mut x = None;
     for pair in fields {
@@ -571,13 +589,22 @@ fn points(fields: &[Pair], x_code: i32, y_code: i32) -> Vec<P> {
             && let Some(x) = x.take()
             && let Ok(y) = pair.value.trim().parse::<f32>()
         {
+            if out.len() >= MAX_IMPORT_POINTS_PER_PATH {
+                return Err(import_path_point_limit_error("DXF"));
+            }
             out.push(P { x, y });
         }
     }
-    out
+    Ok(out)
 }
 
-fn lwpolyline_vertices(fields: &[Pair], approximated_bulges: &mut usize) -> Vec<Vertex> {
+fn lwpolyline_vertices(
+    fields: &[Pair],
+    approximated_bulges: &mut usize,
+) -> Result<Vec<Vertex>, String> {
+    if let Some(declared) = integer(fields, 90) {
+        check_import_path_points(declared, "DXF")?;
+    }
     let mut vertices = Vec::new();
     let mut x = None;
     let mut y = None;
@@ -586,6 +613,9 @@ fn lwpolyline_vertices(fields: &[Pair], approximated_bulges: &mut usize) -> Vec<
         match pair.code {
             10 => {
                 if let (Some(x), Some(y)) = (x, y) {
+                    if vertices.len() >= MAX_IMPORT_POINTS_PER_PATH {
+                        return Err(import_path_point_limit_error("DXF"));
+                    }
                     if bulge.abs() > 1e-6 {
                         *approximated_bulges += 1;
                     }
@@ -604,6 +634,9 @@ fn lwpolyline_vertices(fields: &[Pair], approximated_bulges: &mut usize) -> Vec<
         }
     }
     if let (Some(x), Some(y)) = (x, y) {
+        if vertices.len() >= MAX_IMPORT_POINTS_PER_PATH {
+            return Err(import_path_point_limit_error("DXF"));
+        }
         if bulge.abs() > 1e-6 {
             *approximated_bulges += 1;
         }
@@ -612,7 +645,7 @@ fn lwpolyline_vertices(fields: &[Pair], approximated_bulges: &mut usize) -> Vec<
             bulge,
         });
     }
-    vertices
+    Ok(vertices)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -628,34 +661,42 @@ fn vertex(fields: &[Pair]) -> Option<Vertex> {
     })
 }
 
-fn shape_from_vertices(vertices: Vec<Vertex>, closed: bool) -> Option<PathShape> {
+fn shape_from_vertices(vertices: Vec<Vertex>, closed: bool) -> Result<Option<PathShape>, String> {
     if vertices.len() < 2 {
-        return None;
+        return Ok(None);
     }
-    let mut points = vec![vertices[0].point];
+    let mut points = Vec::new();
+    push_path_point(&mut points, vertices[0].point)?;
     for pair in vertices.windows(2) {
-        append_segment(&mut points, pair[0], pair[1].point);
+        append_segment(&mut points, pair[0], pair[1].point)?;
     }
     if closed {
         append_segment(
             &mut points,
             *vertices.last().expect("vertices is not empty"),
             vertices[0].point,
-        );
+        )?;
     }
-    Some(PathShape { points, closed })
+    Ok(Some(PathShape { points, closed }))
 }
 
-fn append_segment(points: &mut Vec<P>, start: Vertex, end: P) {
+fn push_path_point(points: &mut Vec<P>, point: P) -> Result<(), String> {
+    if points.len() >= MAX_IMPORT_POINTS_PER_PATH {
+        return Err(import_path_point_limit_error("DXF"));
+    }
+    points.push(point);
+    Ok(())
+}
+
+fn append_segment(points: &mut Vec<P>, start: Vertex, end: P) -> Result<(), String> {
     if start.bulge.abs() <= 1e-6 {
-        points.push(end);
-        return;
+        return push_path_point(points, end);
     }
     let dx = end.x - start.point.x;
     let dy = end.y - start.point.y;
     let chord = (dx * dx + dy * dy).sqrt();
     if chord <= 1e-6 {
-        return;
+        return Ok(());
     }
     let perp = P {
         x: -dy / chord,
@@ -668,15 +709,19 @@ fn append_segment(points: &mut Vec<P>, start: Vertex, end: P) {
     for step in 1..=16 {
         let t = step as f32 / 16.0;
         let one_minus = 1.0 - t;
-        points.push(P {
-            x: one_minus * one_minus * start.point.x
-                + 2.0 * one_minus * t * control.x
-                + t * t * end.x,
-            y: one_minus * one_minus * start.point.y
-                + 2.0 * one_minus * t * control.y
-                + t * t * end.y,
-        });
+        push_path_point(
+            points,
+            P {
+                x: one_minus * one_minus * start.point.x
+                    + 2.0 * one_minus * t * control.x
+                    + t * t * end.x,
+                y: one_minus * one_minus * start.point.y
+                    + 2.0 * one_minus * t * control.y
+                    + t * t * end.y,
+            },
+        )?;
     }
+    Ok(())
 }
 
 fn arc_points(center: P, radius: f32, start: f32, end: f32, steps: usize) -> Vec<P> {
@@ -1906,6 +1951,32 @@ mod tests {
         let error = import_dxf_str(&text, "many.dxf").expect_err("the path limit stops the import");
 
         assert!(error.contains("path import limit"), "{error}");
+    }
+
+    #[test]
+    fn a_compact_dxf_polyline_stops_at_the_point_limit_before_the_path_limit() {
+        let dxf = format!(
+            "{HEADER}0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n{}\n70\n0\n10\n0\n20\n0\n10\n1\n20\n1\n0\nENDSEC\n0\nEOF\n",
+            crate::limits::MAX_IMPORT_POINTS_PER_PATH + 1
+        );
+
+        let error = import_dxf_str(&dxf, "long-polyline.dxf")
+            .expect_err("the per-path point limit stops the import");
+
+        assert!(error.contains("point per path import limit"), "{error}");
+    }
+
+    #[test]
+    fn a_compact_dxf_spline_stops_at_the_point_limit_before_the_path_limit() {
+        let dxf = format!(
+            "{HEADER}0\nSECTION\n2\nENTITIES\n0\nSPLINE\n72\n{}\n10\n0\n20\n0\n10\n1\n20\n1\n0\nENDSEC\n0\nEOF\n",
+            crate::limits::MAX_IMPORT_POINTS_PER_PATH + 1
+        );
+
+        let error = import_dxf_str(&dxf, "long-spline.dxf")
+            .expect_err("the per-path point limit stops the import");
+
+        assert!(error.contains("point per path import limit"), "{error}");
     }
 
     #[test]

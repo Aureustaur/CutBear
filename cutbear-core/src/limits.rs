@@ -4,8 +4,9 @@
 //! format parser runs on data that may come from a download, a messaging app,
 //! or a shared folder, so a single huge file must not consume the process's
 //! memory before its contents are even understood. Size checks run before a
-//! file is read or an in-memory buffer is parsed; path checks run while the
-//! geometry is collected, before the extra path is inserted.
+//! file is read or an in-memory buffer is parsed; path and per-path point
+//! checks run while the geometry is collected, before the extra path or
+//! point is inserted.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -24,6 +25,13 @@ pub const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
 /// This keeps a small file with an enormous number of entities from turning
 /// into an equally enormous cut plan while it is being parsed.
 pub const MAX_IMPORT_PATHS: usize = 50_000;
+
+/// Largest number of points accepted in one imported path: 250,000.
+///
+/// A single DXF spline or polyline can otherwise expand into millions of
+/// points before the path-count limit sees it. The declared vertex counts
+/// and the accumulated points are both capped before the path is built.
+pub const MAX_IMPORT_POINTS_PER_PATH: usize = 250_000;
 
 /// Whether `path` is CutBear's own layered project format.
 ///
@@ -69,6 +77,21 @@ pub fn import_path_limit_error(format: &str) -> String {
     format!(
         "the {format} file has more than {MAX_IMPORT_PATHS} paths, above the {MAX_IMPORT_PATHS} path import limit"
     )
+}
+
+/// The error for one path that reached the point ceiling while collecting.
+pub fn import_path_point_limit_error(format: &str) -> String {
+    format!(
+        "the {format} path has more than {MAX_IMPORT_POINTS_PER_PATH} points, above the {MAX_IMPORT_POINTS_PER_PATH} point per path import limit"
+    )
+}
+
+/// Refuses a path with more points than the per-path ceiling.
+pub fn check_import_path_points(count: usize, format: &str) -> Result<(), String> {
+    if count > MAX_IMPORT_POINTS_PER_PATH {
+        return Err(import_path_point_limit_error(format));
+    }
+    Ok(())
 }
 
 /// A cooperative deadline for a synchronous format parser.
@@ -182,6 +205,16 @@ mod tests {
         assert!(check_import_file(&path, "artwork").is_ok());
         assert!(check_import_file(&path.with_extension("svg"), "artwork").is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn path_point_lists_stop_before_the_extra_point_is_added() {
+        assert!(check_import_path_points(MAX_IMPORT_POINTS_PER_PATH, "DXF").is_ok());
+
+        let error = check_import_path_points(MAX_IMPORT_POINTS_PER_PATH + 1, "DXF")
+            .expect_err("the point list is at its limit");
+
+        assert!(error.contains("point per path import limit"), "{error}");
     }
 
     #[test]

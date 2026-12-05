@@ -265,7 +265,9 @@ Implemented in this repository:
   `.rpsd` projects are not imports and do not get this cap. The in-memory
   importers refuse an oversized buffer. DXF, PDF, and PostScript stop
   collecting at 50,000 paths, so a compact file cannot allocate millions
-  before rejection, and a 20-second parser deadline stops a slow parse
+  before rejection. One DXF path is capped at 250,000 points, checked from
+  the declared polyline/spline counts and again as points accumulate, so a
+  single formula-heavy path cannot grow past that first. A 20-second parser deadline stops a slow parse
   between chunks of work. SVG and PSD run in a child CutBear process that
   converts them to native RPSD; on the same 20-second deadline the app
   kills and reaps that child, so no parser outlives the timeout. A

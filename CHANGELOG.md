@@ -53,8 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Imports have an untrusted-input boundary. An imported file or in-memory
   buffer above 64 MiB is refused before it is read or parsed. DXF, PDF, and
   PostScript stop collecting at 50,000 paths, so a compact file cannot
-  allocate millions before rejection. They also have a 20-second parser
-  deadline, checked between chunks of work. SVG and PSD have no cooperative
+  allocate millions before rejection. One DXF path is capped at 250,000
+  points: declared LWPOLYLINE and SPLINE counts are checked before the
+  vertices are collected, and the accumulated points are capped as well,
+  including bulge arcs. A compact file that declares millions is rejected
+  before the path-count check sees the path. DXF, PDF, and PostScript also
+  have a 20-second parser deadline, checked between chunks of work. SVG and PSD have no cooperative
   hook, so they run in a child CutBear process that converts them to native
   RPSD. A 20-second deadline kills and reaps that child, which leaves no
   parser running after the app gives up. The desktop app and the CLI apply
