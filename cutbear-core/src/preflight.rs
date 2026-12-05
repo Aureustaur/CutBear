@@ -1,11 +1,12 @@
 //! Deterministic preflight checks for cutter geometry.
 
-use crate::model::{CutJob, Polyline};
+use crate::model::{CutJob, Point, Polyline};
 
 use crate::geometry::{
-    Bounds, EPSILON_MM, distance, paths_equal, points_approx_eq, polyline_length,
-    segments_intersect,
+    Bounds, BoundsGrid, EPSILON_MM, SegmentGrid, distance, paths_within, points_approx_eq,
+    polyline_length, segment_bounds, segment_distance, segments_intersect,
 };
+use crate::units::CutUnits;
 
 /// How serious a preflight finding is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,10 +60,16 @@ pub struct PreflightIssue {
 pub struct PreflightOptions {
     /// Features shorter than this are reported, in millimetres.
     pub tiny_feature_mm: f32,
-    /// Whether to run the quadratic self-intersection check.
+    /// Whether to run the self-intersection check. Segments are compared
+    /// through a bucket index rather than every pair.
     pub check_self_intersections: bool,
+    /// Paths whose geometry matches an earlier path within this distance are
+    /// reported as duplicates, in millimetres.
+    pub duplicate_tolerance_mm: f32,
     /// Sheet bounds in cutter millimetres, when media is known.
     pub media: Option<Bounds>,
+    /// Units used in the finding messages.
+    pub units: CutUnits,
 }
 
 impl Default for PreflightOptions {
@@ -70,7 +77,9 @@ impl Default for PreflightOptions {
         Self {
             tiny_feature_mm: 0.25,
             check_self_intersections: true,
+            duplicate_tolerance_mm: 0.05,
             media: None,
+            units: CutUnits::Millimeters,
         }
     }
 }
@@ -94,6 +103,8 @@ pub struct PreflightReport {
     pub passes: u8,
     /// Artwork bounds, when the job has points.
     pub bounds: Option<Bounds>,
+    /// Units quoted in the finding messages and the summary.
+    pub units: CutUnits,
     /// Findings in discovery order.
     pub issues: Vec<PreflightIssue>,
 }
@@ -127,13 +138,16 @@ impl PreflightReport {
             .count();
         if problems == 0 {
             format!(
-                "{} paths, {:.1} mm, no blocking preflight findings",
-                self.path_count, self.cut_length_mm
+                "{} paths, {}, no blocking preflight findings",
+                self.path_count,
+                self.units.format_length(self.cut_length_mm)
             )
         } else {
             format!(
-                "{} paths, {:.1} mm, {} preflight finding(s)",
-                self.path_count, self.cut_length_mm, problems
+                "{} paths, {}, {} preflight finding(s)",
+                self.path_count,
+                self.units.format_length(self.cut_length_mm),
+                problems
             )
         }
     }
@@ -150,6 +164,7 @@ pub fn inspect(job: &CutJob, options: PreflightOptions) -> PreflightReport {
         speed_mm_s: job.settings.speed_mm_s,
         passes: job.passes.max(1),
         bounds: Bounds::from_polylines(&job.polylines),
+        units: options.units,
         issues: Vec::new(),
     };
 
@@ -229,10 +244,25 @@ pub fn inspect(job: &CutJob, options: PreflightOptions) -> PreflightReport {
                 path: Some(index),
                 severity: Severity::Warning,
                 message: format!(
-                    "Path {} has a {:.2} mm feature, smaller than the {:.2} mm preflight width",
+                    "Path {} has a {} feature, smaller than the {} preflight width",
                     index + 1,
-                    shortest,
-                    options.tiny_feature_mm
+                    options.units.format_length(shortest),
+                    options.units.format_length(options.tiny_feature_mm)
+                ),
+            });
+        }
+        if options.tiny_feature_mm > EPSILON_MM
+            && let Some(gap) = narrow_gap(path, options.tiny_feature_mm)
+        {
+            report.issues.push(PreflightIssue {
+                code: IssueCode::TinyFeature,
+                path: Some(index),
+                severity: Severity::Warning,
+                message: format!(
+                    "Path {} has a {} gap between non-adjacent segments, narrower than the {} preflight width",
+                    index + 1,
+                    options.units.format_length(gap),
+                    options.units.format_length(options.tiny_feature_mm)
                 ),
             });
         }
@@ -266,19 +296,24 @@ pub fn inspect(job: &CutJob, options: PreflightOptions) -> PreflightReport {
                 path: Some(index),
                 severity: Severity::Error,
                 message: format!(
-                    "Path {} extends outside the {:.1} x {:.1} mm media",
+                    "Path {} extends outside the {} media",
                     index + 1,
-                    media.width(),
-                    media.height()
+                    options.units.format_pair(media.width(), media.height())
                 ),
             });
         }
     }
 
+    let mut seen = BoundsGrid::new(1.0);
+    let tolerance = options.duplicate_tolerance_mm.max(EPSILON_MM);
     for (index, path) in job.polylines.iter().enumerate() {
-        if job.polylines[..index]
+        let Some(bounds) = Bounds::from_points(path.points.iter().copied()) else {
+            continue;
+        };
+        if seen
+            .candidates(bounds)
             .iter()
-            .any(|previous| paths_equal(previous, path))
+            .any(|&previous| paths_within(&job.polylines[previous], path, tolerance))
         {
             report.issues.push(PreflightIssue {
                 code: IssueCode::DuplicatePath,
@@ -287,6 +322,7 @@ pub fn inspect(job: &CutJob, options: PreflightOptions) -> PreflightReport {
                 message: format!("Path {} duplicates an earlier path", index + 1),
             });
         }
+        seen.insert(index, bounds);
     }
 
     report
@@ -301,21 +337,90 @@ fn self_intersection(path: &Polyline) -> Option<(usize, usize)> {
     if !(4..=1_500).contains(&count) {
         return None;
     }
-    for first in 0..count {
-        let a = path.points[first];
-        let b = path.points[(first + 1) % path.points.len()];
-        for second in first + 1..count {
-            if second == first + 1 || (first == 0 && second == count - 1 && path.closed) {
+    let bounds = Bounds::from_points(path.points.iter().copied())?;
+    let segments: Vec<(Point, Point)> = (0..count)
+        .map(|index| {
+            (
+                path.points[index],
+                path.points[(index + 1) % path.points.len()],
+            )
+        })
+        .collect();
+    let mut grid = SegmentGrid::new(bounds.width(), bounds.height(), segments.len());
+    for (index, (a, b)) in segments.iter().enumerate() {
+        if distance(*a, *b) > EPSILON_MM {
+            grid.insert(index, *a, *b);
+        }
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for (first, (a, b)) in segments.iter().enumerate() {
+        if distance(*a, *b) <= EPSILON_MM {
+            continue;
+        }
+        let Some(segment) = segment_bounds(*a, *b) else {
+            continue;
+        };
+        for second in grid.candidates(segment) {
+            if second <= first + 1 || (first == 0 && second == count - 1 && path.closed) {
                 continue;
             }
-            let c = path.points[second];
-            let d = path.points[(second + 1) % path.points.len()];
-            if segments_intersect(a, b, c, d) {
-                return Some((first, second));
+            let (c, d) = segments[second];
+            if segments_intersect(*a, *b, c, d) && best.is_none_or(|pair| (first, second) < pair) {
+                best = Some((first, second));
             }
         }
     }
-    None
+    best
+}
+
+/// Smallest distance between non-adjacent segments of a path, when it is
+/// below `threshold_mm`. Chord length alone does not catch a long, thin sliver
+/// whose two long edges almost touch, and that is the shape that tears vinyl.
+fn narrow_gap(path: &Polyline, threshold_mm: f32) -> Option<f32> {
+    let count = if path.closed {
+        path.points.len()
+    } else {
+        path.points.len().saturating_sub(1)
+    };
+    if count < 4 || threshold_mm <= EPSILON_MM {
+        return None;
+    }
+    let bounds = Bounds::from_points(path.points.iter().copied())?;
+    let segments: Vec<(Point, Point)> = (0..count)
+        .map(|index| {
+            (
+                path.points[index],
+                path.points[(index + 1) % path.points.len()],
+            )
+        })
+        .collect();
+    let mut grid = SegmentGrid::new(bounds.width(), bounds.height(), segments.len());
+    for (index, (a, b)) in segments.iter().enumerate() {
+        grid.insert(index, *a, *b);
+    }
+    let mut best = f32::INFINITY;
+    for (first, (a, b)) in segments.iter().enumerate() {
+        let Some(segment) = segment_bounds(*a, *b) else {
+            continue;
+        };
+        let expanded = Bounds {
+            min_x: segment.min_x - threshold_mm,
+            min_y: segment.min_y - threshold_mm,
+            max_x: segment.max_x + threshold_mm,
+            max_y: segment.max_y + threshold_mm,
+        };
+        for second in grid.candidates(expanded) {
+            if second <= first + 1 || (first == 0 && second == count - 1 && path.closed) {
+                continue;
+            }
+            let (c, d) = segments[second];
+            let gap = segment_distance(*a, *b, c, d);
+            if gap > EPSILON_MM {
+                best = best.min(gap);
+            }
+        }
+    }
+    (best < threshold_mm).then_some(best)
 }
 
 #[cfg(test)]
@@ -368,6 +473,42 @@ mod tests {
                 .iter()
                 .any(|issue| issue.code == IssueCode::DuplicatePath)
         );
+    }
+
+    #[test]
+    fn nearly_duplicate_paths_are_reported_within_the_tolerance() {
+        let mut shifted = square(10.0);
+        for point in &mut shifted.points {
+            point.x += 0.02;
+        }
+        let report = inspect(
+            &job(vec![square(10.0), shifted]),
+            PreflightOptions::default(),
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.code == IssueCode::DuplicatePath),
+            "a 0.02 mm shift should count as a duplicate: {:?}",
+            report.issues
+        );
+    }
+
+    #[test]
+    fn a_narrow_gap_is_measured_between_non_adjacent_segments() {
+        let slot = Polyline {
+            points: vec![
+                Point::new(0.0, 0.0),
+                Point::new(100.0, 0.0),
+                Point::new(100.0, 0.2),
+                Point::new(0.0, 0.2),
+            ],
+            closed: true,
+        };
+        let gap = narrow_gap(&slot, 0.25).expect("the slot is narrower than 0.25 mm");
+        assert!((gap - 0.2).abs() < 1.0e-3, "gap was {gap}");
+        assert!(narrow_gap(&square(10.0), 0.25).is_none());
     }
 
     #[test]
