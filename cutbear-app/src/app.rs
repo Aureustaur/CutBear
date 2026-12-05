@@ -22,7 +22,7 @@ use crate::queue_store::QueueStore;
 use editor_core::{
     Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, LayerId, LayerKind, StrokeCap, StrokeJoin,
     VectorContent, VectorFill, VectorPath, VectorStroke, VectorSubpath, load_image_file,
-    load_psd_file, load_rpsd_file, open_svg_file, place_image_layer_from_file,
+    load_rpsd_file, place_image_layer_from_file,
 };
 use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, pos2, vec2};
 
@@ -626,8 +626,7 @@ impl CutBearApp {
         let mut import_warnings = Vec::new();
         let result = match extension.as_str() {
             "rpsd" => load_rpsd_file(path),
-            "psd" => load_psd_file(path),
-            "svg" => open_svg_file(path),
+            "psd" | "svg" => import_svg_or_psd_with_timeout(path),
             "dxf" => load_dxf(path).map(|imported| {
                 import_warnings = imported.warnings;
                 imported.doc
@@ -1232,6 +1231,27 @@ fn trace_raster_to_vector(
     Ok((id, polylines.len(), subpaths))
 }
 
+#[cfg(not(test))]
+fn import_svg_or_psd_with_timeout(path: &Path) -> Result<CanvasDoc, String> {
+    let program = std::env::current_exe()
+        .map_err(|error| format!("failed to find the CutBear executable: {error}"))?;
+    cutbear_core::import_through_child(&program, path)
+}
+
+#[cfg(test)]
+fn import_svg_or_psd_with_timeout(path: &Path) -> Result<CanvasDoc, String> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match extension.as_str() {
+        "svg" => editor_core::open_svg_file(path),
+        "psd" => editor_core::load_psd_file(path),
+        other => Err(format!("{other} is not an SVG or PSD file")),
+    }
+}
+
 /// Adds the visible vector layers of `path` to `target`, fitted and centred on the project.
 fn add_artwork_to_doc(target: &mut CanvasDoc, path: &Path) -> Result<(usize, Vec<String>), String> {
     let extension = path
@@ -1275,7 +1295,7 @@ fn add_artwork_to_doc(target: &mut CanvasDoc, path: &Path) -> Result<(usize, Vec
     }
 
     let (source, warnings) = match extension.as_str() {
-        "svg" => (open_svg_file(path)?, Vec::new()),
+        "svg" | "psd" => (import_svg_or_psd_with_timeout(path)?, Vec::new()),
         "pdf" | "ai" => {
             let imported = load_pdf(path)?;
             (imported.doc, imported.warnings)
@@ -1288,7 +1308,6 @@ fn add_artwork_to_doc(target: &mut CanvasDoc, path: &Path) -> Result<(usize, Vec
             let imported = load_eps(path)?;
             (imported.doc, imported.warnings)
         }
-        "psd" => (load_psd_file(path)?, Vec::new()),
         "rpsd" => (load_rpsd_file(path)?, Vec::new()),
         other => {
             return Err(format!(

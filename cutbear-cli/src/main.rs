@@ -8,14 +8,31 @@ use std::time::Duration;
 use cutbear_core::{
     Bounds, CAMM1_CM24, CutJob, CutUnits, CutterProfile, CutterSettings, MATERIAL_PRESETS,
     PreflightOptions, ProductionSettings, Protocol, SessionCapture, TcpTransport, Transport,
-    apply_production, calibration_pattern, check_import_file, encode_protocol, inspect, load_dxf,
-    load_eps, load_pdf, material, send_cups_raw, write_protocol_file,
+    apply_production, calibration_pattern, check_import_file, encode_protocol,
+    import_through_child, inspect, load_dxf, load_eps, load_pdf, material, send_cups_raw,
+    write_protocol_file,
 };
 use cutbear_plotter::{CutLayout, CutPlan, SerialTransport, build_cut_plan, cut_layers};
-use editor_core::{CanvasDoc, load_image_file, load_psd_file, load_rpsd_file, open_svg_file};
+use editor_core::{CanvasDoc, load_image_file, load_rpsd_file};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == cutbear_core::IMPORT_WORKER_ARG)
+    {
+        let (Some(input), Some(output)) = (args.get(1), args.get(2)) else {
+            eprintln!("cutbear-cli: the import worker needs input and output paths");
+            return ExitCode::FAILURE;
+        };
+        return match cutbear_core::convert_import_to_rpsd(Path::new(input), Path::new(output)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cutbear-cli: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -701,8 +718,7 @@ fn load_document(path: &Path) -> Result<CanvasDoc, String> {
     check_import_file(path, "artwork")?;
     match extension.as_str() {
         "rpsd" => load_rpsd_file(path),
-        "psd" => load_psd_file(path),
-        "svg" => open_svg_file(path),
+        "psd" | "svg" => import_svg_or_psd_with_timeout(path),
         "dxf" => load_dxf(path).map(|imported| {
             for warning in &imported.warnings {
                 eprintln!("warning: {warning}");
@@ -723,6 +739,12 @@ fn load_document(path: &Path) -> Result<CanvasDoc, String> {
         }),
         _ => load_image_file(path),
     }
+}
+
+fn import_svg_or_psd_with_timeout(path: &Path) -> Result<CanvasDoc, String> {
+    let program = std::env::current_exe()
+        .map_err(|error| format!("failed to find the CutBear executable: {error}"))?;
+    import_through_child(&program, path)
 }
 
 fn severity_label(severity: cutbear_core::Severity) -> &'static str {

@@ -5,11 +5,31 @@ mod autosave;
 mod design_tools;
 mod queue_store;
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use app::CutBearApp;
 
 fn main() -> eframe::Result {
+    let mut worker_args = std::env::args_os().skip(1);
+    if worker_args.next().as_deref() == Some(OsStr::new(cutbear_core::IMPORT_WORKER_ARG)) {
+        let Some(input) = worker_args.next() else {
+            eprintln!("cutbear: the import worker needs an input path");
+            std::process::exit(1);
+        };
+        let Some(output) = worker_args.next() else {
+            eprintln!("cutbear: the import worker needs an output path");
+            std::process::exit(1);
+        };
+        if let Err(error) =
+            cutbear_core::convert_import_to_rpsd(&PathBuf::from(input), &PathBuf::from(output))
+        {
+            eprintln!("cutbear: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let mut initial_files = Vec::new();
     for arg in std::env::args_os().skip(1) {
         let Some(arg) = arg.to_str() else { continue };

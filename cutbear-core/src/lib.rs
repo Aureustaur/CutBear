@@ -17,6 +17,7 @@ pub mod eps;
 pub mod error;
 pub mod geometry;
 pub mod import;
+pub mod import_worker;
 pub mod limits;
 pub mod machine_file;
 pub mod materials;
@@ -45,6 +46,7 @@ pub use eps::{EpsImport, import_eps_str, load_eps};
 pub use error::PlotterError;
 pub use geometry::{Bounds, polyline_length};
 pub use import::{DxfImport, PdfImport, import_dxf_str, import_pdf_bytes, load_dxf, load_pdf};
+pub use import_worker::{IMPORT_WORKER_ARG, convert_import_to_rpsd, import_through_child};
 pub use limits::{
     IMPORT_TIMEOUT, ImportTimer, MAX_IMPORT_BYTES, MAX_IMPORT_PATHS, check_import_byte_len,
     check_import_file, check_import_size, import_path_limit_error, is_native_project_path,

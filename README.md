@@ -266,8 +266,11 @@ Implemented in this repository:
   importers refuse an oversized buffer. DXF, PDF, and PostScript stop
   collecting at 50,000 paths, so a compact file cannot allocate millions
   before rejection, and a 20-second parser deadline stops a slow parse
-  between chunks of work. A deterministic malformed-input corpus checks
-  that those parsers return a result or an error instead of panicking.
+  between chunks of work. SVG and PSD run in a child CutBear process that
+  converts them to native RPSD; on the same 20-second deadline the app
+  kills and reaps that child, so no parser outlives the timeout. A
+  deterministic malformed-input corpus checks that those parsers return a
+  result or an error instead of panicking.
 - Fail-closed sending. Every job starts with a pen-up, cancellation and
   transport failures make a best-effort `PU;` plus flush, and dropping a
   running job lifts the blade before the worker exits.

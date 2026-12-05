@@ -54,10 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   buffer above 64 MiB is refused before it is read or parsed. DXF, PDF, and
   PostScript stop collecting at 50,000 paths, so a compact file cannot
   allocate millions before rejection. They also have a 20-second parser
-  deadline, checked between chunks of work. The desktop app and the CLI
-  apply the file limit to SVG, PSD, raster, and the vector importers;
-  native `.rpsd` projects are exempt so a large legitimate project still
-  opens, including when one is added as artwork to another project.
+  deadline, checked between chunks of work. SVG and PSD have no cooperative
+  hook, so they run in a child CutBear process that converts them to native
+  RPSD. A 20-second deadline kills and reaps that child, which leaves no
+  parser running after the app gives up. The desktop app and the CLI apply
+  the file limit to SVG, PSD, raster, and the vector importers; native
+  `.rpsd` projects are exempt so a large legitimate project still opens,
+  including when one is added as artwork to another project.
 - A deterministic malformed-input corpus feeds fixed framing mistakes and
   256 seeded mutations into the DXF, PDF, and PostScript entry points. A
   parser must return a result or an error, never panic.
