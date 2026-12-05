@@ -119,6 +119,8 @@ pub struct SavedSheet {
     pub index: u32,
     pub column: u32,
     pub row: u32,
+    #[serde(default)]
+    pub label: String,
     pub job: cutbear_core::CutJob,
     #[serde(default)]
     pub height_mm: f32,
@@ -148,6 +150,7 @@ impl CutBatch {
                     index: sheet.index,
                     column: sheet.column,
                     row: sheet.row,
+                    label: sheet.display_label(),
                     job: sheet.job.clone(),
                     height_mm: sheet.height_mm,
                     status: sheet.status,
@@ -173,6 +176,7 @@ impl SavedBatch {
                     index: sheet.index,
                     column: sheet.column,
                     row: sheet.row,
+                    label: sheet.label,
                     job: sheet.job,
                     height_mm: sheet.height_mm,
                     status: match sheet.status {

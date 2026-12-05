@@ -17,8 +17,9 @@ use cutbear_core::{
 };
 use cutbear_plotter::{
     CutFlow, CutLayerInfo, CutLayout, CutPlan, JobEvent, JobHandle, JobProgress, LayerRole,
-    RasterTraceMode, RasterTraceSettings, TiledCutPlan, available_ports, build_cut_flow,
-    build_cut_plan, build_raster_cut_plan, build_selection_cut_plan, cut_layers, tile_cut_plan,
+    RasterTraceMode, RasterTraceSettings, TiledCutPlan, available_ports, build_color_cut_plans,
+    build_cut_flow, build_cut_plan, build_raster_cut_plan, build_selection_cut_plan, color_groups,
+    cut_layers, tile_cut_plan,
 };
 use editor_core::{CanvasDoc, ColorRgba8, Layer, LayerId};
 use egui::{Color32, CornerRadius, RichText, Sense, Stroke, vec2};
@@ -308,12 +309,14 @@ impl BatchSheetStatus {
 /// One captured sheet in a batch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BatchSheet {
-    /// One-based sheet number from the tiled layout.
+    /// One-based job number in the queue.
     pub index: u32,
     /// One-based tile column.
     pub column: u32,
-    /// One-based tile row.
+    /// One-based tile row or color position.
     pub row: u32,
+    /// Operator-facing job or vinyl prompt.
+    pub label: String,
     /// Geometry captured when the batch started.
     pub job: CutJob,
     /// Sheet length along the roll, in millimetres.
@@ -325,6 +328,15 @@ pub struct BatchSheet {
 }
 
 impl BatchSheet {
+    /// Label shown for this job, with a fallback for restored old queues.
+    pub fn display_label(&self) -> String {
+        if self.label.is_empty() {
+            format!("Sheet {}", self.index)
+        } else {
+            self.label.clone()
+        }
+    }
+
     /// Paths the worker will send, including every pass.
     pub fn total_paths(&self) -> usize {
         self.job.polylines.len() * usize::from(self.job.passes.max(1))
@@ -1134,7 +1146,7 @@ impl CutBearState {
         let sheet_label = self.batch.as_ref().and_then(|batch| {
             batch
                 .current
-                .map(|position| format!("Sending sheet {} of {}", position + 1, batch.sheets.len()))
+                .map(|position| format!("Sending job {} of {}", position + 1, batch.sheets.len()))
         });
         self.status =
             CutStatus::Working(sheet_label.unwrap_or_else(|| "Sending cut job".to_string()));
@@ -1152,7 +1164,7 @@ impl CutBearState {
             {
                 sheet.status = BatchSheetStatus::Failed;
                 Some(JobLedgerEntry::new(
-                    format!("Sheet {} of {total}", position + 1),
+                    format!("Job {} of {total}", position + 1),
                     batch.profile.display_name,
                     LedgerStatus::Failed,
                     sheet.completed_paths,
@@ -1198,6 +1210,10 @@ impl CutBearState {
                 index: sheet.index,
                 column: sheet.column,
                 row: sheet.row,
+                label: format!(
+                    "Sheet {} · col {}, row {}",
+                    sheet.index, sheet.column, sheet.row
+                ),
                 job: sheet.job.clone(),
                 height_mm: sheet.height_mm,
                 status: BatchSheetStatus::Pending,
@@ -1216,6 +1232,98 @@ impl CutBearState {
         self.auto_resume = None;
         self.queue_dirty = true;
         self.send_batch_sheet(0)
+    }
+
+    /// Starts a color-separated queue and returns the first job to send.
+    ///
+    /// Each through-cut color becomes one operator-confirmed job. The jobs
+    /// share the current layout and cut settings, so changing vinyl and
+    /// confirming the next job cuts the next color from the same origin.
+    pub fn start_color_batch(&mut self, doc: &CanvasDoc) -> Result<Option<CutJob>, PlotterError> {
+        if self.is_running() || self.batch.is_some() {
+            return Ok(None);
+        }
+        let plans = build_color_cut_plans(doc, &self.layer_roles, self.layout, self.settings)?;
+        if plans.is_empty() {
+            return Err(PlotterError::NoCutLayers);
+        }
+        let mut sheets = Vec::with_capacity(plans.len());
+        for (position, mut separated) in plans.into_iter().enumerate() {
+            self.apply_print_cut(&mut separated.plan);
+            self.apply_production_to_plan(&mut separated.plan);
+            sheets.push(BatchSheet {
+                index: position as u32 + 1,
+                column: 1,
+                row: position as u32 + 1,
+                label: color_job_label(separated.color, separated.layer_count),
+                height_mm: separated.plan.height_mm,
+                job: separated.plan.job,
+                status: BatchSheetStatus::Pending,
+                completed_paths: 0,
+            });
+        }
+        self.batch = Some(CutBatch {
+            sheets,
+            current: None,
+            cancelled: false,
+            profile: self.profile(),
+            port: self.effective_port(),
+        });
+        self.batch_confirm = false;
+        self.resume_attempts.clear();
+        self.auto_resume = None;
+        self.queue_dirty = true;
+        Ok(self.send_batch_sheet(0))
+    }
+
+    /// Starts an explicit score-then-cut queue with a confirmation between
+    /// the two tools and returns the score job to send first.
+    ///
+    /// The score job and the outline job are captured together. After the
+    /// score finishes, the queue waits for the operator to change the blade or
+    /// tool before the outline is sent from the same origin.
+    pub fn start_flow_batch(&mut self, doc: &CanvasDoc) -> Result<Option<CutJob>, PlotterError> {
+        if self.is_running() || self.batch.is_some() {
+            return Ok(None);
+        }
+        let flow = self.build_flow_for_layout(doc, self.layout)?;
+        let (Some(score), Some(cut)) = (flow.score, flow.cut) else {
+            return Ok(None);
+        };
+        let sheets = vec![
+            BatchSheet {
+                index: 1,
+                column: 1,
+                row: 1,
+                label: format!("Score first · {} path(s)", score.path_count),
+                height_mm: score.height_mm,
+                job: score.job,
+                status: BatchSheetStatus::Pending,
+                completed_paths: 0,
+            },
+            BatchSheet {
+                index: 2,
+                column: 1,
+                row: 2,
+                label: format!("Change tool · cut {} path(s)", cut.path_count),
+                height_mm: cut.height_mm,
+                job: cut.job,
+                status: BatchSheetStatus::Pending,
+                completed_paths: 0,
+            },
+        ];
+        self.batch = Some(CutBatch {
+            sheets,
+            current: None,
+            cancelled: false,
+            profile: self.profile(),
+            port: self.effective_port(),
+        });
+        self.batch_confirm = false;
+        self.resume_attempts.clear();
+        self.auto_resume = None;
+        self.queue_dirty = true;
+        Ok(self.send_batch_sheet(0))
     }
 
     /// Sends the next pending sheet after the operator loads its media.
@@ -1290,7 +1398,7 @@ impl CutBearState {
         batch.current = Some(position);
         let job = sheet.job.clone();
         self.queue_dirty = true;
-        self.status = CutStatus::Working(format!("Sending sheet {} of {total}", position + 1));
+        self.status = CutStatus::Working(format!("Sending job {} of {total}", position + 1));
         Some(job)
     }
 
@@ -1330,7 +1438,7 @@ impl CutBearState {
             }
             BatchOutcome::Finished if next.is_some() => {
                 self.status = CutStatus::Finished(format!(
-                    "Sheet {} of {total} finished; load the next sheet",
+                    "Job {} of {total} finished; prepare the next job",
                     position + 1
                 ));
             }
@@ -1341,10 +1449,10 @@ impl CutBearState {
             }
             BatchOutcome::Finished => {
                 self.status =
-                    CutStatus::Finished(format!("Batch complete: {sent} of {total} sheets cut"));
+                    CutStatus::Finished(format!("Batch complete: {sent} of {total} jobs cut"));
             }
             BatchOutcome::Cancelled => {
-                self.status = CutStatus::Cancelled(format!("Sheet {} cancelled", position + 1));
+                self.status = CutStatus::Cancelled(format!("Job {} cancelled", position + 1));
             }
             BatchOutcome::Failed => {}
         }
@@ -1356,7 +1464,7 @@ impl CutBearState {
         let entry = self.batch.as_ref().and_then(|batch| {
             batch.sheets.get(position).map(|sheet| {
                 JobLedgerEntry::new(
-                    format!("Sheet {} of {}", position + 1, batch.sheets.len()),
+                    sheet.display_label(),
                     batch.profile.display_name,
                     match outcome {
                         BatchOutcome::Finished => LedgerStatus::Finished,
@@ -2171,7 +2279,7 @@ pub fn show_cutbear_panel(
                         }
                         ui.add_space(4.0);
                         section(ui, "Colors");
-                        show_colors(ui, doc);
+                        show_colors(ui, doc, state, &mut action);
                     }
                 }
                 CutSourceMode::VectorLayers => {
@@ -2182,7 +2290,7 @@ pub fn show_cutbear_panel(
                     }
                     ui.add_space(4.0);
                     section(ui, "Colors");
-                    show_colors(ui, doc);
+                    show_colors(ui, doc, state, &mut action);
                 }
                 CutSourceMode::RasterTrace => {
                     ui.add_space(4.0);
@@ -3234,21 +3342,21 @@ fn draw_swatch(ui: &mut egui::Ui, color: Option<ColorRgba8>) {
     );
 }
 
-fn show_colors(ui: &mut egui::Ui, doc: &CanvasDoc) {
-    let mut groups: Vec<((u8, u8, u8), usize)> = Vec::new();
-    for layer in cut_layers(doc) {
-        if !layer.cuttable || !layer.visible {
-            continue;
-        }
-        if let Some(color) = layer.color {
-            let key = (color.r, color.g, color.b);
-            if let Some((_, count)) = groups.iter_mut().find(|(existing, _)| *existing == key) {
-                *count += 1;
-            } else {
-                groups.push((key, 1));
-            }
-        }
-    }
+fn color_job_label(color: Option<ColorRgba8>, layer_count: usize) -> String {
+    let color = match color {
+        Some(color) => format!("Colour #{:02X}{:02X}{:02X}", color.r, color.g, color.b),
+        None => "Colour: uncoloured".to_string(),
+    };
+    format!("{color} · {layer_count} layer(s)")
+}
+
+fn show_colors(
+    ui: &mut egui::Ui,
+    doc: &CanvasDoc,
+    state: &mut CutBearState,
+    action: &mut CutBearAction,
+) {
+    let groups = color_groups(doc, &state.layer_roles);
     if groups.is_empty() {
         ui.label(
             RichText::new("Cut paths have no fill or stroke colour.")
@@ -3257,15 +3365,10 @@ fn show_colors(ui: &mut egui::Ui, doc: &CanvasDoc) {
         );
         return;
     }
-    for ((r, g, b), count) in groups {
+    for group in &groups {
         ui.horizontal(|ui| {
-            draw_swatch(ui, Some(ColorRgba8::from_rgba(r, g, b, 255)));
-            ui.label(format!("#{r:02X}{g:02X}{b:02X}"));
-            ui.label(
-                RichText::new(format!("{count} layer(s)"))
-                    .small()
-                    .color(CS6_TEXT_MUTED),
-            );
+            draw_swatch(ui, group.color);
+            ui.label(color_job_label(group.color, group.layer_count));
         });
     }
     ui.label(
@@ -3273,6 +3376,39 @@ fn show_colors(ui: &mut egui::Ui, doc: &CanvasDoc) {
             .small()
             .color(CS6_TEXT_MUTED),
     );
+    if groups.len() > 1 {
+        let port = state.effective_port();
+        let can_queue = port.is_some() && state.batch.is_none() && !state.is_running();
+        if ui
+            .add_enabled(
+                can_queue,
+                egui::Button::new(format!("Queue {} colour jobs...", groups.len())),
+            )
+            .on_hover_text("Cut one colour at a time; change vinyl, then confirm each next colour")
+            .clicked()
+            && let Some(port) = port.clone()
+        {
+            match state.start_color_batch(doc) {
+                Ok(Some(job)) => {
+                    *action = CutBearAction::Resume {
+                        port,
+                        profile: state.profile(),
+                        job,
+                        completed_paths: 0,
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => state.preview_error = Some(error.to_string()),
+            }
+        }
+        if state.batch.is_none() && !state.is_running() && port.is_none() {
+            ui.label(
+                RichText::new("Select a port before queueing colour jobs.")
+                    .small()
+                    .color(CS6_TEXT_MUTED),
+            );
+        }
+    }
 }
 
 fn finite_dimension(value: f32, fallback: f32) -> f32 {
@@ -4460,6 +4596,38 @@ fn show_job(
         {
             *action = CutBearAction::OpenInCutBear;
         }
+        let has_score = state
+            .layer_roles
+            .values()
+            .any(|role| *role == LayerRole::Score);
+        let has_through = !state.selected_ids(doc).is_empty();
+        let can_queue_tools = has_score
+            && has_through
+            && state.tiling.is_none()
+            && state.batch.is_none()
+            && !state.is_running()
+            && port.is_some();
+        if ui
+            .add_enabled(can_queue_tools, egui::Button::new("Queue score + cut..."))
+            .on_hover_text(
+                "Send the score, wait while the blade or tool is changed, then cut the outline from the same origin",
+            )
+            .clicked()
+            && let Some(port) = port.clone()
+        {
+            match state.start_flow_batch(doc) {
+                Ok(Some(job)) => {
+                    *action = CutBearAction::Resume {
+                        port,
+                        profile: state.profile(),
+                        job,
+                        completed_paths: 0,
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => state.preview_error = Some(error.to_string()),
+            }
+        }
         if ui
             .add_enabled(can_send, egui::Button::new(send_label))
             .clicked()
@@ -4627,7 +4795,7 @@ struct BatchSnapshot {
     port: Option<PathBuf>,
     next_pending: Option<usize>,
     first_failed: Option<usize>,
-    rows: Vec<(u32, u32, u32, BatchSheetStatus)>,
+    rows: Vec<(String, BatchSheetStatus)>,
 }
 
 fn batch_status_color(status: BatchSheetStatus) -> Color32 {
@@ -4657,7 +4825,7 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
         rows: batch
             .sheets
             .iter()
-            .map(|sheet| (sheet.index, sheet.column, sheet.row, sheet.status))
+            .map(|sheet| (sheet.display_label(), sheet.status))
             .collect(),
     });
 
@@ -4723,32 +4891,21 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
     };
 
     section(ui, "Batch");
-    ui.label(
-        RichText::new(format!("{} of {} sheets sent", batch.sent, batch.total)).color(CS6_TEXT),
-    );
+    ui.label(RichText::new(format!("{} of {} jobs sent", batch.sent, batch.total)).color(CS6_TEXT));
     if batch.cancelled {
         ui.label(
-            RichText::new("Queue cancelled; no further sheets will be sent.")
+            RichText::new("Queue cancelled; no further jobs will be sent.")
                 .small()
                 .color(Color32::from_rgb(225, 120, 120)),
         );
     }
 
     egui::Grid::new("cutbear_batch_sheets")
-        .num_columns(4)
+        .num_columns(3)
         .spacing([8.0, 2.0])
         .show(ui, |ui| {
-            for (position, (index, column, row, status)) in batch.rows.iter().enumerate() {
-                ui.label(
-                    RichText::new(format!("Sheet {index}"))
-                        .small()
-                        .color(CS6_TEXT),
-                );
-                ui.label(
-                    RichText::new(format!("col {column}, row {row}"))
-                        .small()
-                        .color(CS6_TEXT_MUTED),
-                );
+            for (position, (label, status)) in batch.rows.iter().enumerate() {
+                ui.label(RichText::new(label).small().color(CS6_TEXT));
                 ui.label(
                     RichText::new(status.label())
                         .small()
@@ -4784,10 +4941,10 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
         let port = batch.port.clone();
         let can_send = !state.is_running() && port.is_some();
         if let Some(next) = batch.next_pending {
-            let label = format!("Send sheet {} of {}", next + 1, batch.total);
+            let label = format!("Send job {} of {}", next + 1, batch.total);
             if ui
                 .add_enabled(can_send, egui::Button::new(label))
-                .on_hover_text("Load the next sheet and send it")
+                .on_hover_text("Prepare the next job and send it")
                 .clicked()
                 && let Some(port) = port.clone()
                 && let Some(job) = state.continue_batch()
@@ -5188,7 +5345,7 @@ mod tests {
         assert!(restored.continue_batch().is_some());
         assert_eq!(restored.batch_resume_from(), 1);
         assert_eq!(restored.ledger.len(), 1);
-        assert_eq!(restored.ledger[0].label, "Sheet 1 of 2");
+        assert_eq!(restored.ledger[0].label, "Sheet 1 · col 1, row 1");
         assert_eq!(restored.ledger[0].status, LedgerStatus::Finished);
     }
 
@@ -5513,6 +5670,108 @@ mod tests {
         assert_eq!(jobs[0].settings.force_gf, state.score_settings.force_gf);
         assert_eq!(jobs[1].settings.force_gf, state.settings.force_gf);
         assert_eq!(state.selected_ids(&doc), vec![outline]);
+    }
+
+    #[test]
+    fn color_layers_build_a_confirmable_one_job_per_color_queue() {
+        let mut doc = CanvasDoc::new_blank("Colours", 60, 20, None);
+        doc.add_vector_layer(
+            "Black",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        doc.add_vector_layer(
+            "White",
+            VectorContent::Path {
+                path: VectorPath::rectangle(20.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::WHITE),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let fold = doc.add_vector_layer(
+            "Fold",
+            VectorContent::Path {
+                path: VectorPath::rectangle(40.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState::default();
+        state.set_layer_role(fold, LayerRole::Score);
+
+        let first = state
+            .start_color_batch(&doc)
+            .expect("the colour queue should build")
+            .expect("the first colour should be ready");
+
+        let batch = state.batch.as_ref().expect("a colour batch");
+        assert_eq!(batch.sheets.len(), 2);
+        assert_eq!(batch.current, Some(0));
+        assert!(
+            batch.sheets[0]
+                .display_label()
+                .starts_with("Colour #000000")
+        );
+        assert!(
+            batch.sheets[1]
+                .display_label()
+                .starts_with("Colour #FFFFFF")
+        );
+        assert_eq!(first.polylines.len(), 1);
+
+        state.finish_batch_sheet(BatchOutcome::Finished);
+        assert_eq!(
+            batch_statuses(&state),
+            vec![BatchSheetStatus::Sent, BatchSheetStatus::Pending]
+        );
+        assert!(state.continue_batch().is_some());
+    }
+
+    #[test]
+    fn score_and_cut_are_queued_as_two_operator_confirmed_tools() {
+        let mut doc = CanvasDoc::new_blank("Tools", 20, 20, None);
+        doc.add_vector_layer(
+            "Outline",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let fold = doc.add_vector_layer(
+            "Fold",
+            VectorContent::Path {
+                path: VectorPath::rectangle(10.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState::default();
+        state.set_layer_role(fold, LayerRole::Score);
+
+        let first = state
+            .start_flow_batch(&doc)
+            .expect("the tool queue should build")
+            .expect("the score should be ready");
+        assert_eq!(first.settings.force_gf, state.score_settings.force_gf);
+        let batch = state.batch.as_ref().expect("a tool batch");
+        assert_eq!(batch.sheets.len(), 2);
+        assert!(batch.sheets[0].display_label().starts_with("Score first"));
+        assert!(batch.sheets[1].display_label().starts_with("Change tool"));
+
+        state.finish_batch_sheet(BatchOutcome::Finished);
+        let second = state
+            .continue_batch()
+            .expect("the cut should wait for the tool change");
+        assert_eq!(second.settings.force_gf, state.settings.force_gf);
     }
 
     #[test]

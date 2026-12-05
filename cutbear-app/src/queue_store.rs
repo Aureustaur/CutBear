@@ -137,6 +137,7 @@ mod tests {
                     index: 1,
                     column: 1,
                     row: 1,
+                    label: String::new(),
                     job,
                     height_mm: 10.0,
                     status: BatchSheetStatus::Sending,

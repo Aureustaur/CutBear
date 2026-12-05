@@ -22,9 +22,10 @@ pub mod transport;
 pub mod worker;
 
 pub use document::{
-    CUT_TOLERANCE_MM, CutFlow, CutLayerInfo, CutLayout, CutPlan, CutSheet, LayerRole,
-    MAX_CUT_POINTS, MAX_TILES, TiledCutPlan, build_cut_flow, build_cut_plan, build_raster_cut_plan,
-    build_selection_cut_plan, cut_layers, tile_cut_plan,
+    CUT_TOLERANCE_MM, ColorCutPlan, ColorGroup, CutFlow, CutLayerInfo, CutLayout, CutPlan,
+    CutSheet, LayerRole, MAX_CUT_POINTS, MAX_TILES, TiledCutPlan, build_color_cut_plans,
+    build_cut_flow, build_cut_plan, build_raster_cut_plan, build_selection_cut_plan, color_groups,
+    cut_layers, tile_cut_plan,
 };
 pub use encode::{
     CutJob, Protocol, ProtocolError, encode_job, encode_job_chunks, encode_protocol,

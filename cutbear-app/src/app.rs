@@ -2492,6 +2492,7 @@ mod tests {
                     index: 1,
                     column: 1,
                     row: 1,
+                    label: "Sheet 1".to_string(),
                     job: job.clone(),
                     height_mm: 10.0,
                     status: cutbear_ui::BatchSheetStatus::Sending,

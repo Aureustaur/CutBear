@@ -136,7 +136,7 @@ item with a newly proposed extension.
 | 4 | True-shape nesting plus media and roll-utilization tracking | **Existing + new; shipped** | True-shape copy nesting is in the layout and the CutBear panel: copies are placed by their actual cut segments with 0/90/180/270 rotations instead of a bounding-box grid, capped at 100 parts and 20,000 points. A part can nest inside a larger closed hole. The loaded roll's width, remaining length, and consumption are tracked in the panel, saved with the queue, and restored after a restart; an empty roll stops the preview. A stock of separate rolls, offcut inventory, and common-line cutting remain. Material is the recurring cost, so those remaining pieces still matter. |
 | 5 | Virtual cutter or print-to-CutBear endpoint | **New; shipped** | The desktop app watches a local spool folder and opens stable RPSD, SVG, PDF, AI, DXF, EPS, PS, and PSD files when the current project is clean, moving handled files to `processed` or `failed`. A loopback IPP endpoint also accepts PDF, PostScript, and SVG print jobs and writes them atomically into that spool; `CUTBEAR_SPOOL` and `CUTBEAR_IPP_ADDR` override the defaults. Automatic CUPS queue registration, discovery, and raster handoffs remain. |
 | 6 | Native USB discovery, cutter status, and reconnect | **Existing + new; software half shipped** | Linux USB-serial identity, a two-second port rescan, missing-port status, and three bounded reopen attempts on a connection worker are in place. A batch sheet that loses its port after a flushed path automatically reopens and resumes from the saved queue checkpoint, up to two times. The CAMM-1 profiles query `ESC.O` and `ESC.E` for ready, cutting, or fault state, and unsupported profiles say so. Serial, TCP, CUPS, IPP, and the watched spool still carry jobs. A direct USB bulk transport remains hardware-gated, and the status query needs a real cutter run. |
-| 7 | Color-separated and multi-tool production flows | **Existing** | Real multicolor and layered-vinyl work still needs manual splitting. Per-color jobs and tool-change sequencing are needed for production use. |
+| 7 | Color-separated and multi-tool production flows | **Existing + new; first slice shipped** | Visible through-cut layers are grouped by fill or stroke colour into one operator-confirmed job per colour, and a mixed score/cut job is queued as score, then a tool-change confirmation, then outline. Per-color quantities, automatic inline tool changes, and real media/color tests remain. |
 | 8 | Camera or scan-assisted print-and-cut | **Existing** | Manual two-mark registration is the remaining print-and-cut friction. This is hardware-gated but closes a complete workflow. |
 | 9 | SVG fidelity beyond path extraction | **Existing + new** | CSS and external fonts are known gaps; `<use>`, patterns, paint servers, and clip-path flattening are additional real-world failures not yet listed. |
 | 10 | Code signing and macOS notarization | **New** | The macOS build is explicitly unsigned and the release workflow has no OS signing/notarization step. Signing improves trust and install completion. SBOM and signed release artifacts are tracked separately. |
@@ -249,8 +249,9 @@ status notes below track what has shipped.
   test cut, and direct sending.
 - Automatic tiling for artwork larger than the media, with overlapping sheets,
   registration crosses, sheet navigation, and selected-sheet sending.
-- An operator-confirmed batch queue for tiled sheets, with per-sheet status,
-  retry for a failed sheet, and cancellation of the whole queue.
+- An operator-confirmed batch queue for tiled sheets, color-separated jobs,
+  and score-to-cut tool changes, with per-job labels and status, retry for a
+  failed job, and cancellation of the whole queue.
 - Direct cutting of imported SVG layers, preserving curves, holes, multiple
   subpaths, and layer and group transforms, with warnings for unsupported text,
   clip paths, masks, filters, and embedded images.
@@ -491,7 +492,7 @@ still planned.
 
 ### 9. Color-separated jobs
 
-**Status:** Planned; depends on batch sending and registration. **Effort:** Medium.
+**Status:** Existing + new; first slice shipped. **Effort:** Medium.
 
 **Gap:** The Colors section is informational only. Layered-vinyl work needs
 separate jobs or sheet sets per color.
@@ -503,6 +504,13 @@ separate jobs or sheet sets per color.
 
 **Done when:** A multi-color design produces an ordered set of per-color jobs
 with clear operator prompts for changing vinyl.
+
+**Shipped as:** Visible through-cut layers are grouped by fill or stroke
+colour and queued as one operator-confirmed job per colour. Each job shares
+the layout and cut settings, so a vinyl swap starts the next colour from the
+same origin. The queue saves colour labels and per-job progress, and retry,
+cancel, and automatic port resume still apply. Score layers stay in the
+separate score-then-cut flow, and per-color quantities remain.
 
 ### 10. Print-and-cut alignment
 

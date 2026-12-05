@@ -46,6 +46,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the remaining length are saved with the send queue and restored after
   a restart. A stock of separate rolls and offcut inventory are not tracked
   yet.
+- Color-separated and explicit multi-tool jobs. The Colors section groups
+  visible through-cut layers by fill or stroke colour and builds one
+  operator-confirmed job per colour, so changing vinyl waits for a click.
+  A mixed score/cut job can also be queued as two steps: score first, then
+  wait for the blade or tool change before cutting the outline. Job labels
+  are saved with the queue, and older queues without labels still load.
+  Per-color quantities and automatic inline tool changes remain.
 - True-shape copy nesting. A "True-shape copies" layout switch places
   copies by their actual cut segments instead of their bounding boxes and
   tries 0/90/180/270 degree rotations. The pass is capped at 100 parts and

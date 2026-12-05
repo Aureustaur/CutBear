@@ -211,6 +211,26 @@ impl CutFlow {
     }
 }
 
+/// One fill or stroke colour in a color-separated job queue.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorGroup {
+    /// Fill or stroke colour, or `None` for paths without one.
+    pub color: Option<ColorRgba8>,
+    /// Number of through-cut layers in this group.
+    pub layer_count: usize,
+}
+
+/// One through-cut job for a single vinyl colour.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorCutPlan {
+    /// Fill or stroke colour, or `None` for paths without one.
+    pub color: Option<ColorRgba8>,
+    /// Number of through-cut layers in this job.
+    pub layer_count: usize,
+    /// Geometry and settings for this colour.
+    pub plan: CutPlan,
+}
+
 /// One numbered sheet produced by splitting oversized artwork.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CutSheet {
@@ -467,6 +487,73 @@ pub fn build_cut_flow(
         Some(build_plan_for(doc, &score, layout, score_settings)?)
     };
     Ok(CutFlow { score, cut })
+}
+
+/// Groups visible through-cut layers by fill or stroke colour.
+///
+/// Groups keep the first layer order, so a color-separated queue is stable
+/// between previews. Score and ignored layers are not included; use
+/// [`build_cut_flow`] for a mixed score and through-cut flow.
+pub fn color_groups(doc: &CanvasDoc, roles: &HashMap<LayerId, LayerRole>) -> Vec<ColorGroup> {
+    collect_color_layers(doc, roles)
+        .into_iter()
+        .map(|(color, layers)| ColorGroup {
+            color,
+            layer_count: layers.len(),
+        })
+        .collect()
+}
+
+/// Builds one through-cut job per fill or stroke colour.
+///
+/// Each job shares the same layout and settings, so changing vinyl and cutting
+/// the next colour starts from the same origin. The returned order follows the
+/// first layer in each colour group.
+pub fn build_color_cut_plans(
+    doc: &CanvasDoc,
+    roles: &HashMap<LayerId, LayerRole>,
+    layout: CutLayout,
+    settings: CutterSettings,
+) -> Result<Vec<ColorCutPlan>, PlotterError> {
+    let groups = collect_color_layers(doc, roles);
+    if groups.is_empty() {
+        return Err(PlotterError::NoCutLayers);
+    }
+    let mut plans = Vec::with_capacity(groups.len());
+    for (color, layers) in groups {
+        let plan = build_plan_for(doc, &layers, layout, settings)?;
+        plans.push(ColorCutPlan {
+            color,
+            layer_count: layers.len(),
+            plan,
+        });
+    }
+    Ok(plans)
+}
+
+fn collect_color_layers(
+    doc: &CanvasDoc,
+    roles: &HashMap<LayerId, LayerRole>,
+) -> Vec<(Option<ColorRgba8>, Vec<LayerId>)> {
+    let mut groups: Vec<(Option<ColorRgba8>, Vec<LayerId>)> = Vec::new();
+    for info in cut_layers(doc) {
+        if !info.visible
+            || !info.cuttable
+            || roles.get(&info.id).copied().unwrap_or_default() != LayerRole::Through
+        {
+            continue;
+        }
+        let key = info.color.map(|color| (color.r, color.g, color.b));
+        if let Some((_, layers)) = groups
+            .iter_mut()
+            .find(|(color, _)| color.map(|color| (color.r, color.g, color.b)) == key)
+        {
+            layers.push(info.id);
+        } else {
+            groups.push((info.color, vec![info.id]));
+        }
+    }
+    groups
 }
 
 /// Builds a cut from the active raster layer's traced outline.
@@ -1303,6 +1390,37 @@ mod tests {
         .expect("plan should build");
         assert_eq!(plan.layer_count, 1);
         assert!((plan.width_mm - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn through_layers_are_split_into_one_job_per_color() {
+        let mut doc = path_doc(100, 100);
+        add_square(&mut doc, 0.0, 0.0, 10.0, 10.0, ColorRgba8::BLACK);
+        add_square(&mut doc, 20.0, 0.0, 10.0, 10.0, ColorRgba8::BLACK);
+        add_square(&mut doc, 40.0, 0.0, 10.0, 10.0, ColorRgba8::WHITE);
+        let score = add_square(&mut doc, 60.0, 0.0, 10.0, 10.0, ColorRgba8::BLACK);
+        let roles = HashMap::from([(score, LayerRole::Score)]);
+
+        let groups = color_groups(&doc, &roles);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].color, Some(ColorRgba8::BLACK));
+        assert_eq!(groups[0].layer_count, 2);
+        assert_eq!(groups[1].color, Some(ColorRgba8::WHITE));
+        assert_eq!(groups[1].layer_count, 1);
+
+        let plans = build_color_cut_plans(
+            &doc,
+            &roles,
+            CutLayout::default(),
+            CutterSettings::new(80, 100),
+        )
+        .expect("colour plans should build");
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].color, Some(ColorRgba8::BLACK));
+        assert_eq!(plans[0].layer_count, 2);
+        assert_eq!(plans[0].plan.path_count, 2);
+        assert!(plans.iter().all(|plan| plan.plan.layer_count > 0));
+        assert_eq!(plans[1].color, Some(ColorRgba8::WHITE));
     }
 
     #[test]
