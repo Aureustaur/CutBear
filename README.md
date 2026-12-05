@@ -263,8 +263,9 @@ Implemented in this repository:
 - Import limits. The app and CLI refuse an imported file over 64 MiB before
   it is read, including SVG, PSD, raster, PDF/AI, DXF, and EPS/PS. Native
   `.rpsd` projects are not imports and do not get this cap. The in-memory
-  importers refuse an oversized buffer, and DXF, PDF, and PostScript refuse
-  more than 50,000 paths before building a document.
+  importers refuse an oversized buffer. DXF, PDF, and PostScript stop
+  collecting at 50,000 paths, so a compact file cannot allocate millions
+  before rejection.
 - Fail-closed sending. Every job starts with a pen-up, cancellation and
   transport failures make a best-effort `PU;` plus flush, and dropping a
   running job lifts the blade before the worker exits.

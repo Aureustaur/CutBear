@@ -27,7 +27,9 @@ use editor_core::{
     VectorFill, VectorPath, VectorSubpath,
 };
 
-use crate::limits::{check_import_byte_len, check_import_path_count, check_import_size};
+use crate::limits::{
+    check_import_byte_len, check_import_path_count, check_import_size, import_path_limit_error,
+};
 
 /// PostScript points per millimetre: the format measures in 1/72 inch.
 const MM_PER_POINT: f32 = 25.4 / 72.0;
@@ -80,6 +82,9 @@ pub fn import_eps_str(text: &str, name: &str) -> Result<EpsImport, String> {
     let page = page_bounds(text);
     let mut parser = Parser::new();
     parser.run(text);
+    if parser.limit_hit {
+        return Err(import_path_limit_error("PostScript"));
+    }
     check_import_path_count(parser.shapes.len(), "PostScript")?;
     if parser.shapes.is_empty() {
         return Err(
@@ -130,6 +135,8 @@ struct Parser {
     last: [f32; 2],
     /// Painted shapes, in file order.
     shapes: Vec<VectorSubpath>,
+    /// Set when the path ceiling stopped further shapes from being stored.
+    limit_hit: bool,
     warnings: Vec<String>,
     /// Single-operator procedure names from the file's own prolog.
     aliases: HashMap<String, String>,
@@ -154,6 +161,7 @@ impl Parser {
             start: [0.0, 0.0],
             last: [0.0, 0.0],
             shapes: Vec::new(),
+            limit_hit: false,
             warnings: Vec::new(),
             aliases: HashMap::new(),
             names: Vec::new(),
@@ -169,6 +177,9 @@ impl Parser {
         self.collect_aliases(&tokens);
         let mut stack: Vec<f32> = Vec::new();
         for token in &tokens {
+            if self.limit_hit {
+                return;
+            }
             match token {
                 Token::Number(value) => stack.push(*value),
                 Token::Text(text) => self.pending_text = Some(text.clone()),
@@ -189,6 +200,9 @@ impl Parser {
                         .cloned()
                         .unwrap_or_else(|| word.clone());
                     self.operator(&operator, &mut stack);
+                    if self.limit_hit {
+                        return;
+                    }
                 }
             }
         }
@@ -441,10 +455,13 @@ impl Parser {
                     mapped
                 })
                 .collect();
-            self.shapes.push(VectorSubpath {
+            self.push_shape(VectorSubpath {
                 points,
                 closed: subpath.closed,
             });
+            if self.limit_hit {
+                return;
+            }
         }
         // Text advances along its baseline in user space.
         self.last = [origin[0] + advance, origin[1]];
@@ -591,7 +608,7 @@ impl Parser {
                 last.handle_out = last.pos;
             }
             subpath.closed = true;
-            self.shapes.push(subpath);
+            self.push_shape(subpath);
         }
         // The current point returns to the start of the closed subpath.
         self.last = start;
@@ -602,7 +619,7 @@ impl Parser {
             && subpath.points.len() >= 2
         {
             subpath.closed = close;
-            self.shapes.push(subpath);
+            self.push_shape(subpath);
         }
     }
 
@@ -611,8 +628,16 @@ impl Parser {
             && subpath.points.len() >= 2
         {
             subpath.closed = close;
-            self.shapes.push(subpath);
+            self.push_shape(subpath);
         }
+    }
+
+    fn push_shape(&mut self, shape: VectorSubpath) {
+        if self.shapes.len() >= crate::limits::MAX_IMPORT_PATHS {
+            self.limit_hit = true;
+            return;
+        }
+        self.shapes.push(shape);
     }
 }
 
@@ -1420,6 +1445,19 @@ fill
         let scale = MM_PER_POINT;
         assert_close(points[0].pos, [50.0 * scale, 10.0 * scale]);
         assert_close(points[1].pos, [90.0 * scale, 50.0 * scale]);
+    }
+
+    #[test]
+    fn a_compact_postscript_stops_at_the_path_limit_while_collecting() {
+        let mut source = String::from("%!PS\n%%BoundingBox: 0 0 100 100\n");
+        for _ in 0..=crate::limits::MAX_IMPORT_PATHS {
+            source.push_str("0 0 moveto 1 1 lineto stroke\n");
+        }
+
+        let error =
+            import_eps_str(&source, "many.eps").expect_err("the path limit stops the import");
+
+        assert!(error.contains("path import limit"), "{error}");
     }
 
     #[test]

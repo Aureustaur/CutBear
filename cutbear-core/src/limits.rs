@@ -47,6 +47,13 @@ pub fn check_import_size(path: &Path, format: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The error for an importer that reached the path ceiling while collecting.
+pub fn import_path_limit_error(format: &str) -> String {
+    format!(
+        "the {format} file has more than {MAX_IMPORT_PATHS} paths, above the {MAX_IMPORT_PATHS} path import limit"
+    )
+}
+
 /// Checks the number of paths an importer has collected.
 pub fn check_import_path_count(count: usize, format: &str) -> Result<(), String> {
     if count > MAX_IMPORT_PATHS {

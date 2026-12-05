@@ -11,7 +11,9 @@ use std::path::Path;
 
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 
-use crate::limits::{check_import_byte_len, check_import_path_count, check_import_size};
+use crate::limits::{
+    check_import_byte_len, check_import_path_count, check_import_size, import_path_limit_error,
+};
 
 use editor_core::{
     Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, HistoryStack, PaintTarget, StrokeCap, StrokeJoin,
@@ -95,8 +97,10 @@ pub fn import_pdf_bytes(bytes: &[u8], name: &str) -> Result<PdfImport, String> {
     let mut shading_seen = false;
     let mut form_seen = false;
     for content in streams {
-        let parsed = parse_pdf_content(&content);
+        let remaining = crate::limits::MAX_IMPORT_PATHS.saturating_sub(paths.len());
+        let parsed = parse_pdf_content(&content, remaining)?;
         paths.extend(parsed.paths);
+        check_import_path_count(paths.len(), "PDF")?;
         text_seen |= parsed.text;
         image_seen |= parsed.images;
         clipping_seen |= parsed.clipping;
@@ -164,6 +168,7 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                 if let (Some(a), Some(b)) =
                     (point(&entity.fields, 10, 20), point(&entity.fields, 11, 21))
                 {
+                    check_import_path_count(paths.len() + 1, "DXF")?;
                     paths.push(PathShape::open(vec![a, b]));
                 }
             }
@@ -171,6 +176,7 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                 let closed = flag(&entity.fields, 70) & 1 != 0;
                 let vertices = lwpolyline_vertices(&entity.fields, &mut approximated_bulges);
                 if let Some(shape) = shape_from_vertices(vertices, closed) {
+                    check_import_path_count(paths.len() + 1, "DXF")?;
                     paths.push(shape);
                 }
             }
@@ -188,6 +194,7 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                     next += 1;
                 }
                 if let Some(shape) = shape_from_vertices(vertices, closed) {
+                    check_import_path_count(paths.len() + 1, "DXF")?;
                     paths.push(shape);
                 }
                 index = next;
@@ -198,6 +205,7 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                     (point(&entity.fields, 10, 20), number(&entity.fields, 40))
                 {
                     let points = arc_points(center, radius, 0.0, TAU, 64);
+                    check_import_path_count(paths.len() + 1, "DXF")?;
                     paths.push(PathShape::closed(points));
                 }
             }
@@ -214,6 +222,7 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                     }
                     let points =
                         arc_points(center, radius, start.to_radians(), end.to_radians(), 48);
+                    check_import_path_count(paths.len() + 1, "DXF")?;
                     paths.push(PathShape::open(points));
                 }
             }
@@ -229,6 +238,7 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                         end += TAU;
                     }
                     let points = ellipse_points(center, major, ratio, start, end, 64);
+                    check_import_path_count(paths.len() + 1, "DXF")?;
                     paths.push(if (end - start - TAU).abs() < 1e-4 {
                         PathShape::closed(points)
                     } else {
@@ -241,6 +251,7 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
                 if controls.len() >= 2 {
                     approximated_splines += 1;
                     let closed = flag(&entity.fields, 70) & 1 != 0;
+                    check_import_path_count(paths.len() + 1, "DXF")?;
                     paths.push(if closed {
                         PathShape::closed(controls)
                     } else {
@@ -836,9 +847,10 @@ impl PdfMatrix {
     }
 }
 
-#[derive(Default)]
 struct PdfParsed {
     paths: Vec<PathShape>,
+    max_paths: usize,
+    limit_hit: bool,
     text: bool,
     images: bool,
     clipping: bool,
@@ -846,10 +858,53 @@ struct PdfParsed {
     forms: bool,
 }
 
-#[derive(Default)]
+impl PdfParsed {
+    fn new(max_paths: usize) -> Self {
+        Self {
+            paths: Vec::new(),
+            max_paths,
+            limit_hit: false,
+            text: false,
+            images: false,
+            clipping: false,
+            shading: false,
+            forms: false,
+        }
+    }
+
+    fn push_path(&mut self, path: PathShape) {
+        if self.paths.len() >= self.max_paths {
+            self.limit_hit = true;
+            return;
+        }
+        self.paths.push(path);
+    }
+}
+
 struct PdfPathState {
     current: Option<PdfSubpath>,
     out: Vec<PathShape>,
+    max_paths: usize,
+    limit_hit: bool,
+}
+
+impl PdfPathState {
+    fn new(max_paths: usize) -> Self {
+        Self {
+            current: None,
+            out: Vec::new(),
+            max_paths,
+            limit_hit: false,
+        }
+    }
+
+    fn push(&mut self, path: PathShape) {
+        if self.out.len() >= self.max_paths {
+            self.limit_hit = true;
+            return;
+        }
+        self.out.push(path);
+    }
 }
 
 struct PdfSubpath {
@@ -882,7 +937,7 @@ impl PdfPathState {
 
     fn rectangle(&mut self, points: [P; 4]) {
         self.finish_current();
-        self.out.push(PathShape::closed(points.to_vec()));
+        self.push(PathShape::closed(points.to_vec()));
     }
 
     fn paint(&mut self) {
@@ -893,7 +948,7 @@ impl PdfPathState {
         if let Some(current) = self.current.take()
             && current.points.len() >= 2
         {
-            self.out.push(PathShape {
+            self.push(PathShape {
                 points: current.points,
                 closed: current.closed,
             });
@@ -905,9 +960,9 @@ impl PdfPathState {
     }
 }
 
-fn parse_pdf_content(content: &[u8]) -> PdfParsed {
-    let mut parsed = PdfParsed::default();
-    let mut path = PdfPathState::default();
+fn parse_pdf_content(content: &[u8], max_paths: usize) -> Result<PdfParsed, String> {
+    let mut parsed = PdfParsed::new(max_paths);
+    let mut path = PdfPathState::new(max_paths);
     let mut operands = Vec::new();
     let mut ctm = PdfMatrix::identity();
     let mut stack = Vec::new();
@@ -989,13 +1044,22 @@ fn parse_pdf_content(content: &[u8]) -> PdfParsed {
                     &mut index,
                 );
                 operands.clear();
+                if path.limit_hit || parsed.limit_hit {
+                    return Err(import_path_limit_error("PDF"));
+                }
             }
             _ => index += 1,
         }
     }
+    if path.limit_hit {
+        return Err(import_path_limit_error("PDF"));
+    }
     parsed.paths = path.take();
     outline_pdf_text(content, &mut parsed);
-    parsed
+    if parsed.limit_hit {
+        return Err(import_path_limit_error("PDF"));
+    }
+    Ok(parsed)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1107,6 +1171,9 @@ fn outline_pdf_text(content: &[u8], parsed: &mut PdfParsed) {
                     &operator, &numbers, &names, &strings, &mut font, &mut text, &mut ctm,
                     &mut stack, parsed,
                 );
+                if parsed.limit_hit {
+                    return;
+                }
                 numbers.clear();
                 names.clear();
                 strings.clear();
@@ -1240,10 +1307,13 @@ fn show_pdf_text(
                     })
                 })
                 .collect();
-            parsed.paths.push(PathShape {
+            parsed.push_path(PathShape {
                 points,
                 closed: subpath.closed,
             });
+            if parsed.limit_hit {
+                return;
+            }
         }
         text.matrix = text.matrix.concat(PdfMatrix::translation(advance, 0.0));
     }
@@ -1785,13 +1855,43 @@ mod tests {
             b"<< /Filter /FlateDecode >> stream not-zlib endstream",
         ];
         for content in cases {
-            let _ = parse_pdf_content(content);
+            let _ = parse_pdf_content(content, crate::limits::MAX_IMPORT_PATHS);
             let pdf = pdf_with_stream(&format!("<< /Length {} >>", content.len()), content);
             let _ = import_pdf_bytes(&pdf, "fuzz.pdf");
         }
 
         let truncated = b"%PDF-1.4\n4 0 obj\n<< /Length 999 >>\nstream\n(truncated".to_vec();
         assert!(import_pdf_bytes(&truncated, "truncated.pdf").is_err());
+    }
+
+    #[test]
+    fn a_compact_dxf_stops_at_the_path_limit_while_collecting() {
+        let mut text = String::from("0\nSECTION\n2\nENTITIES\n");
+        for _ in 0..=crate::limits::MAX_IMPORT_PATHS {
+            text.push_str("0\nLINE\n8\n0\n10\n0\n20\n0\n11\n1\n21\n1\n");
+        }
+        text.push_str("0\nENDSEC\n0\nEOF\n");
+
+        let error = import_dxf_str(&text, "many.dxf").expect_err("the path limit stops the import");
+
+        assert!(error.contains("path import limit"), "{error}");
+    }
+
+    #[test]
+    fn a_compact_pdf_stops_at_the_path_limit_while_collecting() {
+        let mut stream = String::new();
+        for _ in 0..=crate::limits::MAX_IMPORT_PATHS {
+            stream.push_str("0 0 1 1 re f\n");
+        }
+        let pdf = pdf_with_stream(
+            &format!("<< /Length {} >>", stream.len()),
+            stream.as_bytes(),
+        );
+
+        let error =
+            import_pdf_bytes(&pdf, "many.pdf").expect_err("the path limit stops the import");
+
+        assert!(error.contains("path import limit"), "{error}");
     }
 
     #[test]
