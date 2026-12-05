@@ -37,6 +37,8 @@ pub enum PlotterError {
     },
     /// A transport write or flush failed.
     Transport(String),
+    /// A non-HP-GL protocol encoder rejected the job.
+    Protocol(String),
     /// The document resolution is missing or invalid.
     InvalidDpi,
     /// The cut scale is not a positive finite percentage.
@@ -124,6 +126,7 @@ impl fmt::Display for PlotterError {
                 "speed {speed_mm_s} mm/s is not a whole number of centimetres per second"
             ),
             Self::Transport(message) => write!(f, "transport error: {message}"),
+            Self::Protocol(message) => write!(f, "protocol error: {message}"),
             Self::InvalidDpi => write!(f, "document resolution must be greater than zero"),
             Self::InvalidScale => write!(f, "cut scale must be greater than zero"),
             Self::InvalidMedia => write!(f, "cutter media size is outside the profile limits"),

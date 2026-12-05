@@ -59,9 +59,11 @@ pub use profile::{
     CAMM1_CM12, CAMM1_CM24, CAMM1_GX24, CUSTOM_CUTTER_ID, CUTTER_PROFILES, CustomCutter,
     CutterLimits, CutterProfile, CutterSelection, CutterSettings, cutter_profile,
 };
-pub use protocols::{Protocol, encode_protocol, encode_protocol_chunks};
+pub use protocols::{Protocol, ProtocolError, encode_protocol, encode_protocol_chunks};
 pub use serial::{CM24_SERIAL_CONFIG, SerialConfig, SerialFlowControl, SerialParity};
-pub use transport::{MockTransport, MockTransportError, Transport};
+pub use transport::{
+    DMPL_PARK_COMMAND, MockTransport, MockTransportError, PEN_UP_COMMAND, Transport, pen_up_command,
+};
 pub use transports::{TcpTransport, cups_queues, send_cups_raw, write_protocol_file};
 pub use units::CutUnits;
 pub use weeding::{WeedingReport, WeedingSettings};

@@ -26,7 +26,10 @@ pub use document::{
     MAX_CUT_POINTS, MAX_TILES, TiledCutPlan, build_cut_flow, build_cut_plan, build_raster_cut_plan,
     build_selection_cut_plan, cut_layers, tile_cut_plan,
 };
-pub use encode::{CutJob, encode_job, encode_job_chunks, send_job};
+pub use encode::{
+    CutJob, Protocol, ProtocolError, encode_job, encode_job_chunks, encode_protocol,
+    encode_protocol_chunks, send_job,
+};
 pub use error::PlotterError;
 pub use flatten::{Point, Polyline, flatten_path};
 pub use profile::{

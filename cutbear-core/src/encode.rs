@@ -5,7 +5,8 @@ use std::fmt::Write;
 use crate::error::PlotterError;
 use crate::model::{CutJob, Point, Polyline};
 use crate::profile::CutterProfile;
-use crate::transport::Transport;
+use crate::protocols::{Protocol, encode_protocol};
+use crate::transport::{Transport, pen_up_command};
 
 /// Encodes one job as an absolute CAMM-GL command stream.
 ///
@@ -56,13 +57,17 @@ pub fn send_job<T: Transport>(
     job: &CutJob,
     transport: &mut T,
 ) -> Result<(), PlotterError> {
-    let stream = encode_job(profile, job)?;
+    let stream = match profile.protocol {
+        Protocol::Hpgl => encode_job(profile, job)?,
+        protocol => encode_protocol(protocol, profile, job)
+            .map_err(|error| PlotterError::Protocol(error.to_string()))?,
+    };
     if let Err(error) = transport.write_all(stream.as_bytes()) {
-        let _ = transport.park();
+        let _ = transport.park(pen_up_command(profile.protocol));
         return Err(PlotterError::Transport(error.to_string()));
     }
     if let Err(error) = transport.flush() {
-        let _ = transport.park();
+        let _ = transport.park(pen_up_command(profile.protocol));
         return Err(PlotterError::Transport(error.to_string()));
     }
     Ok(())

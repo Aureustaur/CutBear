@@ -128,9 +128,11 @@ impl Transport for PartialFailureTransport {
         Ok(())
     }
 
-    fn park(&mut self) -> Result<(), Self::Error> {
+    fn park(&mut self, command: Option<&'static [u8]>) -> Result<(), Self::Error> {
         self.parked = true;
-        self.write_all(b"PU;")?;
+        if let Some(command) = command {
+            self.write_all(command)?;
+        }
         self.flush()
     }
 }
@@ -149,6 +151,26 @@ fn a_failed_stream_is_followed_by_a_park_attempt() {
     assert!(error.to_string().contains("cut stream broke"));
     assert!(transport.parked);
     assert_eq!(transport.written, b"PU;");
+}
+
+#[test]
+fn a_failed_gpgl_stream_is_not_sent_an_hpgl_park() {
+    let mut profile = CAMM1_CM24;
+    profile.protocol = Protocol::Gpgl;
+    let mut transport = PartialFailureTransport {
+        written: Vec::new(),
+        writes: 0,
+        parked: false,
+    };
+
+    let error = send_job(&profile, &two_pass_job(), &mut transport).unwrap_err();
+
+    assert!(error.to_string().contains("cut stream broke"));
+    assert!(transport.parked);
+    assert!(
+        transport.written.is_empty(),
+        "a GP-GL stop lifts only and never writes a foreign HP-GL command"
+    );
 }
 
 #[test]

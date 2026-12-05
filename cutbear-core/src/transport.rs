@@ -3,10 +3,26 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::protocols::Protocol;
+
 /// A pen-up command that is safe to send between paths or after a failure.
 pub const PEN_UP_COMMAND: &[u8] = b"PU;";
 
-/// A destination for an encoded HP-GL command stream.
+/// DMPL's own pen-up and park sequence.
+pub const DMPL_PARK_COMMAND: &[u8] = b"P0,U0,0,Z ";
+
+/// The best-effort pen-up command for a dialect, or `None` when lifting the
+/// blade needs no command. GP-GL only lifts at its next `M` move, so sending
+/// an HP-GL `PU;` to a GP-GL machine would be a foreign command.
+pub fn pen_up_command(protocol: Protocol) -> Option<&'static [u8]> {
+    match protocol {
+        Protocol::Hpgl => Some(PEN_UP_COMMAND),
+        Protocol::Gpgl => None,
+        Protocol::Dmpl => Some(DMPL_PARK_COMMAND),
+    }
+}
+
+/// A destination for an encoded cutter command stream.
 pub trait Transport {
     /// Transport-specific error.
     type Error: fmt::Display;
@@ -19,10 +35,13 @@ pub trait Transport {
 
     /// Makes a best-effort attempt to lift the blade and flush it.
     ///
-    /// The default implementation writes [`PEN_UP_COMMAND`] and flushes. A
-    /// transport that knows a stronger park sequence can override this.
-    fn park(&mut self) -> Result<(), Self::Error> {
-        self.write_all(PEN_UP_COMMAND)?;
+    /// The default implementation writes `command` when the dialect has a
+    /// pen-up command and flushes. A transport that knows a stronger park
+    /// sequence can override this.
+    fn park(&mut self, command: Option<&'static [u8]>) -> Result<(), Self::Error> {
+        if let Some(command) = command {
+            self.write_all(command)?;
+        }
         self.flush()
     }
 }

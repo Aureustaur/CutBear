@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cutbear_core::{
-    CutJob, CutterProfile, Point, Polyline, Protocol, encode_protocol, load_dxf, load_eps,
+    CutJob, CutterProfile, Point, Polyline, encode_protocol, load_dxf, load_eps,
     load_machine_profiles, load_pdf, machines_directory, polyline_length,
 };
 use cutbear_plotter::{
@@ -732,16 +732,17 @@ impl CutBearApp {
             return;
         }
         let profile = self.cut.profile();
-        let encoded = match encode_protocol(Protocol::Hpgl, &profile, &job) {
+        let encoded = match encode_protocol(profile.protocol, &profile, &job) {
             Ok(encoded) => encoded,
             Err(error) => {
                 self.status = Some(format!("Export failed: {error}"));
                 return;
             }
         };
+        let extension = profile.protocol.key();
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("HP-GL / CAMM-GL", &["plt", "hpgl"])
-            .set_file_name("cut.plt")
+            .add_filter(profile.protocol.short_label(), &[extension])
+            .set_file_name(format!("cut.{extension}"))
             .save_file()
         else {
             return;

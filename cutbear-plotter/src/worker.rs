@@ -16,11 +16,13 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use cutbear_core::ProtocolError;
+
 use crate::CutJob;
-use crate::encode::encode_job_chunks;
+use crate::encode::encode_protocol_chunks;
 use crate::error::PlotterError;
 use crate::profile::CutterProfile;
-use crate::transport::Transport;
+use crate::transport::{Transport, pen_up_command};
 
 /// Byte and path progress for a cut job.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,6 +79,8 @@ impl JobEvent {
 pub enum JobStartError {
     /// The job could not be encoded or validated.
     Encode(PlotterError),
+    /// A non-HP-GL dialect encoder rejected the job.
+    Protocol(ProtocolError),
     /// The worker thread could not be created.
     Spawn(io::Error),
 }
@@ -85,6 +89,7 @@ impl fmt::Display for JobStartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Encode(error) => write!(f, "could not encode cut job: {error}"),
+            Self::Protocol(error) => write!(f, "could not encode cut job: {error}"),
             Self::Spawn(error) => write!(f, "could not start cut worker: {error}"),
         }
     }
@@ -94,6 +99,7 @@ impl Error for JobStartError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Encode(error) => Some(error),
+            Self::Protocol(error) => Some(error),
             Self::Spawn(error) => Some(error),
         }
     }
@@ -159,13 +165,15 @@ pub fn spawn_job<T>(
 where
     T: Transport + Send + 'static,
 {
-    let chunks = encode_job_chunks(&profile, &job).map_err(JobStartError::Encode)?;
+    let chunks = encode_protocol_chunks(profile.protocol, &profile, &job)
+        .map_err(JobStartError::Protocol)?;
+    let pen_up = pen_up_command(profile.protocol);
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
     let (tx, rx) = mpsc::channel();
     let thread = thread::Builder::new()
         .name("imagebear-cut".to_string())
-        .spawn(move || run_job(chunks, transport, worker_cancel, tx))
+        .spawn(move || run_job(chunks, transport, pen_up, worker_cancel, tx))
         .map_err(JobStartError::Spawn)?;
 
     Ok(JobHandle {
@@ -190,18 +198,22 @@ where
     T: Transport + Send + 'static,
 {
     if jobs.is_empty() {
-        return Err(JobStartError::Encode(PlotterError::EmptyJob));
+        return Err(JobStartError::Protocol(ProtocolError::EmptyJob));
     }
     let mut streams = Vec::with_capacity(jobs.len());
     for job in &jobs {
-        streams.push(encode_job_chunks(&profile, job).map_err(JobStartError::Encode)?);
+        streams.push(
+            encode_protocol_chunks(profile.protocol, &profile, job)
+                .map_err(JobStartError::Protocol)?,
+        );
     }
+    let pen_up = pen_up_command(profile.protocol);
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
     let (tx, rx) = mpsc::channel();
     let thread = thread::Builder::new()
         .name("imagebear-cut-flow".to_string())
-        .spawn(move || run_flow(streams, transport, worker_cancel, tx))
+        .spawn(move || run_flow(streams, transport, pen_up, worker_cancel, tx))
         .map_err(JobStartError::Spawn)?;
 
     Ok(JobHandle {
@@ -214,6 +226,7 @@ where
 fn run_flow<T: Transport>(
     streams: Vec<Vec<String>>,
     mut transport: T,
+    pen_up: Option<&'static [u8]>,
     cancel: Arc<AtomicBool>,
     tx: Sender<JobEvent>,
 ) {
@@ -233,12 +246,12 @@ fn run_flow<T: Transport>(
         let mut chunks = chunks.into_iter();
         let header = chunks.next().expect("encoded job includes a header");
         if cancel.load(Ordering::SeqCst) {
-            park(&mut transport);
+            park(&mut transport, pen_up);
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
         if let Err(error) = transport.write_all(header.as_bytes()) {
-            park(&mut transport);
+            park(&mut transport, pen_up);
             send_failure(&tx, error, progress);
             return;
         }
@@ -246,18 +259,18 @@ fn run_flow<T: Transport>(
 
         for chunk in chunks {
             if cancel.load(Ordering::SeqCst) {
-                park(&mut transport);
+                park(&mut transport, pen_up);
                 let _ = tx.send(JobEvent::Cancelled(progress));
                 return;
             }
             if let Err(error) = transport.write_all(chunk.as_bytes()) {
-                park(&mut transport);
+                park(&mut transport, pen_up);
                 send_failure(&tx, error, progress);
                 return;
             }
             progress.bytes_written += chunk.len();
             if let Err(error) = transport.flush() {
-                park(&mut transport);
+                park(&mut transport, pen_up);
                 send_failure(&tx, error, progress);
                 return;
             }
@@ -274,6 +287,7 @@ fn run_flow<T: Transport>(
 fn run_job<T: Transport>(
     chunks: Vec<String>,
     mut transport: T,
+    pen_up: Option<&'static [u8]>,
     cancel: Arc<AtomicBool>,
     tx: Sender<JobEvent>,
 ) {
@@ -287,7 +301,7 @@ fn run_job<T: Transport>(
     };
 
     if cancel.load(Ordering::SeqCst) {
-        park(&mut transport);
+        park(&mut transport, pen_up);
         let _ = tx.send(JobEvent::Cancelled(progress));
         return;
     }
@@ -295,7 +309,7 @@ fn run_job<T: Transport>(
     let mut chunks = chunks.into_iter();
     let header = chunks.next().expect("encoded job includes a header");
     if let Err(error) = transport.write_all(header.as_bytes()) {
-        park(&mut transport);
+        park(&mut transport, pen_up);
         send_failure(&tx, error, progress);
         return;
     }
@@ -303,18 +317,18 @@ fn run_job<T: Transport>(
 
     for chunk in chunks {
         if cancel.load(Ordering::SeqCst) {
-            park(&mut transport);
+            park(&mut transport, pen_up);
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
         if let Err(error) = transport.write_all(chunk.as_bytes()) {
-            park(&mut transport);
+            park(&mut transport, pen_up);
             send_failure(&tx, error, progress);
             return;
         }
         progress.bytes_written += chunk.len();
         if let Err(error) = transport.flush() {
-            park(&mut transport);
+            park(&mut transport, pen_up);
             send_failure(&tx, error, progress);
             return;
         }
@@ -329,8 +343,8 @@ fn run_job<T: Transport>(
 
 /// Best-effort pen-up after a stop or transport failure. The park failure is
 /// deliberately ignored so the original cancellation or transport error is kept.
-fn park<T: Transport>(transport: &mut T) {
-    let _ = transport.park();
+fn park<T: Transport>(transport: &mut T, command: Option<&'static [u8]>) {
+    let _ = transport.park(command);
 }
 
 fn send_failure<E: fmt::Display>(tx: &Sender<JobEvent>, error: E, progress: JobProgress) {
@@ -344,7 +358,8 @@ fn send_failure<E: fmt::Display>(tx: &Sender<JobEvent>, error: E, progress: JobP
 mod tests {
     use super::*;
     use crate::{
-        CAMM1_CM24, CutterSettings, PlotterError, Point, Polyline, encode_job, encode_job_chunks,
+        CAMM1_CM24, CutterProfile, CutterSettings, Point, Polyline, Protocol, encode_job,
+        encode_job_chunks, encode_protocol, encode_protocol_chunks,
     };
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
@@ -509,7 +524,7 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(JobStartError::Encode(PlotterError::EmptyJob))
+            Err(JobStartError::Protocol(ProtocolError::EmptyJob))
         ));
     }
 
@@ -526,7 +541,7 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(JobStartError::Encode(PlotterError::EmptyJob))
+            Err(JobStartError::Protocol(ProtocolError::EmptyJob))
         ));
     }
 
@@ -662,7 +677,60 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(JobStartError::Encode(PlotterError::EmptyJob))
+            Err(JobStartError::Protocol(ProtocolError::EmptyJob))
+        ));
+    }
+
+    fn gpgl_profile() -> CutterProfile {
+        CutterProfile {
+            protocol: Protocol::Gpgl,
+            ..CAMM1_CM24
+        }
+    }
+
+    #[test]
+    fn a_gpgl_profile_sends_its_own_stream() {
+        let profile = gpgl_profile();
+        let job = two_path_job();
+        let expected = encode_protocol(Protocol::Gpgl, &profile, &job).expect("job should encode");
+        let transport = RecordingTransport::default();
+        let written = Arc::clone(&transport.written);
+
+        let handle = spawn_job(profile, job, transport).expect("worker should start");
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        assert_eq!(
+            written.lock().expect("recording lock poisoned").as_slice(),
+            expected.as_bytes()
+        );
+        assert!(matches!(
+            events.last(),
+            Some(JobEvent::Finished(progress))
+                if progress.completed_paths == 2 && progress.total_paths == 2
+        ));
+    }
+
+    #[test]
+    fn a_failed_gpgl_job_lifts_without_writing_an_hpgl_park() {
+        let profile = gpgl_profile();
+        let job = two_path_job();
+        let header = encode_protocol_chunks(Protocol::Gpgl, &profile, &job)
+            .expect("job should encode")
+            .remove(0);
+        let transport = FailingTransport::new();
+        let written = Arc::clone(&transport.written);
+
+        let handle = spawn_job(profile, job, transport).expect("worker should start");
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        let bytes = written.lock().expect("failure recording lock poisoned");
+        assert_eq!(bytes.as_slice(), header.as_bytes());
+        assert!(!String::from_utf8_lossy(&bytes).contains("PU;"));
+        assert!(matches!(
+            events.last(),
+            Some(JobEvent::Failed { message, .. }) if message.contains("serial write failed")
         ));
     }
 }
