@@ -16,20 +16,23 @@
 //! default_speed_mm_s = 300
 //! baud_rate = 9600
 //! flow_control = rts_cts
+//! protocol = hpgl
 //! note = Press ENTER to leave the menu, then send the cut.
 //! ```
 //!
 //! Every key is optional except `id` and `name`; a missing value keeps the
-//! CAMM-1 default. Unknown keys are ignored so a newer profile file still
-//! loads in an older build. A profile is offered in the machine menu next to
-//! the built-in cutters, and selecting it applies its limits and serial
-//! settings to the job.
+//! CAMM-1 default, and a file without `protocol` keeps the HP-GL / CAMM-GL
+//! output this build sent before the key existed. Unknown keys are ignored so
+//! a newer profile file still loads in an older build. A profile is offered
+//! in the machine menu next to the built-in cutters, and selecting it applies
+//! its limits, serial settings, and command dialect to the job.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::profile::{CUSTOM_CUTTER_ID, CustomCutter, CutterLimits};
+use crate::protocols::Protocol;
 use crate::serial::{CM24_SERIAL_CONFIG, SerialConfig, SerialFlowControl, SerialParity};
 
 /// Most machine profiles loaded from the machines directory.
@@ -52,6 +55,8 @@ pub struct MachineProfile {
     pub limits: CutterLimits,
     /// Serial settings used to open the machine.
     pub serial: SerialConfig,
+    /// Command dialect the machine accepts.
+    pub protocol: Protocol,
     /// Setup step the operator must perform on the machine.
     pub note: String,
 }
@@ -64,6 +69,7 @@ impl MachineProfile {
         let mut note = String::new();
         let mut limits = CutterLimits::default();
         let mut serial = CM24_SERIAL_CONFIG;
+        let mut protocol = Protocol::Hpgl;
 
         for (index, raw) in source.lines().enumerate() {
             let line_number = index + 1;
@@ -111,6 +117,7 @@ impl MachineProfile {
                 "stop_bits" => serial.stop_bits = unsigned(key.as_str(), value, line_number)?,
                 "parity" => serial.parity = parity(value, line_number)?,
                 "flow_control" => serial.flow_control = flow_control(value, line_number)?,
+                "protocol" => protocol = protocol_value(value, line_number)?,
                 "write_timeout_ms" => {
                     let millis: u64 = unsigned(key.as_str(), value, line_number)?;
                     serial.write_timeout = Duration::from_millis(millis);
@@ -134,6 +141,7 @@ impl MachineProfile {
             name,
             limits,
             serial,
+            protocol,
             note,
         })
     }
@@ -143,7 +151,7 @@ impl MachineProfile {
         CustomCutter {
             limits: self.limits,
             serial: self.serial,
-            protocol: crate::protocols::Protocol::Hpgl,
+            protocol: self.protocol,
         }
     }
 }
@@ -241,6 +249,14 @@ fn parity(value: &str, line: usize) -> Result<SerialParity, MachineFileError> {
             line,
         }),
     }
+}
+
+fn protocol_value(value: &str, line: usize) -> Result<Protocol, MachineFileError> {
+    Protocol::from_key(value).ok_or_else(|| MachineFileError::NotAChoice {
+        key: "protocol".to_string(),
+        value: value.to_string(),
+        line,
+    })
 }
 
 fn flow_control(value: &str, line: usize) -> Result<SerialFlowControl, MachineFileError> {
@@ -436,6 +452,18 @@ note = Press ENTER to leave the menu.
         assert_eq!(profile.serial.write_timeout, Duration::from_millis(4_000));
         assert_eq!(profile.note, "Press ENTER to leave the menu.");
         assert_eq!(profile.cutter().limits, profile.limits);
+        assert_eq!(profile.protocol, Protocol::Hpgl);
+        assert_eq!(profile.cutter().protocol, Protocol::Hpgl);
+    }
+
+    #[test]
+    fn a_profile_declares_the_dialect_its_machine_accepts() {
+        let profile =
+            MachineProfile::parse("id = gpgl-cutter\nname = GP-GL cutter\nprotocol = GP-GL\n")
+                .expect("the profile parses");
+
+        assert_eq!(profile.protocol, Protocol::Gpgl);
+        assert_eq!(profile.cutter().protocol, Protocol::Gpgl);
     }
 
     #[test]
@@ -445,6 +473,7 @@ note = Press ENTER to leave the menu.
 
         assert_eq!(profile.limits, CutterLimits::default());
         assert_eq!(profile.serial, CM24_SERIAL_CONFIG);
+        assert_eq!(profile.protocol, Protocol::Hpgl);
         assert!(profile.note.is_empty());
     }
 
@@ -481,6 +510,10 @@ note = Press ENTER to leave the menu.
             Err(MachineFileError::NotAChoice { line: 3, .. })
         ));
         assert!(matches!(
+            MachineProfile::parse("id = a\nname = A\nprotocol = klingon\n"),
+            Err(MachineFileError::NotAChoice { key, line: 3, .. }) if key == "protocol"
+        ));
+        assert!(matches!(
             MachineProfile::parse("id = a\nname = A\nunits_per_mm = 0\n"),
             Err(MachineFileError::OutOfRange {
                 key: "units_per_mm"
@@ -497,6 +530,7 @@ note = Press ENTER to leave the menu.
                 name: "Quiet".to_string(),
                 limits: CutterLimits::default(),
                 serial: CM24_SERIAL_CONFIG,
+                protocol: Protocol::Hpgl,
                 note: String::new(),
             })
         );
@@ -511,7 +545,7 @@ note = Press ENTER to leave the menu.
         fs::write(directory.join("graphtec.ini"), GRAPHTEC).expect("write a profile");
         fs::write(
             directory.join("silhouette.ini"),
-            "id = silhouette-cameo4\nname = Silhouette CAMEO 4\nunits_per_mm = 20\n",
+            "id = silhouette-cameo4\nname = Silhouette CAMEO 4\nunits_per_mm = 20\nprotocol = dmpl\n",
         )
         .expect("write a second profile");
         fs::write(directory.join("broken.ini"), "id = broken\n").expect("write a broken profile");
@@ -521,7 +555,9 @@ note = Press ENTER to leave the menu.
 
         assert_eq!(profiles.len(), 2);
         assert_eq!(profiles[0].id, "graphtec-ce6000-60");
+        assert_eq!(profiles[0].protocol, Protocol::Hpgl);
         assert_eq!(profiles[1].id, "silhouette-cameo4");
+        assert_eq!(profiles[1].protocol, Protocol::Dmpl);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].starts_with("broken.ini:"));
         let _ = fs::remove_dir_all(&directory);
