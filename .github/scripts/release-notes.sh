@@ -74,6 +74,7 @@ fi
     | LC_ALL=C sort \
     | while IFS=$'\t' read -r asset checksum; do
         asset="${asset#\*}"
+        asset="${asset#release/}"
         asset="${asset%$'\r'}"
         checksum="${checksum%$'\r'}"
         if ! printf '%s' "$checksum" | grep -Eq '^[0-9a-f]{64}$'; then
@@ -90,7 +91,7 @@ if [ "$asset_count" -le 0 ]; then
   exit 1
 fi
 
-previous_tag="$(git describe --tags --abbrev=0 "${tag}^" 2>/dev/null || true)"
+previous_tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${tag}^" 2>/dev/null || true)"
 if [ -n "$previous_tag" ]; then
   compare_base="$previous_tag"
   compare_label="${previous_tag}...${tag}"

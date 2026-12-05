@@ -159,7 +159,8 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           for asset in release/*.tar.gz release/*.zip release/*.deb release/*.exe; do
-            sha256sum "$asset" > "release/SHA256SUMS-$(basename "$asset").txt"
+            name=$(basename "$asset")
+            (cd release && sha256sum "$name") > "release/SHA256SUMS-$name.txt"
           done
           cat release/SHA256SUMS-*.txt
 
