@@ -1,0 +1,18 @@
+# CutBear recorded cutter session.
+# Synthetic corpus stream for the ten-to-twenty millimetre square. Replace it
+# with a real CM-24 capture after hardware acceptance.
+version = 1
+profile = corpus-hpgl
+name = Corpus HP-GL square
+protocol = hpgl
+force_gf = 80
+speed_mm_s = 100
+passes = 1
+baud_rate = 9600
+parity = none
+stop_bits = 1
+flow_control = rts_cts
+write_timeout_ms = 2000
+bytes = 77
+---
+IN;PU;SP1;!FS80;VS10;PA;PU400,400;PD800,400;PD800,800;PD400,800;PD400,400;PU;

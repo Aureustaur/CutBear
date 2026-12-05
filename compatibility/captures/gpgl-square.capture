@@ -1,0 +1,18 @@
+# CutBear recorded cutter session.
+# Synthetic corpus stream for the ten-to-twenty millimetre square. Replace it
+# with a real GP-GL capture after hardware acceptance. ETX is written as \x03.
+version = 1
+profile = corpus-gpgl
+name = Corpus GP-GL square
+protocol = gpgl
+force_gf = 80
+speed_mm_s = 100
+passes = 1
+baud_rate = 9600
+parity = none
+stop_bits = 1
+flow_control = rts_cts
+write_timeout_ms = 2000
+bytes = 55
+---
+!3\x03M100,100\x03D100,200\x03D200,200\x03D200,100\x03D100,100\x03M300,0\x03

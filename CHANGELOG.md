@@ -23,15 +23,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A command selector in the custom cutter, the dialect in the Setup readout
   and installed-machine labels, and a caveat when a dialect cannot transmit
   cutting force or speed.
+- Recorded cutter sessions. `cutbear-cli capture` writes the profile,
+  dialect, force and speed, passes, serial settings, and exact stream to a text
+  capture, and `replay` sends those bytes unchanged. Control bytes are
+  escaped so GP-GL's ETX survives the round trip.
 
 ### Changed
 
 - Fail-closed parking is dialect-aware. HP-GL still sends `PU;`, DMPL sends
   its own park sequence, and GP-GL only lifts and flushes, so a stopped GP-GL
   job no longer writes a foreign HP-GL command.
-- `make gate` now also covers the dialect migration and the GP-GL and DMPL
-  per-path encoders. GP-GL and DMPL remain experimental until a real capture
-  verifies a machine.
+- `make gate` now also covers the dialect migration, the GP-GL and DMPL
+  per-path encoders, and the capture corpus. GP-GL and DMPL remain
+  experimental until a real capture verifies a machine.
+- The capture corpus lives in `compatibility/captures` and holds synthetic
+  HP-GL, GP-GL, and DMPL streams. Every capture replays byte-for-byte and the
+  synthetic ones match their encoders; real-machine captures remain
+  hardware-gated.
 
 ## [0.1.5] - 2026-12-05
 

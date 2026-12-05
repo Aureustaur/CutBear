@@ -40,6 +40,14 @@ No release has been cut for these yet, so they are in `main` and covered by
 - The profile-file key is validated with its line number, and an unknown value
   skips that file rather than silently choosing a stream. Saved custom settings
   with an unknown value keep their limits and serial settings.
+- Recorded cutter sessions. `cutbear-cli capture` writes the profile,
+  dialect, force and speed, passes, serial settings, and exact stream to a text
+  capture, and `replay` sends those bytes unchanged. Control bytes are escaped
+  so GP-GL's ETX survives the round trip.
+- A capture/replay corpus in `compatibility/captures` for HP-GL, GP-GL, and
+  DMPL. Every capture replays byte-for-byte, and the synthetic streams match
+  their encoders. Physical acceptance is still hardware-gated: no capture has
+  been recorded from a real cutter yet.
 
 ## Shipped in 0.1.5
 
@@ -91,7 +99,7 @@ item with a newly proposed extension.
 
 | Rank | Candidate | Status | Why it matters |
 | ---: | :--- | :--- | :--- |
-| 1 | Physical cutter acceptance plus a real-device capture/replay corpus | **Existing + new** | Hardware behavior is still unverified. Recorded HP-GL/GP-GL/DMPL sessions would make force, speed, parking, and score/through regressions testable without a machine. |
+| 1 | Physical cutter acceptance plus a real-device capture/replay corpus | **Existing + new; software half shipped** | The capture format, CLI capture/replay, and corpus tests have shipped. Hardware behavior is still unverified, and the corpus still needs real HP-GL/GP-GL/DMPL sessions from a cutter before force, speed, parking, and score/through regressions are meaningful. |
 | 2 | Resumable, persistent send queue and job ledger | **Existing + new** | The batch queue is in memory and a mid-job failure loses position. Persistence, path-level resume, and a recent-job ledger avoid re-cutting long or expensive jobs. |
 | 3 | Import boundary hardening plus a real-world compatibility corpus | **Existing + new** | Import is the largest untrusted-input surface. Size/path caps, timeouts, fuzzing, and a corpus of real SVG/PDF/AI/EPS/DXF/PSD files reduce crashes and silently wrong geometry. |
 | 4 | True-shape nesting plus media and roll-utilization tracking | **Existing + new** | Material is the recurring cost. Efficient nesting and remaining-roll tracking prevent waste and jobs that cannot finish on the loaded media. |

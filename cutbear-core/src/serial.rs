@@ -28,6 +28,30 @@ pub enum SerialFlowControl {
     RtsCts,
 }
 
+impl SerialParity {
+    /// Reads the key used by machine profiles and captures.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "even" => Some(Self::Even),
+            "odd" => Some(Self::Odd),
+            _ => None,
+        }
+    }
+}
+
+impl SerialFlowControl {
+    /// Reads the key used by machine profiles and captures.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "xon_xoff" | "xonxoff" => Some(Self::XonXoff),
+            "rts_cts" | "rtscts" => Some(Self::RtsCts),
+            _ => None,
+        }
+    }
+}
+
 /// Serial settings used to open a cutter connection.
 ///
 /// The native transport always uses 8 data bits; the baud rate, parity, stop

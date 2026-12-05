@@ -6,10 +6,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use cutbear_core::{
-    Bounds, CAMM1_CM24, CutUnits, CutterProfile, CutterSettings, MATERIAL_PRESETS,
-    PreflightOptions, ProductionSettings, Protocol, TcpTransport, Transport, apply_production,
-    calibration_pattern, encode_protocol, inspect, load_dxf, load_eps, load_pdf, material,
-    send_cups_raw, write_protocol_file,
+    Bounds, CAMM1_CM24, CutJob, CutUnits, CutterProfile, CutterSettings, MATERIAL_PRESETS,
+    PreflightOptions, ProductionSettings, Protocol, SessionCapture, TcpTransport, Transport,
+    apply_production, calibration_pattern, encode_protocol, inspect, load_dxf, load_eps, load_pdf,
+    material, send_cups_raw, write_protocol_file,
 };
 use cutbear_plotter::{CutLayout, CutPlan, SerialTransport, build_cut_plan, cut_layers};
 use editor_core::{CanvasDoc, load_image_file, load_psd_file, load_rpsd_file, open_svg_file};
@@ -52,6 +52,15 @@ fn run(args: &[String]) -> Result<(), String> {
         "send" => {
             let path = args.get(1).ok_or("send needs an input file")?;
             cmd_send(Path::new(path), &args[2..], units)
+        }
+        "capture" => {
+            let path = args.get(1).ok_or("capture needs an input file")?;
+            let output = args.get(2).ok_or("capture needs an output capture file")?;
+            cmd_capture(Path::new(path), Path::new(output), &args[3..], units)
+        }
+        "replay" => {
+            let path = args.get(1).ok_or("replay needs a capture file")?;
+            cmd_replay(Path::new(path), &args[2..])
         }
         "calibrate" => {
             let output = args.get(1).ok_or("calibrate needs an output file path")?;
@@ -136,7 +145,7 @@ fn cmd_preflight(path: &Path, args: &[String], units: CutUnits) -> Result<(), St
 
 fn cmd_encode(path: &Path, output: &Path, args: &[String], units: CutUnits) -> Result<(), String> {
     let (protocol, production) = parse_encode_options(args, units)?;
-    let (encoded, protocol) = prepare_and_encode(path, protocol, production, units)?;
+    let (encoded, protocol, _, _) = prepare_and_encode(path, protocol, production, units)?;
     write_protocol_file(output, &encoded)
         .map_err(|error| format!("could not write {}: {error}", output.display()))?;
     println!(
@@ -153,7 +162,7 @@ fn cmd_send(path: &Path, args: &[String], units: CutUnits) -> Result<(), String>
     if tcp.is_none() && cups.is_none() && serial.is_none() {
         return Err("send needs --serial port, --tcp host:port, or --cups queue".to_string());
     }
-    let (encoded, protocol) = prepare_and_encode(path, protocol, production, units)?;
+    let (encoded, protocol, _, _) = prepare_and_encode(path, protocol, production, units)?;
     if let Some(address) = tcp {
         let mut transport = TcpTransport::connect(&address, Duration::from_secs(5))
             .map_err(|error| format!("could not connect to {address}: {error}"))?;
@@ -187,6 +196,110 @@ fn cmd_send(path: &Path, args: &[String], units: CutUnits) -> Result<(), String>
     if let Some(queue) = cups.as_deref() {
         send_cups_raw(queue, &encoded)?;
         println!("Sent {} bytes to CUPS queue {queue}", encoded.len());
+    }
+    Ok(())
+}
+
+fn cmd_capture(path: &Path, output: &Path, args: &[String], units: CutUnits) -> Result<(), String> {
+    let (protocol, production) = parse_encode_options(args, units)?;
+    let (encoded, protocol, profile, job) = prepare_and_encode(path, protocol, production, units)?;
+    let capture = SessionCapture::new(&profile, &job, encoded);
+    std::fs::write(output, capture.write())
+        .map_err(|error| format!("could not write {}: {error}", output.display()))?;
+    println!(
+        "Wrote {} ({} paths, {}, {} bytes)",
+        output.display(),
+        job.polylines.len(),
+        protocol.label(),
+        capture.stream.len()
+    );
+    Ok(())
+}
+
+fn cmd_replay(path: &Path, args: &[String]) -> Result<(), String> {
+    let source = std::fs::read_to_string(path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    let capture =
+        SessionCapture::parse(&source).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut serial = None;
+    let mut tcp = None;
+    let mut cups = None;
+    let mut output = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--serial" => {
+                serial = Some(
+                    args.get(index + 1)
+                        .ok_or("--serial needs a device path")?
+                        .clone(),
+                );
+                index += 2;
+            }
+            "--tcp" => {
+                tcp = Some(args.get(index + 1).ok_or("--tcp needs host:port")?.clone());
+                index += 2;
+            }
+            "--cups" => {
+                cups = Some(
+                    args.get(index + 1)
+                        .ok_or("--cups needs a queue name")?
+                        .clone(),
+                );
+                index += 2;
+            }
+            "--write" => {
+                output = Some(
+                    args.get(index + 1)
+                        .ok_or("--write needs an output file path")?
+                        .clone(),
+                );
+                index += 2;
+            }
+            other => return Err(format!("unknown replay option '{other}'")),
+        }
+    }
+    if serial.is_none() && tcp.is_none() && cups.is_none() && output.is_none() {
+        return Err(
+            "replay needs --serial port, --tcp host:port, --cups queue, or --write file"
+                .to_string(),
+        );
+    }
+
+    println!(
+        "Replaying {} ({} passes, {} bytes) as {}",
+        capture.profile_name,
+        capture.passes,
+        capture.stream.len(),
+        capture.protocol.label()
+    );
+    if let Some(output) = output {
+        std::fs::write(&output, capture.stream.as_bytes())
+            .map_err(|error| format!("could not write {output}: {error}"))?;
+        println!("Wrote {} bytes to {output}", capture.stream.len());
+    }
+    if let Some(address) = tcp {
+        let mut transport = TcpTransport::connect(&address, Duration::from_secs(5))
+            .map_err(|error| format!("could not connect to {address}: {error}"))?;
+        capture
+            .replay(&mut transport)
+            .map_err(|error| error.to_string())?;
+        println!("Replayed {} bytes to {address}", capture.stream.len());
+    }
+    if let Some(port) = serial {
+        let mut transport = SerialTransport::open(&port, capture.serial)
+            .map_err(|error| format!("could not open serial port {port}: {error}"))?;
+        capture
+            .replay(&mut transport)
+            .map_err(|error| error.to_string())?;
+        println!("Replayed {} bytes to {port}", capture.stream.len());
+    }
+    if let Some(queue) = cups {
+        send_cups_raw(&queue, &capture.stream)?;
+        println!(
+            "Replayed {} bytes to CUPS queue {queue}",
+            capture.stream.len()
+        );
     }
     Ok(())
 }
@@ -396,7 +509,7 @@ fn prepare_and_encode(
     requested_protocol: Option<Protocol>,
     production: ProductionSettings,
     units: CutUnits,
-) -> Result<(String, Protocol), String> {
+) -> Result<(String, Protocol, CutterProfile, CutJob), String> {
     let (_, plan, report, layout, profile) = build_prepared_plan(path, production)?;
     print_plan_summary(&plan, &report, &layout, units);
     let protocol = requested_protocol.unwrap_or(profile.protocol);
@@ -432,7 +545,7 @@ fn prepare_and_encode(
     }
     let encoded = encode_protocol(protocol, &profile, &plan.job)
         .map_err(|error| format!("could not encode: {error}"))?;
-    Ok((encoded, protocol))
+    Ok((encoded, protocol, profile, plan.job))
 }
 
 fn cmd_calibrate(output: &Path, units: CutUnits) -> Result<(), String> {
@@ -660,6 +773,8 @@ fn print_help() {
            cutbear-cli preflight <file> [--tiny length]\n\
            cutbear-cli encode <file> <output> [options]\n\
            cutbear-cli send <file> (--serial port | --tcp host:port | --cups queue) [options]\n\
+           cutbear-cli capture <file> <output.capture> [options]\n\
+           cutbear-cli replay <capture> (--serial port | --tcp host:port | --cups queue | --write file)\n\
            cutbear-cli calibrate <output.plt>\n\
            cutbear-cli materials\n\
            cutbear-cli protocols\n\
@@ -685,6 +800,9 @@ fn print_help() {
            --tcp <host:port>           send to a network plotter\n\
            --serial <port>             send to a serial port\n\
            --cups <queue>              send through a local CUPS raw queue\n\
+         \n\
+         capture records the encoded stream with its profile, dialect, tool and\n\
+         serial settings; replay sends those exact bytes without re-encoding.\n\
          \n\
          calibrate writes the ruler, nested-square, and cross test pattern as\n\
          HP-GL; measure the cut and store the correction with the machine.\n\

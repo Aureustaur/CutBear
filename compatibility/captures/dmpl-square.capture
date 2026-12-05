@@ -1,0 +1,18 @@
+# CutBear recorded cutter session.
+# Synthetic corpus stream for the ten-to-twenty millimetre square. Replace it
+# with a real DMPL capture after hardware acceptance.
+version = 1
+profile = corpus-dmpl
+name = Corpus DMPL square
+protocol = dmpl
+force_gf = 80
+speed_mm_s = 100
+passes = 1
+baud_rate = 9600
+parity = none
+stop_bits = 1
+flow_control = rts_cts
+write_timeout_ms = 2000
+bytes = 67
+---
+;:HAL0EC1P0,U394,394,D787,394,D787,787,D394,787,D394,394,P0,U0,0,Z 

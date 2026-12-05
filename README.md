@@ -158,6 +158,13 @@ cargo run -p cutbear-cli -- send artwork.svg --cups cutter-raw
 # Send through a serial port
 cargo run -p cutbear-cli -- send artwork.dxf --serial /dev/ttyUSB0
 
+# Record the exact stream with its profile, dialect, and serial settings
+cargo run -p cutbear-cli -- capture artwork.svg session.capture
+
+# Replay the recorded bytes unchanged, or write them to a file
+cargo run -p cutbear-cli -- replay session.capture --tcp 192.168.1.50:9100
+cargo run -p cutbear-cli -- replay session.capture --write replayed.plt
+
 # List material starting points and supported protocols
 cargo run -p cutbear-cli -- materials
 cargo run -p cutbear-cli -- protocols
@@ -167,6 +174,11 @@ Encode and send accept `--material`, `--passes`, `--offset`, `--overcut`,
 `--weed-box`, `--weed-margin`, `--weed-split-horizontal`,
 `--weed-split-vertical`, and `--no-order`. The CLI refuses to write or send a
 job that has blocking preflight errors.
+
+`capture` records the encoded stream with the profile, dialect, force and
+speed, passes, and serial settings; `replay` sends those bytes unchanged, so a
+recorded session can be replayed or diffed without hardware. The corpus in
+`compatibility/captures` is checked against every encoder in the test suite.
 
 Material presets are starting points, not certified recipes. Test a scrap
 corner before a production run, especially for reflective film and HTV. GP-GL
@@ -231,6 +243,10 @@ Implemented in this repository:
 - Serial sending in the app uses the active machine's declared command
   dialect: HP-GL / CAMM-GL, GP-GL, or DMPL. Export writes the same dialect,
   and the CLI's `--protocol` overrides it for a one-off job.
+- Recorded cutter sessions. `capture` writes the exact stream with its
+  profile, dialect, tool and serial settings, and `replay` sends it unchanged.
+  The `compatibility/captures` corpus is replayed byte-for-byte and compared
+  with each encoder in tests; a real capture still needs a physical cutter.
 - Fail-closed sending. Every job starts with a pen-up, cancellation and
   transport failures make a best-effort `PU;` plus flush, and dropping a
   running job lifts the blade before the worker exits.

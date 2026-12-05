@@ -15,3 +15,16 @@ engine.
 Run `sha256sum -c SHA256SUMS` in this directory before changing a fixture.
 When a fixture changes, update both repositories in the same release cycle and
 update the compatibility matrix.
+
+## Recorded Cutter Sessions
+
+`captures/` holds text captures of encoded cutter streams. A capture records
+the profile, command dialect, force and speed, passes, serial settings, byte
+count, and the exact stream; control bytes are escaped so GP-GL's ETX survives.
+The three current files are synthetic corpus streams for the ten-to-twenty
+millimetre square, not real-machine recordings.
+
+The test suite replays every capture byte-for-byte and checks the synthetic
+streams against the HP-GL, GP-GL, and DMPL encoders. Replace them with real
+captures only after the same stream has been cut on the machine and verified;
+physical acceptance remains hardware-gated.
