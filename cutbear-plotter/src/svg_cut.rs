@@ -419,9 +419,18 @@ fn collect_svg_group(group: &usvg::Group, out: &mut SvgCutGeometry, clips: &[Cli
 #[derive(Clone, Debug, PartialEq)]
 struct ClipRegion {
     contours: Vec<Vec<Point>>,
+    /// Whether the region is one convex contour, which the half-plane clipper
+    /// can apply without the Boolean's arrangement cost.
+    convex: bool,
 }
 
 impl ClipRegion {
+    /// The single convex contour, when the region is one convex shape such as
+    /// an artboard rectangle or a rounded frame.
+    fn convex_outline(&self) -> Option<&[Point]> {
+        self.convex.then(|| self.contours[0].as_slice())
+    }
+
     fn inside(&self, point: Point) -> bool {
         self.contours
             .iter()
@@ -491,7 +500,37 @@ fn supported_clip_region(clip: &usvg::ClipPath) -> Option<ClipRegion> {
     if contours.is_empty() || points > MAX_CLIP_POINTS {
         return None;
     }
-    Some(ClipRegion { contours })
+    let convex = if contours.len() == 1 {
+        if signed_area(&contours[0]) < 0.0 {
+            contours[0].reverse();
+        }
+        is_convex(&contours[0])
+    } else {
+        false
+    };
+    Some(ClipRegion { contours, convex })
+}
+
+fn signed_area(points: &[Point]) -> f32 {
+    let mut area = 0.0;
+    for (index, current) in points.iter().enumerate() {
+        let next = points[(index + 1) % points.len()];
+        area += current.x * next.y - next.x * current.y;
+    }
+    area * 0.5
+}
+
+fn is_convex(points: &[Point]) -> bool {
+    let length = points.len();
+    for index in 0..length {
+        let a = points[index];
+        let b = points[(index + 1) % length];
+        let c = points[(index + 2) % length];
+        if cross(a, b, c) < -1.0e-4 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Collects every closed contour of a clip path, with the clip's own transform
@@ -533,11 +572,13 @@ fn cross(a: Point, b: Point, c: Point) -> f32 {
 /// Trims one path onto every clip region in turn, which is their intersection.
 ///
 /// A path that already lies inside a region keeps its Bezier curves. A path a
-/// region cuts is intersected as closed contours — the workspace Boolean,
-/// which works on polylines — because a cut follows straight segments anyway;
-/// open strokes are split at the region's edges instead. Returns `None` when a
-/// region cannot be intersected, so the caller reports it and cuts the
-/// untrimmed geometry rather than a guess.
+/// convex region cuts is trimmed with the half-plane clipper, which stays
+/// linear in the point count and cannot refuse; a concave or multi-contour
+/// region is intersected as closed contours through the workspace Boolean,
+/// because a cut follows straight segments anyway. Open strokes are split at
+/// the region's edges instead. Returns `None` when a region cannot be
+/// intersected, so the caller reports it and cuts the untrimmed geometry
+/// rather than a guess.
 fn clip_vector_path(path: &VectorPath, clips: &[ClipRegion]) -> Option<VectorPath> {
     let mut polylines = flatten_path(path, Affine2D::IDENTITY, CLIP_TOLERANCE);
     let mut trimmed = false;
@@ -560,11 +601,23 @@ fn clip_vector_path(path: &VectorPath, clips: &[ClipRegion]) -> Option<VectorPat
             }
         }
         if !closed.is_empty() {
-            let intersected = boolean(BooleanOp::Intersect, &closed, &clip.polylines());
-            if !intersected.warnings.is_empty() {
-                return None;
-            }
-            closed = intersected.polylines;
+            closed = match clip.convex_outline() {
+                Some(outline) => closed
+                    .iter()
+                    .map(|polyline| Polyline {
+                        points: clip_convex(&polyline.points, outline),
+                        closed: true,
+                    })
+                    .filter(|polyline| polyline.points.len() >= 3)
+                    .collect(),
+                None => {
+                    let intersected = boolean(BooleanOp::Intersect, &closed, &clip.polylines());
+                    if !intersected.warnings.is_empty() {
+                        return None;
+                    }
+                    intersected.polylines
+                }
+            };
         }
         polylines = closed.into_iter().chain(clip_open(&open, clip)).collect();
         if polylines.is_empty() {
@@ -592,6 +645,48 @@ fn polylines_to_vector_path(polylines: Vec<Polyline>) -> VectorPath {
             })
             .collect(),
     }
+}
+
+/// Sutherland-Hodgman: keeps the part of a filled contour inside a convex
+/// region, closing it along the region's edges. Every edge is tested against
+/// each region edge once, so the cost is linear in both point counts.
+fn clip_convex(contour: &[Point], region: &[Point]) -> Vec<Point> {
+    let mut output = contour.to_vec();
+    for index in 0..region.len() {
+        output = clip_half_plane(&output, region[index], region[(index + 1) % region.len()]);
+        if output.is_empty() {
+            break;
+        }
+    }
+    output
+}
+
+fn clip_half_plane(input: &[Point], from: Point, to: Point) -> Vec<Point> {
+    let side = |point: Point| -> f32 {
+        (to.x - from.x) * (point.y - from.y) - (to.y - from.y) * (point.x - from.x)
+    };
+    let mut output = Vec::with_capacity(input.len() + 2);
+    for (index, current) in input.iter().enumerate() {
+        let previous = input[(index + input.len() - 1) % input.len()];
+        let current_side = side(*current);
+        let previous_side = side(previous);
+        if (current_side >= 0.0) != (previous_side >= 0.0) {
+            let span = previous_side - current_side;
+            let t = if span.abs() > f32::EPSILON {
+                previous_side / span
+            } else {
+                0.0
+            };
+            output.push(Point::new(
+                previous.x + (current.x - previous.x) * t,
+                previous.y + (current.y - previous.y) * t,
+            ));
+        }
+        if current_side >= 0.0 {
+            output.push(*current);
+        }
+    }
+    output
 }
 
 /// Keeps the stretches of open polylines that lie inside the region, which is
@@ -1079,6 +1174,40 @@ mod tests {
                 .any(|point| point.handle_out != point.pos),
             "an enclosing clip keeps the Bezier handles"
         );
+    }
+
+    #[test]
+    fn a_complex_path_crossing_its_artboard_clip_is_still_clipped() {
+        // A traced bitmap flattens to one long contour like this: thousands of
+        // points, much of the drawing outside the artboard.
+        let mut path = String::from("M");
+        for index in 0..2_000 {
+            let angle = index as f32 * std::f32::consts::TAU / 2_000.0;
+            let radius = 90.0 + 25.0 * (7.0 * angle).sin();
+            let x = 50.0 + radius * angle.cos();
+            let y = 50.0 + radius * angle.sin();
+            if index > 0 {
+                path.push(' ');
+            }
+            path.push_str(&format!("{x:.3} {y:.3}"));
+            if index + 1 < 2_000 {
+                path.push_str(" L");
+            }
+        }
+        path.push_str(" Z");
+        let svg = clipped_svg(
+            &format!(r##"<path d="{path}" fill="#000" clip-path="url(#c)"/>"##),
+            r##"<rect x="0" y="0" width="60" height="100"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the clipped path imports");
+
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+        let (min_x, min_y, max_x, max_y) = overall_bounds(&geometry.path);
+        assert!(min_x >= -0.01, "{min_x}");
+        assert!(min_y >= -0.01, "{min_y}");
+        assert!(max_x <= 60.01, "{max_x}");
+        assert!(max_y <= 100.01, "{max_y}");
     }
 
     #[test]

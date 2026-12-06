@@ -105,8 +105,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shape, and a hole all work: contours are combined by the nonzero winding
   rule, so the artboard rectangle most exports wrap around their artwork, a
   shaped frame, and a letter counter each cut correctly. A path that lies
-  wholly inside the clip keeps its Bezier curves; a path the clip cuts is
-  intersected as closed contours through the workspace Boolean, so it becomes
+  wholly inside the clip keeps its Bezier curves. A path a single convex clip
+  cuts is trimmed with the half-plane clipper, which stays linear in the point
+  count, so a traced bitmap with thousands of points crossing the artboard
+  imports as fast as the unclipped file. A concave or multi-contour clip is
+  intersected as closed contours through the workspace Boolean, so the cut is
   flattened but correctly topologised, and an open stroke centreline is split
   at the clip's edges. Nested groups inherit their parent's clip and the
   clip's own transform is applied. A nested clip, more than 1,024 clip
