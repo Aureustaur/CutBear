@@ -1475,6 +1475,9 @@ impl CutBearApp {
                 );
             }
             CutBearAction::ShowEssentials => {}
+            CutBearAction::OpenSettings => {
+                self.settings_open = true;
+            }
         }
     }
 
@@ -1946,7 +1949,6 @@ impl eframe::App for CutBearApp {
         let design_id = format!("cutbear_design{}", self.panel_epoch);
         let cutter_id = format!("cutbear_panel{}", self.panel_epoch);
         let design_scroll = format!("cutbear_design_scroll{}", self.panel_epoch);
-        let cutter_scroll = format!("cutbear_standalone_scroll{}", self.panel_epoch);
 
         if self.doc.is_some() {
             egui::Panel::left(design_id)
@@ -1978,14 +1980,11 @@ impl eframe::App for CutBearApp {
                     .min_size(CUTTER_PANEL_MIN_WIDTH)
                     .resizable(true)
                     .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt(cutter_scroll)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if let Some(doc) = doc {
-                                    action = show_cutbear_panel(ui, doc, doc_sequence, cut);
-                                }
-                            });
+                        // The panel owns its scrolling: the frame and the footer
+                        // stay put and only the stage body scrolls.
+                        if let Some(doc) = doc {
+                            action = show_cutbear_panel(ui, doc, doc_sequence, cut);
+                        }
                     });
             }
             self.handle_action(action);
@@ -3331,6 +3330,59 @@ mod tests {
             overflow.is_empty(),
             "cutter panel does not fit {CUTTER_PANEL_MIN_WIDTH} points: {overflow:#?}"
         );
+    }
+
+    /// The frame and the footer are the two parts that must never scroll away:
+    /// however short the panel, the send button and its note stay on screen and
+    /// only the stage body between them scrolls.
+    #[test]
+    fn the_footer_stays_on_screen_in_a_short_panel() {
+        let doc = probe_doc();
+        let mut cut = CutBearState::default();
+        cut.host_is_imagebear = false;
+        let note = "Hardware output is unverified until tested on the selected cutter.";
+        for height in [420.0_f32, 560.0, 900.0] {
+            let ctx = egui::Context::default();
+            ctx.all_styles_mut(apply_text_styles);
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(CUTTER_PANEL_MIN_WIDTH, height),
+            );
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            });
+            let mut root = egui::Ui::new(
+                ctx.clone(),
+                egui::Id::unique("footer probe"),
+                egui::UiBuilder::new().max_rect(rect),
+            );
+            egui::Panel::left(format!("footer probe {height}"))
+                .default_size(CUTTER_PANEL_MIN_WIDTH)
+                .min_size(CUTTER_PANEL_MIN_WIDTH)
+                .resizable(false)
+                .show(&mut root, |ui| {
+                    show_cutbear_panel(ui, &doc, 1, &mut cut);
+                });
+            let mut output = ctx.end_pass();
+            let note_rect = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == note => {
+                        Some(clipped.shape.visual_bounding_rect())
+                    }
+                    _ => None,
+                });
+            output.textures_delta.clear();
+            let note_rect =
+                note_rect.unwrap_or_else(|| panic!("the footer drew no note at {height}"));
+            assert!(
+                note_rect.max.y <= height + 0.5,
+                "the footer ran past the bottom of a {height} panel: y {:.1}",
+                note_rect.max.y
+            );
+        }
     }
 
     #[test]

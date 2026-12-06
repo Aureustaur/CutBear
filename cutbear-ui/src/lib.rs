@@ -111,10 +111,34 @@ impl CutJobPreset {
     }
 }
 
+/// Which of the three stages the cutter panel is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelStage {
+    /// Machine, material, artwork and layout: everything a job needs.
+    Setup,
+    /// The job summary, its preflight, and where it is sent. Arrives next.
+    Send,
+    /// What the machine is doing now, and the wait between batched sheets.
+    Cut,
+}
+
+impl PanelStage {
+    /// The name shown in the stepper.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Setup => "Set up",
+            Self::Send => "Send",
+            Self::Cut => "Cut",
+        }
+    }
+}
+
 /// One command produced by the CutBear panel.
 pub enum CutBearAction {
     /// Nothing was requested.
     None,
+    /// Open the app's Settings window.
+    OpenSettings,
     /// Open the cutter port and start sending this job.
     Send {
         /// Native serial port path.
@@ -1070,6 +1094,16 @@ impl CutBearState {
     /// Whether a cut is currently being sent.
     pub fn is_running(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// The stage the panel shows. A running job is the Cut stage; the Send
+    /// stage arrives next, so an idle panel is Set up until then.
+    pub fn stage(&self) -> PanelStage {
+        if self.is_running() {
+            PanelStage::Cut
+        } else {
+            PanelStage::Setup
+        }
     }
 
     /// Applies a material preset's starting force, speed, blade, pass, and
@@ -2435,279 +2469,657 @@ pub fn show_cutbear_panel(
     state.ensure_preview(doc);
     let mut action = CutBearAction::None;
 
-    egui::ScrollArea::vertical()
-        .id_salt("cutbear_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("CutBear").heading().color(text(ui)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if state.host_is_imagebear && ui.small_button("Essentials").clicked() {
-                        action = CutBearAction::ShowEssentials;
-                    }
-                });
-            });
+    // The footer is laid out first, in a bottom-up pass, so however long the
+    // stage body is the send button stays on screen.
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+        show_panel_footer(ui, doc, state, &mut action);
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            show_panel_frame(ui, state, &mut action);
+            ui.add_space(4.0);
+            let height = ui.available_height();
+            egui::ScrollArea::vertical()
+                .id_salt("cutbear_stage_scroll")
+                .max_height(height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| show_stage_body(ui, doc, state, &mut action));
+        });
+    });
+
+    action
+}
+
+/// The stage body. The Send and Cut stages get their own bodies in the next
+/// slices; until then both show the Set up controls, so nothing a job needs is
+/// out of reach.
+fn show_stage_body(
+    ui: &mut egui::Ui,
+    doc: &CanvasDoc,
+    state: &mut CutBearState,
+    action: &mut CutBearAction,
+) {
+    match state.stage() {
+        PanelStage::Setup | PanelStage::Send | PanelStage::Cut => {
+            show_setup_stage(ui, doc, state, action);
+        }
+    }
+}
+
+/// The frame above every stage: the machine and its port, the cutter's own
+/// status, where the job is in the set-up → send → cut flow, and what the
+/// machine is doing right now.
+fn show_panel_frame(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearAction) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("CutBear").heading().color(text(ui)));
+        if state.host_is_imagebear && ui.small_button("Essentials").clicked() {
+            *action = CutBearAction::ShowEssentials;
+        }
+    });
+    show_machine_chip(ui, state, action);
+    show_status_pill(ui, state, action);
+    show_stepper(ui, state.stage());
+    show_cut_strip(ui, state);
+}
+
+/// The machine and the port in one place. It is a button because choosing
+/// either lives in Settings, not in the stage.
+fn show_machine_chip(ui: &mut egui::Ui, state: &CutBearState, action: &mut CutBearAction) {
+    let port = state.effective_port();
+    let port_label = port
+        .as_ref()
+        .map(|port| port.display().to_string())
+        .unwrap_or_else(|| "no port".to_string());
+    let mut text = RichText::new(format!("{} · {}", state.machine_name(), port_label));
+    if port.is_none() {
+        text = text.color(Color32::from_rgb(225, 160, 80));
+    }
+    if ui
+        .button(text)
+        .on_hover_text("The machine and port this panel sends to. Click to open Settings.")
+        .clicked()
+    {
+        *action = CutBearAction::OpenSettings;
+    }
+}
+
+/// The cutter's own condition, with the query that refreshes it.
+fn show_status_pill(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearAction) {
+    let profile = state.profile();
+    ui.horizontal_wrapped(|ui| {
+        if profile.status_query.is_none() {
             ui.label(
-                RichText::new(state.machine_name())
+                RichText::new("Cutter status: no supported status query for this machine")
                     .small()
                     .color(muted(ui)),
             );
-            let profile = state.profile();
-            ui.horizontal_wrapped(|ui| {
-                if profile.status_query.is_none() {
-                    ui.label(
-                        RichText::new(
-                            "Cutter status: no supported status query for this machine",
-                        )
-                        .small()
-                        .color(muted(ui)),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(state.cutter_status.label())
-                            .small()
-                            .color(state.cutter_status.color(ui)),
-                    );
-                    let port = state.effective_port();
-                    let can_query = port.is_some()
-                        && state.batch.is_none()
-                        && !state.is_running()
-                        && !matches!(state.cutter_status, CutterStatusReading::Querying);
-                    if ui
-                        .add_enabled(can_query, egui::Button::new("Query status"))
-                        .on_hover_text(
-                            "Ask the cutter for its buffer and error status; this does not start a cut",
-                        )
-                        .clicked()
-                        && let Some(port) = port
-                    {
-                        state.cutter_status = CutterStatusReading::Querying;
-                        action = CutBearAction::QueryStatus { port, profile };
-                    }
-                }
-            });
-            // One place for what the cutter is doing: progress and status while
-            // a job runs, and the outcome once it stops. The Job section below
-            // holds the details without repeating either.
-            let show_status =
-                state.is_running() || state.status.is_finished() || state.status.is_error();
-            if show_status {
-                ui.add_space(4.0);
-            }
-            if state.is_running()
-                && let Some(progress) = state.progress
+        } else {
+            ui.label(
+                RichText::new(state.cutter_status.label())
+                    .small()
+                    .color(state.cutter_status.color(ui)),
+            );
+            let port = state.effective_port();
+            let can_query = port.is_some()
+                && state.batch.is_none()
+                && !state.is_running()
+                && !matches!(state.cutter_status, CutterStatusReading::Querying);
+            if ui
+                .add_enabled(can_query, egui::Button::new("Query status"))
+                .on_hover_text(
+                    "Ask the cutter for its buffer and error status; this does not start a cut",
+                )
+                .clicked()
+                && let Some(port) = port
             {
-                ui.label(
-                    RichText::new(format!("Cutting on {}", state.machine_name()))
-                        .strong()
-                        .color(accent(ui)),
-                );
-                ui.add(
-                    egui::ProgressBar::new(progress.path_fraction()).text(format!(
-                        "{} / {} paths",
-                        progress.completed_paths, progress.total_paths
-                    )),
-                );
-                if let Some(plan) = state.preview.as_ref() {
-                    let left = plan.estimated_seconds().max(0.0) * (1.0 - progress.path_fraction());
-                    ui.label(
-                        RichText::new(format!("About {left:.0} s left at this speed"))
-                            .small()
-                            .color(muted(ui)),
-                    );
-                }
+                state.cutter_status = CutterStatusReading::Querying;
+                *action = CutBearAction::QueryStatus { port, profile };
             }
-            if show_status {
-                let status_color = if state.status.is_error() {
-                    Color32::from_rgb(225, 120, 120)
-                } else if state.status.is_finished() {
-                    Color32::from_rgb(130, 205, 135)
-                } else {
-                    muted(ui)
-                };
-                ui.label(
-                    RichText::new(state.status.label())
-                        .small()
-                        .color(status_color),
-                );
-                ui.add_space(4.0);
-            }
+        }
+    });
+}
 
-            // The sections that are set once and then left alone stay folded,
-            // so the panel opens on the controls a job actually changes.
-            let mut setup_changed = false;
-            egui::CollapsingHeader::new(RichText::new("Cutter Setup").strong().color(text(ui)))
-                .id_salt("cutbear_setup_section")
-                .default_open(false)
-                .show(ui, |ui| setup_changed = show_setup(ui, state));
-            if setup_changed {
-                state.preview_dirty = true;
+/// Where the work is: Set up, Send, Cut. The current stage is the accent; the
+/// later ones say what is coming when hovered.
+fn show_stepper(ui: &mut egui::Ui, stage: PanelStage) {
+    ui.horizontal_wrapped(|ui| {
+        for (index, step) in [PanelStage::Setup, PanelStage::Send, PanelStage::Cut]
+            .into_iter()
+            .enumerate()
+        {
+            if index > 0 {
+                ui.label(RichText::new("·").small().color(muted(ui)));
             }
-            ui.add_space(4.0);
-
-            section(ui, "Production");
-            if show_production(ui, state) {
-                state.preview_dirty = true;
-            }
-            ui.add_space(4.0);
-
-            let mut print_changed = false;
-            egui::CollapsingHeader::new(RichText::new("Print & Cut").strong().color(text(ui)))
-                .id_salt("cutbear_print_section")
-                .default_open(false)
-                .show(ui, |ui| print_changed = show_print_cut(ui, state));
-            if print_changed {
-                state.preview_dirty = true;
-            }
-            ui.add_space(4.0);
-
-            let mut saved_changed = false;
-            egui::CollapsingHeader::new(RichText::new("Saved Jobs").strong().color(text(ui)))
-                .id_salt("cutbear_saved_section")
-                .default_open(false)
-                .show(ui, |ui| saved_changed = show_saved_jobs(ui, state));
-            if saved_changed {
-                state.preview_dirty = true;
-            }
-            ui.add_space(4.0);
-
-            section(ui, "Cut Source");
-            if show_source(ui, doc, state) {
-                state.preview_dirty = true;
-            }
-            if state.host_is_imagebear {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Click select").clicked() {
-                        action = CutBearAction::SelectArtwork;
+            let current = step == stage;
+            let text = RichText::new(format!("{}. {}", index + 1, step.label())).small();
+            let text = if current {
+                text.strong().color(accent(ui))
+            } else {
+                text.color(muted(ui))
+            };
+            let label = ui.add(egui::Label::new(text).sense(Sense::hover()));
+            if !current {
+                label.on_hover_text(match step {
+                    PanelStage::Setup => "Machine, material, artwork and layout",
+                    PanelStage::Send => {
+                        "Next slice: review the job, its preflight, and where it is sent"
                     }
-                    if ui.button("Select area").clicked() {
-                        action = CutBearAction::SelectArea;
-                    }
-                    if !doc.selection.is_empty() && ui.small_button("Clear selection").clicked() {
-                        action = CutBearAction::ClearSelection;
+                    PanelStage::Cut => {
+                        "Next slice: progress, pause and cancel while the machine runs"
                     }
                 });
-                ui.label(
-                    RichText::new(
-                        "Click artwork to select it; Shift-click adds and Ctrl-click subtracts. Select area drags a rectangle. Move or Free Transform can position and size the artwork.",
-                    )
-                    .small()
-                    .color(muted(ui)),
-                );
-                ui.label(
-                    RichText::new(
-                        "Turn off Contiguous in the options bar to select every matching piece of artwork in one click.",
-                    )
-                    .small()
-                    .color(muted(ui)),
-                );
-            } else {
-                ui.label(
-                    RichText::new(
-                        "Standalone CutBear cuts the visible vector layers. To limit a cut to selected artwork, select it in ImageBear and use File > Open in CutBear.",
-                    )
-                    .small()
-                    .color(muted(ui)),
-                );
             }
-            if state.host_is_imagebear {
-                ui.label(
-                    RichText::new(
-                        "Orange lines on the canvas are the cutter path; when tiling, they show the full artwork and the sheet preview shows the selected cut.",
-                    )
-                        .small()
-                        .color(muted(ui)),
-                );
-                ui.label(
-                    RichText::new(
-                        "Selected artwork is cut across all visible layers by default; clear the selection to cut the whole source.",
-                    )
-                    .small()
-                    .color(muted(ui)),
-                );
-            } else {
-                ui.label(
-                    RichText::new(
-                        "The large preview shows the cutter path on the vinyl sheet; tiled jobs preview one sheet at a time.",
-                    )
-                    .small()
-                    .color(muted(ui)),
-                );
-            }
-            match state.source {
-                CutSourceMode::SelectedArtwork => {
-                    if !doc.selection.is_empty() {
-                        ui.add_space(4.0);
-                        section(ui, "Selected Artwork");
-                        show_selection_source(ui, doc);
-                    } else if doc.active_layer().is_some_and(layer_is_traceable) {
-                        ui.add_space(4.0);
-                        section(ui, "Artwork Trace");
-                        if show_raster_trace(ui, doc, state) {
-                            state.preview_dirty = true;
-                        }
-                    } else {
-                        ui.add_space(4.0);
-                        section(ui, "Cut Layers");
-                        if show_layers(ui, doc, state) {
-                            state.preview_dirty = true;
-                        }
-                        ui.add_space(4.0);
-                        section(ui, "Colors");
-                        show_colors(ui, doc, state, &mut action);
-                    }
-                }
-                CutSourceMode::VectorLayers => {
-                    ui.add_space(4.0);
-                    section(ui, "Cut Layers");
-                    if show_layers(ui, doc, state) {
-                        state.preview_dirty = true;
-                    }
-                    ui.add_space(4.0);
-                    section(ui, "Colors");
-                    show_colors(ui, doc, state, &mut action);
-                }
-                CutSourceMode::RasterTrace => {
-                    ui.add_space(4.0);
-                    section(ui, "Artwork Trace");
-                    if show_raster_trace(ui, doc, state) {
-                        state.preview_dirty = true;
-                    }
-                }
-                CutSourceMode::Selection => {
-                    ui.add_space(4.0);
-                    section(ui, "Selection");
-                    show_selection_source(ui, doc);
-                }
-            }
-            ui.add_space(4.0);
+        }
+    });
+}
 
-            section(ui, "Placement");
-            if show_placement(ui, doc, state) {
+/// What the cutter is doing right now, and how the last job ended. This is the
+/// only place either is shown.
+fn show_cut_strip(ui: &mut egui::Ui, state: &CutBearState) {
+    let show_status = state.is_running() || state.status.is_finished() || state.status.is_error();
+    if show_status {
+        ui.add_space(4.0);
+    }
+    if state.is_running()
+        && let Some(progress) = state.progress
+    {
+        ui.label(
+            RichText::new(format!("Cutting on {}", state.machine_name()))
+                .strong()
+                .color(accent(ui)),
+        );
+        ui.add(
+            egui::ProgressBar::new(progress.path_fraction()).text(format!(
+                "{} / {} paths",
+                progress.completed_paths, progress.total_paths
+            )),
+        );
+        if let Some(plan) = state.preview.as_ref() {
+            let left = plan.estimated_seconds().max(0.0) * (1.0 - progress.path_fraction());
+            ui.label(
+                RichText::new(format!("About {left:.0} s left at this speed"))
+                    .small()
+                    .color(muted(ui)),
+            );
+        }
+    }
+    if show_status {
+        let status_color = if state.status.is_error() {
+            Color32::from_rgb(225, 120, 120)
+        } else if state.status.is_finished() {
+            Color32::from_rgb(130, 205, 135)
+        } else {
+            muted(ui)
+        };
+        ui.label(
+            RichText::new(state.status.label())
+                .small()
+                .color(status_color),
+        );
+        ui.add_space(4.0);
+    }
+}
+
+/// Whether the job as it stands can be sent: a port, something selected, no
+/// batch in flight, and a preflight without errors.
+fn job_can_send(state: &CutBearState) -> bool {
+    state.batch.is_none()
+        && !state.is_running()
+        && state.effective_port().is_some()
+        && state.selected_job().is_some()
+        && !state
+            .preflight
+            .as_ref()
+            .is_some_and(PreflightReport::has_errors)
+}
+
+/// Whether the job can be written to a `.capture` file, which needs no port.
+fn job_can_capture(state: &CutBearState) -> bool {
+    state.batch.is_none()
+        && !state.is_running()
+        && state.selected_job().is_some()
+        && !state
+            .preflight
+            .as_ref()
+            .is_some_and(PreflightReport::has_errors)
+}
+
+/// Starts a colour batch if the panel offers one.
+fn start_colour_batch(doc: &CanvasDoc, state: &mut CutBearState) -> Option<CutBearAction> {
+    let port = state.effective_port()?;
+    match state.start_color_batch(doc) {
+        Ok(Some(job)) => Some(CutBearAction::Resume {
+            port,
+            profile: state.profile(),
+            job,
+            completed_paths: 0,
+        }),
+        Ok(None) => None,
+        Err(error) => {
+            state.preview_error = Some(error.to_string());
+            None
+        }
+    }
+}
+
+/// Starts the score-then-cut flow if the artwork has both roles.
+fn start_score_cut(doc: &CanvasDoc, state: &mut CutBearState) -> Option<CutBearAction> {
+    let port = state.effective_port()?;
+    match state.start_flow_batch(doc) {
+        Ok(Some(job)) => Some(CutBearAction::Resume {
+            port,
+            profile: state.profile(),
+            job,
+            completed_paths: 0,
+        }),
+        Ok(None) => None,
+        Err(error) => {
+            state.preview_error = Some(error.to_string());
+            None
+        }
+    }
+}
+
+/// Writes the same stream Send would use to a capture file.
+fn capture_stream(doc: &CanvasDoc, state: &mut CutBearState) -> Option<CutBearAction> {
+    state.refresh_preview(doc);
+    if state.tiling.is_some() {
+        let job = state.selected_job().cloned()?;
+        return Some(CutBearAction::Capture {
+            profile: state.profile(),
+            jobs: vec![job],
+            score: None,
+        });
+    }
+    let layout = state.layout;
+    match state.build_flow_for_layout(doc, layout) {
+        Ok(flow) => {
+            let score = flow.score.as_ref().map(|plan| plan.job.settings);
+            let jobs = flow.jobs();
+            (!jobs.is_empty()).then(|| CutBearAction::Capture {
+                profile: state.profile(),
+                jobs,
+                score,
+            })
+        }
+        Err(error) => {
+            state.preview_error = Some(error.to_string());
+            None
+        }
+    }
+}
+
+/// The one place a job is started, paused or cancelled, and where everything
+/// infrequent lives: one primary button and one More… menu.
+fn show_panel_footer(
+    ui: &mut egui::Ui,
+    doc: &CanvasDoc,
+    state: &mut CutBearState,
+    action: &mut CutBearAction,
+) {
+    ui.separator();
+    let port = state.effective_port();
+    let has_port = port.is_some();
+    let can_send = job_can_send(state);
+    let can_capture = job_can_capture(state);
+    let running = state.is_running();
+    let send_path = state.send_path(doc);
+    let send_label = state.send_label(doc);
+    let color_count = color_groups(doc, &state.layer_roles).len();
+    let can_queue_tools = state.has_score_geometry(doc)
+        && state.has_through_geometry(doc)
+        && state.tiling.is_none()
+        && state.batch.is_none()
+        && !running
+        && has_port;
+
+    ui.horizontal_wrapped(|ui| {
+        if running {
+            if ui
+                .button("Cancel")
+                .on_hover_text(format!(
+                    "Stop after the current path ({})",
+                    CutBearShortcut::Cancel.label()
+                ))
+                .clicked()
+            {
+                *action = if state.is_batch_sheet_running() {
+                    CutBearAction::CancelBatch
+                } else {
+                    CutBearAction::Cancel
+                };
+            }
+            let pause_label = if state.is_paused() { "Resume" } else { "Pause" };
+            if ui
+                .button(pause_label)
+                .on_hover_text(format!(
+                    "Hold the job between paths ({}); the cutter finishes what it has buffered",
+                    CutBearShortcut::Pause.label()
+                ))
+                .clicked()
+            {
+                *action = if state.is_paused() {
+                    CutBearAction::ContinueJob
+                } else {
+                    CutBearAction::Pause
+                };
+            }
+        } else {
+            if ui
+                .add_enabled(can_send, egui::Button::new(send_label))
+                .on_hover_text(format!("Start this job ({})", CutBearShortcut::Send.label()))
+                .clicked()
+                && let Some(request) = send_request(state, doc, port.clone(), send_path)
+            {
+                *action = request;
+            }
+            ui.menu_button("More…", |ui| {
+                if ui
+                    .add_enabled(can_capture, egui::Button::new("Save Capture..."))
+                    .on_hover_text(
+                        "Save the exact stream this Send would use as a .capture file; no cutter is opened",
+                    )
+                    .clicked()
+                {
+                    if let Some(request) = capture_stream(doc, state) {
+                        *action = request;
+                    }
+                    ui.close();
+                }
+                if color_count > 1
+                    && ui
+                        .add_enabled(
+                            !running && state.batch.is_none() && has_port,
+                            egui::Button::new(format!("Cut all {color_count} colours")),
+                        )
+                        .on_hover_text(
+                            "Send one job per colour in colour order, waiting after each so you can swap vinyl",
+                        )
+                        .clicked()
+                {
+                    if let Some(request) = start_colour_batch(doc, state) {
+                        *action = request;
+                    }
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(can_queue_tools, egui::Button::new("Queue score + cut..."))
+                    .on_hover_text(
+                        "Send the score, wait while the blade or tool is changed, then cut the outline from the same origin",
+                    )
+                    .clicked()
+                {
+                    if let Some(request) = start_score_cut(doc, state) {
+                        *action = request;
+                    }
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        !running && has_port,
+                        egui::Button::new("Cut a test square"),
+                    )
+                    .on_hover_text(format!(
+                        "Cut a {} square to check force, blade depth, and alignment",
+                        format_dimension(10.0, state.units)
+                    ))
+                    .clicked()
+                    && let Some(port) = state.effective_port()
+                {
+                    *action = CutBearAction::Send {
+                        port,
+                        profile: state.profile(),
+                        job: test_job(state.settings),
+                    };
+                    ui.close();
+                }
+                if state.host_is_imagebear
+                    && ui
+                        .button("Open in CutBear")
+                        .on_hover_text(
+                            "Save a handoff copy of this project and open it in the standalone CutBear app",
+                        )
+                        .clicked()
+                {
+                    *action = CutBearAction::OpenInCutBear;
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .small_button("Refresh preview")
+                    .on_hover_text(format!(
+                        "Recompute the cut preview ({})",
+                        CutBearShortcut::RefreshPreview.label()
+                    ))
+                    .clicked()
+                {
+                    state.preview_dirty = true;
+                    state.ensure_preview(doc);
+                }
+            });
+        }
+        if let Some(shortcut) = take_shortcut(ui) {
+            match shortcut {
+                CutBearShortcut::Send if can_send => {
+                    if let Some(request) =
+                        send_request(state, doc, port.clone(), state.send_path(doc))
+                    {
+                        *action = request;
+                    }
+                }
+                CutBearShortcut::Pause if running => {
+                    *action = if state.is_paused() {
+                        CutBearAction::ContinueJob
+                    } else {
+                        CutBearAction::Pause
+                    };
+                }
+                CutBearShortcut::Cancel if running => {
+                    *action = if state.is_batch_sheet_running() {
+                        CutBearAction::CancelBatch
+                    } else {
+                        CutBearAction::Cancel
+                    };
+                }
+                CutBearShortcut::RefreshPreview => {
+                    state.preview_dirty = true;
+                    state.ensure_preview(doc);
+                }
+                _ => {}
+            }
+        }
+    });
+    if !has_port {
+        ui.label(
+            RichText::new("Select a port or enter a manual device path to send.")
+                .small()
+                .color(muted(ui)),
+        );
+    }
+    ui.label(
+        RichText::new("Hardware output is unverified until tested on the selected cutter.")
+            .small()
+            .color(muted(ui)),
+    );
+}
+
+/// The Set up stage: everything a job needs before it is sent.
+fn show_setup_stage(
+    ui: &mut egui::Ui,
+    doc: &CanvasDoc,
+    state: &mut CutBearState,
+    action: &mut CutBearAction,
+) {
+    // The sections that are set once and then left alone stay folded,
+    // so the panel opens on the controls a job actually changes.
+    let mut setup_changed = false;
+    egui::CollapsingHeader::new(RichText::new("Cutter Setup").strong().color(text(ui)))
+        .id_salt("cutbear_setup_section")
+        .default_open(false)
+        .show(ui, |ui| setup_changed = show_setup(ui, state));
+    if setup_changed {
+        state.preview_dirty = true;
+    }
+    ui.add_space(4.0);
+
+    section(ui, "Production");
+    if show_production(ui, state) {
+        state.preview_dirty = true;
+    }
+    ui.add_space(4.0);
+
+    let mut print_changed = false;
+    egui::CollapsingHeader::new(RichText::new("Print & Cut").strong().color(text(ui)))
+        .id_salt("cutbear_print_section")
+        .default_open(false)
+        .show(ui, |ui| print_changed = show_print_cut(ui, state));
+    if print_changed {
+        state.preview_dirty = true;
+    }
+    ui.add_space(4.0);
+
+    let mut saved_changed = false;
+    egui::CollapsingHeader::new(RichText::new("Saved Jobs").strong().color(text(ui)))
+        .id_salt("cutbear_saved_section")
+        .default_open(false)
+        .show(ui, |ui| saved_changed = show_saved_jobs(ui, state));
+    if saved_changed {
+        state.preview_dirty = true;
+    }
+    ui.add_space(4.0);
+
+    section(ui, "Cut Source");
+    if show_source(ui, doc, state) {
+        state.preview_dirty = true;
+    }
+    if state.host_is_imagebear {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Click select").clicked() {
+                *action = CutBearAction::SelectArtwork;
+            }
+            if ui.button("Select area").clicked() {
+                *action = CutBearAction::SelectArea;
+            }
+            if !doc.selection.is_empty() && ui.small_button("Clear selection").clicked() {
+                *action = CutBearAction::ClearSelection;
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Click artwork to select it; Shift-click adds and Ctrl-click subtracts. Select area drags a rectangle. Move or Free Transform can position and size the artwork.",
+            )
+            .small()
+            .color(muted(ui)),
+        );
+        ui.label(
+            RichText::new(
+                "Turn off Contiguous in the options bar to select every matching piece of artwork in one click.",
+            )
+            .small()
+            .color(muted(ui)),
+        );
+    } else {
+        ui.label(
+            RichText::new(
+                "Standalone CutBear cuts the visible vector layers. To limit a cut to selected artwork, select it in ImageBear and use File > Open in CutBear.",
+            )
+            .small()
+            .color(muted(ui)),
+        );
+    }
+    if state.host_is_imagebear {
+        ui.label(
+            RichText::new(
+                "Orange lines on the canvas are the cutter path; when tiling, they show the full artwork and the sheet preview shows the selected cut.",
+            )
+                .small()
+                .color(muted(ui)),
+        );
+        ui.label(
+            RichText::new(
+                "Selected artwork is cut across all visible layers by default; clear the selection to cut the whole source.",
+            )
+            .small()
+            .color(muted(ui)),
+        );
+    } else {
+        ui.label(
+            RichText::new(
+                "The large preview shows the cutter path on the vinyl sheet; tiled jobs preview one sheet at a time.",
+            )
+            .small()
+            .color(muted(ui)),
+        );
+    }
+    match state.source {
+        CutSourceMode::SelectedArtwork => {
+            if !doc.selection.is_empty() {
+                ui.add_space(4.0);
+                section(ui, "Selected Artwork");
+                show_selection_source(ui, doc);
+            } else if doc.active_layer().is_some_and(layer_is_traceable) {
+                ui.add_space(4.0);
+                section(ui, "Artwork Trace");
+                if show_raster_trace(ui, doc, state) {
+                    state.preview_dirty = true;
+                }
+            } else {
+                ui.add_space(4.0);
+                section(ui, "Cut Layers");
+                if show_layers(ui, doc, state) {
+                    state.preview_dirty = true;
+                }
+                ui.add_space(4.0);
+                section(ui, "Colors");
+                show_colors(ui, doc, state, action);
+            }
+        }
+        CutSourceMode::VectorLayers => {
+            ui.add_space(4.0);
+            section(ui, "Cut Layers");
+            if show_layers(ui, doc, state) {
                 state.preview_dirty = true;
             }
             ui.add_space(4.0);
-
-            state.ensure_preview(doc);
-            section(ui, "Vinyl Layout");
-            show_media_layout(ui, state);
+            section(ui, "Colors");
+            show_colors(ui, doc, state, action);
+        }
+        CutSourceMode::RasterTrace => {
             ui.add_space(4.0);
-
-            state.ensure_preflight();
-            show_preflight(ui, state);
+            section(ui, "Artwork Trace");
+            if show_raster_trace(ui, doc, state) {
+                state.preview_dirty = true;
+            }
+        }
+        CutSourceMode::Selection => {
             ui.add_space(4.0);
+            section(ui, "Selection");
+            show_selection_source(ui, doc);
+        }
+    }
+    ui.add_space(4.0);
 
-            section(ui, "Job");
-            show_job(ui, doc, state, &mut action);
-            ui.add_space(4.0);
+    section(ui, "Placement");
+    if show_placement(ui, doc, state) {
+        state.preview_dirty = true;
+    }
+    ui.add_space(4.0);
 
-            egui::CollapsingHeader::new(RichText::new("About").strong().color(text(ui)))
-                .id_salt("cutbear_about_section")
-                .default_open(false)
-                .show(ui, |ui| show_about(ui, state));
-        });
+    state.ensure_preview(doc);
+    section(ui, "Vinyl Layout");
+    show_media_layout(ui, state);
+    ui.add_space(4.0);
 
-    action
+    state.ensure_preflight();
+    show_preflight(ui, state);
+    ui.add_space(4.0);
+
+    section(ui, "Job");
+    show_job(ui, doc, state, action);
+    ui.add_space(4.0);
+
+    egui::CollapsingHeader::new(RichText::new("About").strong().color(text(ui)))
+        .id_salt("cutbear_about_section")
+        .default_open(false)
+        .show(ui, |ui| show_about(ui, state));
 }
 
 /// Version and provenance, so anyone can quote the running build in a bug
@@ -5116,240 +5528,6 @@ fn show_job(
         ui.add_space(4.0);
         show_batch(ui, state, action);
     }
-
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        let port = state.effective_port();
-        let can_send = state.batch.is_none()
-            && !state.is_running()
-            && port.is_some()
-            && state.selected_job().is_some()
-            && !state
-                .preflight
-                .as_ref()
-                .is_some_and(PreflightReport::has_errors);
-        let can_capture = state.batch.is_none()
-            && !state.is_running()
-            && state.selected_job().is_some()
-            && !state
-                .preflight
-                .as_ref()
-                .is_some_and(PreflightReport::has_errors);
-        let has_score = state.has_score_geometry(doc);
-        let has_through = state.has_through_geometry(doc);
-        let send_path = state.send_path(doc);
-        let send_label = state.send_label(doc);
-        if state.host_is_imagebear
-            && ui
-                .button("Open in CutBear")
-                .on_hover_text(
-                    "Save a handoff copy of this project and open it in the standalone CutBear app",
-                )
-                .clicked()
-        {
-            *action = CutBearAction::OpenInCutBear;
-        }
-        let can_queue_tools = has_score
-            && has_through
-            && state.tiling.is_none()
-            && state.batch.is_none()
-            && !state.is_running()
-            && port.is_some();
-        if ui
-            .add_enabled(can_queue_tools, egui::Button::new("Queue score + cut..."))
-            .on_hover_text(
-                "Send the score, wait while the blade or tool is changed, then cut the outline from the same origin",
-            )
-            .clicked()
-            && let Some(port) = port.clone()
-        {
-            match state.start_flow_batch(doc) {
-                Ok(Some(job)) => {
-                    *action = CutBearAction::Resume {
-                        port,
-                        profile: state.profile(),
-                        job,
-                        completed_paths: 0,
-                    };
-                }
-                Ok(None) => {}
-                Err(error) => state.preview_error = Some(error.to_string()),
-            }
-        }
-        if ui
-            .add_enabled(can_send, egui::Button::new(send_label))
-            .on_hover_text(format!("Start this job ({})", CutBearShortcut::Send.label()))
-            .clicked()
-            && let Some(request) = send_request(state, doc, port.clone(), send_path)
-        {
-            *action = request;
-        }
-        let color_count = color_groups(doc, &state.layer_roles).len();
-        if color_count > 1 {
-            let can_cut_colours = state.tiling.is_none()
-                && state.batch.is_none()
-                && !state.is_running()
-                && port.is_some();
-            if ui
-                .add_enabled(
-                    can_cut_colours,
-                    egui::Button::new(format!("Cut all {color_count} colours")),
-                )
-                .on_hover_text(
-                    "Send one job per colour in colour order, waiting after each so you can swap vinyl",
-                )
-                .clicked()
-                && let Some(port) = port.clone()
-            {
-                match state.start_color_batch(doc) {
-                    Ok(Some(job)) => {
-                        *action = CutBearAction::Resume {
-                            port,
-                            profile: state.profile(),
-                            job,
-                            completed_paths: 0,
-                        };
-                    }
-                    Ok(None) => {}
-                    Err(error) => state.preview_error = Some(error.to_string()),
-                }
-            }
-        }
-        if ui
-            .add_enabled(can_capture, egui::Button::new("Save Capture..."))
-            .on_hover_text(
-                "Save the exact stream this Send would use as a .capture file; no cutter is opened",
-            )
-            .clicked()
-        {
-            state.refresh_preview(doc);
-            if state.tiling.is_some() {
-                if let Some(job) = state.selected_job().cloned() {
-                    *action = CutBearAction::Capture {
-                        profile: state.profile(),
-                        jobs: vec![job],
-                        score: None,
-                    };
-                }
-            } else {
-                let layout = state.layout;
-                match state.build_flow_for_layout(doc, layout) {
-                    Ok(flow) => {
-                        let score = flow.score.as_ref().map(|plan| plan.job.settings);
-                        let jobs = flow.jobs();
-                        if !jobs.is_empty() {
-                            *action = CutBearAction::Capture {
-                                profile: state.profile(),
-                                jobs,
-                                score,
-                            };
-                        }
-                    }
-                    Err(error) => state.preview_error = Some(error.to_string()),
-                }
-            }
-        }
-        if ui
-            .add_enabled(
-                !state.is_running() && state.effective_port().is_some(),
-                egui::Button::new("Test Cut"),
-            )
-            .on_hover_text(format!(
-                "Cut a {} square to check force, blade depth, and alignment",
-                format_dimension(10.0, state.units)
-            ))
-            .clicked()
-            && let Some(port) = state.effective_port()
-        {
-            *action = CutBearAction::Send {
-                port,
-                profile: state.profile(),
-                job: test_job(state.settings),
-            };
-        }
-        if ui
-            .add_enabled(state.is_running(), egui::Button::new("Cancel"))
-            .on_hover_text(format!(
-                "Stop after the current path ({})",
-                CutBearShortcut::Cancel.label()
-            ))
-            .clicked()
-        {
-            *action = if state.is_batch_sheet_running() {
-                CutBearAction::CancelBatch
-            } else {
-                CutBearAction::Cancel
-            };
-        }
-        let pause_label = if state.is_paused() { "Resume" } else { "Pause" };
-        if ui
-            .add_enabled(state.is_running(), egui::Button::new(pause_label))
-            .on_hover_text(format!(
-                "Hold the job between paths ({}); the cutter finishes what it has buffered",
-                CutBearShortcut::Pause.label()
-            ))
-            .clicked()
-        {
-            *action = if state.is_paused() {
-                CutBearAction::ContinueJob
-            } else {
-                CutBearAction::Pause
-            };
-        }
-        if ui
-            .small_button("Refresh preview")
-            .on_hover_text(format!(
-                "Recompute the cut preview ({})",
-                CutBearShortcut::RefreshPreview.label()
-            ))
-            .clicked()
-        {
-            state.preview_dirty = true;
-            state.ensure_preview(doc);
-        }
-        if let Some(shortcut) = take_shortcut(ui) {
-            match shortcut {
-                CutBearShortcut::Send if can_send => {
-                    if let Some(request) =
-                        send_request(state, doc, port.clone(), state.send_path(doc))
-                    {
-                        *action = request;
-                    }
-                }
-                CutBearShortcut::Pause if state.is_running() => {
-                    *action = if state.is_paused() {
-                        CutBearAction::ContinueJob
-                    } else {
-                        CutBearAction::Pause
-                    };
-                }
-                CutBearShortcut::Cancel if state.is_running() => {
-                    *action = if state.is_batch_sheet_running() {
-                        CutBearAction::CancelBatch
-                    } else {
-                        CutBearAction::Cancel
-                    };
-                }
-                CutBearShortcut::RefreshPreview => {
-                    state.preview_dirty = true;
-                    state.ensure_preview(doc);
-                }
-                _ => {}
-            }
-        }
-    });
-    if state.effective_port().is_none() {
-        ui.label(
-            RichText::new("Select a port or enter a manual device path to send.")
-                .small()
-                .color(muted(ui)),
-        );
-    }
-    ui.label(
-        RichText::new("Hardware output is unverified until tested on the selected cutter.")
-            .small()
-            .color(muted(ui)),
-    );
 }
 
 fn show_ledger(ui: &mut egui::Ui, state: &CutBearState) {
@@ -7103,6 +7281,130 @@ mod tests {
         );
         assert!((width - 100.0).abs() < 0.05);
         assert!((length - 50.0).abs() < f32::EPSILON);
+    }
+    #[test]
+    fn a_fresh_panel_starts_on_the_set_up_stage() {
+        let state = CutBearState::default();
+        assert!(!state.is_running());
+        assert_eq!(state.stage(), PanelStage::Setup);
+        assert_eq!(
+            [PanelStage::Setup, PanelStage::Send, PanelStage::Cut].map(PanelStage::label),
+            ["Set up", "Send", "Cut"]
+        );
+    }
+
+    #[test]
+    fn sending_needs_a_port_and_a_job_and_a_clean_preflight() {
+        let mut state = tiled_state();
+        assert!(
+            state.selected_job().is_some(),
+            "the probe should offer a sheet to send"
+        );
+        assert!(!job_can_send(&state), "there is no port yet");
+        assert!(
+            job_can_capture(&state),
+            "a capture needs geometry but no port"
+        );
+
+        state.selected_port = Some(PathBuf::from("/dev/ttyUSB0"));
+        assert!(job_can_send(&state));
+
+        let mut report = PreflightReport {
+            path_count: 1,
+            point_count: 2,
+            open_paths: 1,
+            closed_paths: 0,
+            cut_length_mm: 10.0,
+            speed_mm_s: 100,
+            passes: 1,
+            bounds: None,
+            units: CutUnits::Millimeters,
+            issues: Vec::new(),
+        };
+        state.preflight = Some(report.clone());
+        assert!(
+            job_can_send(&state),
+            "a report without errors should not block"
+        );
+
+        report.issues.push(cutbear_core::preflight::PreflightIssue {
+            code: cutbear_core::preflight::IssueCode::EmptyJob,
+            path: None,
+            severity: cutbear_core::preflight::Severity::Error,
+            message: "the job has no paths".to_string(),
+        });
+        state.preflight = Some(report);
+        assert!(
+            !job_can_send(&state),
+            "a preflight error should block a send"
+        );
+        assert!(
+            !job_can_capture(&state),
+            "a capture of a job that cannot be cut is not offered"
+        );
+    }
+
+    /// The frame is the part of the panel always on screen, so its own text
+    /// must fit the narrowest panel and never sit on top of itself: the machine
+    /// chip, the status pill and the stepper all compete for one row.
+    #[test]
+    fn the_panel_frame_fits_and_never_stacks_its_text() {
+        fn drawn_text(width: f32) -> Vec<(egui::Rect, String)> {
+            let ctx = egui::Context::default();
+            let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 900.0));
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            });
+            let mut root = egui::Ui::new(
+                ctx.clone(),
+                egui::Id::unique("frame probe"),
+                egui::UiBuilder::new().max_rect(rect),
+            );
+            let mut state = CutBearState::default();
+            let mut action = CutBearAction::None;
+            show_panel_frame(&mut root, &mut state, &mut action);
+            let mut output = ctx.end_pass();
+            let text = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(shape) => Some((
+                        clipped.shape.visual_bounding_rect(),
+                        shape.galley.text().to_string(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            output.textures_delta.clear();
+            text
+        }
+
+        for width in [250.0_f32, 330.0] {
+            let drawn = drawn_text(width);
+            assert!(
+                drawn.len() >= 6,
+                "the frame drew {} pieces of text at {width}, so this measured nothing",
+                drawn.len()
+            );
+            for (drawn, label) in &drawn {
+                assert!(
+                    drawn.max.x <= width + 0.5,
+                    "{label:?} runs past {width}: x {:.1}..{:.1}",
+                    drawn.min.x,
+                    drawn.max.x
+                );
+            }
+            for (index, (left, left_label)) in drawn.iter().enumerate() {
+                for (right, right_label) in drawn.iter().skip(index + 1) {
+                    let overlap = left.intersect(*right);
+                    assert!(
+                        overlap.width() <= 0.5 || overlap.height() <= 0.5,
+                        "{left_label:?} and {right_label:?} overlap at {width}"
+                    );
+                }
+            }
+        }
     }
 }
 
