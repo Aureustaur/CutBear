@@ -2486,12 +2486,17 @@ pub fn show_cutbear_panel(
                     }
                 }
             });
-            // What the cutter is doing right now, at the top where an operator
-            // watching the machine looks first.
+            // One place for what the cutter is doing: progress and status while
+            // a job runs, and the outcome once it stops. The Job section below
+            // holds the details without repeating either.
+            let show_status =
+                state.is_running() || state.status.is_finished() || state.status.is_error();
+            if show_status {
+                ui.add_space(4.0);
+            }
             if state.is_running()
                 && let Some(progress) = state.progress
             {
-                ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!("Cutting on {}", state.machine_name()))
                         .strong()
@@ -2511,7 +2516,20 @@ pub fn show_cutbear_panel(
                             .color(muted(ui)),
                     );
                 }
-                ui.label(RichText::new(state.status.label()).small().color(muted(ui)));
+            }
+            if show_status {
+                let status_color = if state.status.is_error() {
+                    Color32::from_rgb(225, 120, 120)
+                } else if state.status.is_finished() {
+                    Color32::from_rgb(130, 205, 135)
+                } else {
+                    muted(ui)
+                };
+                ui.label(
+                    RichText::new(state.status.label())
+                        .small()
+                        .color(status_color),
+                );
                 ui.add_space(4.0);
             }
 
@@ -5091,30 +5109,6 @@ fn show_job(
     }
 
     show_simulation(ui, state);
-
-    if state.is_running()
-        && let Some(progress) = state.progress
-    {
-        ui.add(
-            egui::ProgressBar::new(progress.path_fraction()).text(format!(
-                "{} / {} paths",
-                progress.completed_paths, progress.total_paths
-            )),
-        );
-    }
-
-    let status_color = if state.status.is_error() {
-        Color32::from_rgb(225, 120, 120)
-    } else if state.status.is_finished() {
-        Color32::from_rgb(130, 205, 135)
-    } else {
-        muted(ui)
-    };
-    ui.label(
-        RichText::new(state.status.label())
-            .small()
-            .color(status_color),
-    );
 
     show_ledger(ui, state);
 

@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directory as they change, so the next launch opens the same way.
 - While a job is running the cutter panel leads with what the machine is doing:
   the machine name, a progress bar of paths sent, the estimated time left at
-  the job's speed, and the current status.
+  the job's speed, and the current status, with the outcome staying there once
+  the job stops. The Job section keeps the job details and no longer repeats
+  the progress bar or the status line.
 
 ### Changed
 
