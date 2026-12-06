@@ -5,6 +5,7 @@ mod autosave;
 mod design_tools;
 mod print_endpoint;
 mod queue_store;
+mod recent;
 mod spool_watch;
 
 use std::ffi::OsStr;

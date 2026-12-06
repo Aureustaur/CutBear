@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   layered documents (PSD, RPSD), which open as projects of their own.
   A loaded image then offers the same trace-or-keep-raster choice as Add
   Artwork, tracing the layer already in the project instead of placing a copy.
+- A **Recent files** list on the welcome screen. The six files last opened or
+  saved are remembered in `recent-files.txt` beside the autosaves in the
+  per-user state directory, newest first, without repeats, and each one opens
+  with a click so a project can be picked up again without the file dialog.
+  An entry whose file is no longer on disk is left out instead of opening
+  nothing, the full path is the hover text, and a failed write only adds a note
+  to the status line.
 - An About section at the bottom of the CutBear panel. It names the running
   version, the git commit the build came from (marked `-dirty` when tracked
   files were edited), the build time in UTC, the license, whether the panel is

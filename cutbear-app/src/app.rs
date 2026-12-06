@@ -117,6 +117,7 @@ pub struct CutBearApp {
     queue: QueueStore,
     spool: SpoolWatcher,
     print: PrintEndpoint,
+    recent: crate::recent::RecentFiles,
     connect: Option<Receiver<ConnectEvent>>,
 }
 
@@ -135,6 +136,15 @@ enum ConnectEvent {
         message: String,
         query: bool,
     },
+}
+
+/// What the welcome screen asked for this frame.
+#[derive(Default)]
+struct WelcomeRequest {
+    open: bool,
+    new: bool,
+    image: bool,
+    recent: Option<PathBuf>,
 }
 
 /// What the top bar asked for this frame.
@@ -237,6 +247,7 @@ impl CutBearApp {
             queue: QueueStore::system(),
             spool,
             print,
+            recent: crate::recent::RecentFiles::system(),
             connect: None,
         };
         if let Some(error) = app.spool.take_error() {
@@ -861,7 +872,7 @@ impl CutBearApp {
                     .begin_saved(self.doc.as_mut().expect("opened document"));
                 self.cut.reset_for_document();
                 self.cut.host_is_imagebear = false;
-                self.status = Some(if import_warnings.is_empty() {
+                let mut status = if import_warnings.is_empty() {
                     format!("Opened {}", path.display())
                 } else {
                     format!(
@@ -870,7 +881,11 @@ impl CutBearApp {
                         import_warnings.len(),
                         import_warnings.join("; ")
                     )
-                });
+                };
+                if let Err(error) = self.recent.record(path) {
+                    status = format!("{status}; {error}");
+                }
+                self.status = Some(status);
                 true
             }
             Err(error) => {
@@ -1296,7 +1311,11 @@ impl CutBearApp {
         save_rpsd_file(doc, path)?;
         self.autosave.begin_saved(doc);
         self.doc_path = Some(path.to_path_buf());
-        self.status = Some(format!("Saved {}", path.display()));
+        let mut status = format!("Saved {}", path.display());
+        if let Err(error) = self.recent.record(path) {
+            status = format!("{status}; {error}");
+        }
+        self.status = Some(status);
         Ok(())
     }
 
@@ -1501,10 +1520,8 @@ impl CutBearApp {
         }
     }
 
-    fn show_welcome(&mut self, ui: &mut egui::Ui) -> (bool, bool, bool) {
-        let mut open_requested = false;
-        let mut new_requested = false;
-        let mut image_requested = false;
+    fn show_welcome(&mut self, ui: &mut egui::Ui) -> WelcomeRequest {
+        let mut request = WelcomeRequest::default();
         // Scrolls only when the window is shorter than the welcome content,
         // which now carries the About details as well.
         egui::ScrollArea::vertical()
@@ -1527,7 +1544,7 @@ impl CutBearApp {
                 )
                 .clicked()
             {
-                new_requested = true;
+                request.new = true;
             }
             ui.add_space(8.0);
             if ui
@@ -1537,7 +1554,7 @@ impl CutBearApp {
                 )
                 .clicked()
             {
-                open_requested = true;
+                request.open = true;
             }
             ui.add_space(8.0);
             if ui
@@ -1550,7 +1567,30 @@ impl CutBearApp {
                 )
                 .clicked()
             {
-                image_requested = true;
+                request.image = true;
+            }
+            let recent: Vec<PathBuf> = self.recent.existing().cloned().collect();
+            if !recent.is_empty() {
+                ui.add_space(16.0);
+                ui.label(RichText::new("Recent files").size(15.0).strong());
+                ui.add_space(4.0);
+                for path in recent {
+                    let name = path
+                        .file_name()
+                        .and_then(|value| value.to_str())
+                        .unwrap_or("Untitled");
+                    if ui
+                        .add_sized(
+                            [230.0, 26.0],
+                            egui::Button::new(RichText::new(name).size(13.0)),
+                        )
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                    {
+                        request.recent = Some(path);
+                    }
+                    ui.add_space(4.0);
+                }
             }
             ui.add_space(12.0);
             ui.label(
@@ -1606,7 +1646,7 @@ impl CutBearApp {
             ui.add_space(18.0);
         });
             });
-        (open_requested, new_requested, image_requested)
+        request
     }
 }
 
@@ -1753,27 +1793,28 @@ impl eframe::App for CutBearApp {
             self.handle_action(action);
         }
 
-        let mut welcome_open = false;
-        let mut welcome_new = false;
-        let mut welcome_image = false;
+        let mut welcome = WelcomeRequest::default();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(CANVAS_BG))
             .show(ui, |ui| {
                 if let Some(doc) = self.doc.as_ref() {
                     paint_document(ui, doc, &self.cut);
                 } else {
-                    (welcome_open, welcome_new, welcome_image) = self.show_welcome(ui);
+                    welcome = self.show_welcome(ui);
                 }
             });
-        if welcome_open {
+        if welcome.open {
             self.open_project_dialog();
         }
-        if welcome_new {
+        if welcome.new {
             self.new_project.open = true;
             self.new_project.error = None;
         }
-        if welcome_image {
+        if welcome.image {
             self.load_image_dialog();
+        }
+        if let Some(path) = welcome.recent {
+            self.open_path(&path);
         }
         self.show_new_project_dialog(&ctx);
         self.show_raster_import_dialog(&ctx);
@@ -2770,6 +2811,7 @@ mod tests {
             queue: QueueStore::new(PathBuf::new()),
             spool: SpoolWatcher::new(None),
             print: PrintEndpoint::disabled(),
+            recent: crate::recent::RecentFiles::disabled(),
             connect: None,
         }
     }
@@ -2808,6 +2850,28 @@ mod tests {
             (actual - expected).abs() < 1.0e-3,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn opening_a_file_remembers_it_on_the_welcome_screen() {
+        let artwork = TempArtwork::svg(
+            "recent-open",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="40" height="30"/></svg>"#,
+        );
+        let root = std::env::temp_dir().join(format!("cutbear-recent-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut app = app_for_new_project("Recent", 4.0, 4.0, CutUnits::Inches);
+        app.recent = crate::recent::RecentFiles::at(root.clone());
+
+        assert!(app.open_path(&artwork.path));
+
+        let remembered = app.recent.files();
+        assert_eq!(remembered.len(), 1);
+        assert!(
+            remembered[0].ends_with("artwork.svg"),
+            "the opened file leads the list: {remembered:?}"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
