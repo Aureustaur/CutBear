@@ -131,6 +131,16 @@ impl PanelStage {
             Self::Cut => "Cut",
         }
     }
+
+    /// How far along the flow the stage is, so the stepper can tell an earlier
+    /// stage (clickable) from a later one (not there yet).
+    const fn order(self) -> u8 {
+        match self {
+            Self::Setup => 0,
+            Self::Send => 1,
+            Self::Cut => 2,
+        }
+    }
 }
 
 /// One command produced by the CutBear panel.
@@ -571,6 +581,8 @@ pub struct CutBearState {
     /// Whether this panel is hosted inside ImageBear and can offer the
     /// Essentials workspace and the standalone CutBear handoff.
     pub host_is_imagebear: bool,
+    /// Whether the panel is showing the Send stage's review of the job.
+    reviewing_send: bool,
     /// Named layouts saved for repeat cuts.
     saved_jobs: Vec<CutJobPreset>,
     /// Name typed for the next saved job.
@@ -685,6 +697,7 @@ impl Default for CutBearState {
             preflight: None,
             preflight_sheet: 0,
             host_is_imagebear: true,
+            reviewing_send: false,
             saved_jobs: Vec::new(),
             job_name: String::new(),
             selected_saved_job: None,
@@ -1096,14 +1109,26 @@ impl CutBearState {
         self.job.is_some()
     }
 
-    /// The stage the panel shows. A running job is the Cut stage; the Send
-    /// stage arrives next, so an idle panel is Set up until then.
+    /// The stage the panel shows: a running job is the Cut stage, a job under
+    /// review is Send, and everything else is Set up.
     pub fn stage(&self) -> PanelStage {
         if self.is_running() {
             PanelStage::Cut
+        } else if self.reviewing_send {
+            PanelStage::Send
         } else {
             PanelStage::Setup
         }
+    }
+
+    /// Shows the Send stage so the job can be looked over before it is sent.
+    pub fn review_send(&mut self) {
+        self.reviewing_send = true;
+    }
+
+    /// Returns to the Set up stage without sending anything.
+    pub fn close_review(&mut self) {
+        self.reviewing_send = false;
     }
 
     /// Applies a material preset's starting force, speed, blade, pass, and
@@ -2488,9 +2513,8 @@ pub fn show_cutbear_panel(
     action
 }
 
-/// The stage body. The Send and Cut stages get their own bodies in the next
-/// slices; until then both show the Set up controls, so nothing a job needs is
-/// out of reach.
+/// The stage body. The Cut stage's own body comes next; until then a running
+/// job keeps the Send summary, which is still what is being cut.
 fn show_stage_body(
     ui: &mut egui::Ui,
     doc: &CanvasDoc,
@@ -2498,9 +2522,8 @@ fn show_stage_body(
     action: &mut CutBearAction,
 ) {
     match state.stage() {
-        PanelStage::Setup | PanelStage::Send | PanelStage::Cut => {
-            show_setup_stage(ui, doc, state, action);
-        }
+        PanelStage::Setup => show_setup_stage(ui, doc, state, action),
+        PanelStage::Send | PanelStage::Cut => show_send_stage(ui, doc, state, action),
     }
 }
 
@@ -2516,7 +2539,7 @@ fn show_panel_frame(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut Cu
     });
     show_machine_chip(ui, state, action);
     show_status_pill(ui, state, action);
-    show_stepper(ui, state.stage());
+    show_stepper(ui, state);
     show_cut_strip(ui, state);
 }
 
@@ -2577,9 +2600,11 @@ fn show_status_pill(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut Cu
     });
 }
 
-/// Where the work is: Set up, Send, Cut. The current stage is the accent; the
-/// later ones say what is coming when hovered.
-fn show_stepper(ui: &mut egui::Ui, stage: PanelStage) {
+/// Where the work is: Set up, Send, Cut. The current stage is the accent, an
+/// earlier stage is a way back, and a later one says what is coming.
+fn show_stepper(ui: &mut egui::Ui, state: &mut CutBearState) {
+    let current = state.stage();
+    let running = state.is_running();
     ui.horizontal_wrapped(|ui| {
         for (index, step) in [PanelStage::Setup, PanelStage::Send, PanelStage::Cut]
             .into_iter()
@@ -2588,25 +2613,33 @@ fn show_stepper(ui: &mut egui::Ui, stage: PanelStage) {
             if index > 0 {
                 ui.label(RichText::new("·").small().color(muted(ui)));
             }
-            let current = step == stage;
-            let text = RichText::new(format!("{}. {}", index + 1, step.label())).small();
-            let text = if current {
-                text.strong().color(accent(ui))
-            } else {
-                text.color(muted(ui))
-            };
-            let label = ui.add(egui::Label::new(text).sense(Sense::hover()));
-            if !current {
-                label.on_hover_text(match step {
-                    PanelStage::Setup => "Machine, material, artwork and layout",
-                    PanelStage::Send => {
-                        "Next slice: review the job, its preflight, and where it is sent"
+            let step_text = RichText::new(format!("{}. {}", index + 1, step.label())).small();
+            if step == current {
+                ui.label(step_text.strong().color(accent(ui)));
+                continue;
+            }
+            if step.order() < current.order() && !running {
+                if ui
+                    .add(egui::Button::new(step_text.color(text(ui))).frame(false))
+                    .on_hover_text("Go back to this stage without sending anything")
+                    .clicked()
+                {
+                    match step {
+                        PanelStage::Setup => state.close_review(),
+                        PanelStage::Send => state.review_send(),
+                        PanelStage::Cut => {}
                     }
+                }
+                continue;
+            }
+            ui.add(egui::Label::new(step_text.color(muted(ui))).sense(Sense::hover()))
+                .on_hover_text(match step {
+                    PanelStage::Setup => "Machine, material, artwork and layout",
+                    PanelStage::Send => "Review the job, its preflight, and where it is sent",
                     PanelStage::Cut => {
                         "Next slice: progress, pause and cancel while the machine runs"
                     }
                 });
-            }
         }
     });
 }
@@ -2770,6 +2803,22 @@ fn show_panel_footer(
         && state.batch.is_none()
         && !running
         && has_port;
+    let problem_count = state.preflight.as_ref().map_or(0, |report| {
+        report
+            .issues
+            .iter()
+            .filter(|issue| issue.severity == Severity::Error)
+            .count()
+    });
+    let review_label = if problem_count > 0 {
+        format!(
+            "Fix {problem_count} problem{}",
+            if problem_count == 1 { "" } else { "s" }
+        )
+    } else {
+        "Review and send".to_string()
+    };
+    let review_ready = state.selected_job().is_some() || problem_count > 0;
 
     ui.horizontal_wrapped(|ui| {
         if running {
@@ -2803,13 +2852,41 @@ fn show_panel_footer(
                 };
             }
         } else {
-            if ui
-                .add_enabled(can_send, egui::Button::new(send_label))
-                .on_hover_text(format!("Start this job ({})", CutBearShortcut::Send.label()))
-                .clicked()
-                && let Some(request) = send_request(state, doc, port.clone(), send_path)
-            {
-                *action = request;
+            match state.stage() {
+                PanelStage::Setup => {
+                    if ui
+                        .add_enabled(review_ready, egui::Button::new(review_label))
+                        .on_hover_text(
+                            "Look over the job summary, its preflight and where it goes before anything moves",
+                        )
+                        .clicked()
+                    {
+                        state.review_send();
+                    }
+                }
+                PanelStage::Send | PanelStage::Cut => {
+                    if ui
+                        .add_enabled(can_send, egui::Button::new(send_label))
+                        .on_hover_text(format!(
+                            "Start this job ({})",
+                            CutBearShortcut::Send.label()
+                        ))
+                        .clicked()
+                        && let Some(request) = send_request(state, doc, port.clone(), send_path)
+                    {
+                        *action = request;
+                        // A started job is the Cut stage's business; coming back
+                        // afterwards should land on Set up.
+                        state.close_review();
+                    }
+                    if ui
+                        .button("Back")
+                        .on_hover_text("Return to the controls without sending anything")
+                        .clicked()
+                    {
+                        state.close_review();
+                    }
+                }
             }
             ui.menu_button("More…", |ui| {
                 if ui
@@ -2898,11 +2975,17 @@ fn show_panel_footer(
         }
         if let Some(shortcut) = take_shortcut(ui) {
             match shortcut {
-                CutBearShortcut::Send if can_send => {
-                    if let Some(request) =
-                        send_request(state, doc, port.clone(), state.send_path(doc))
+                CutBearShortcut::Send => {
+                    if state.stage() == PanelStage::Setup {
+                        // Two chords, unchanged: this one moves to Send and the
+                        // next one sends from there.
+                        state.review_send();
+                    } else if can_send
+                        && let Some(request) =
+                            send_request(state, doc, port.clone(), state.send_path(doc))
                     {
                         *action = request;
+                        state.close_review();
                     }
                 }
                 CutBearShortcut::Pause if running => {
@@ -3108,18 +3191,114 @@ fn show_setup_stage(
     show_media_layout(ui, state);
     ui.add_space(4.0);
 
-    state.ensure_preflight();
-    show_preflight(ui, state);
-    ui.add_space(4.0);
-
-    section(ui, "Job");
-    show_job(ui, doc, state, action);
+    // The job summary and its preflight belong to the Send stage now. Recent
+    // jobs stay here until the Cut stage's history takes them.
+    show_ledger(ui, state);
     ui.add_space(4.0);
 
     egui::CollapsingHeader::new(RichText::new("About").strong().color(text(ui)))
         .id_salt("cutbear_about_section")
         .default_open(false)
         .show(ui, |ui| show_about(ui, state));
+}
+
+/// The Send stage: what is about to be sent, what the checks found, and where
+/// it goes. Nothing here changes the job — the machine and port are chosen in
+/// Settings — so this screen only reads.
+fn show_send_stage(
+    ui: &mut egui::Ui,
+    doc: &CanvasDoc,
+    state: &mut CutBearState,
+    action: &mut CutBearAction,
+) {
+    state.ensure_preview(doc);
+    state.ensure_preflight();
+
+    section(ui, "Summary");
+    show_job(ui, doc, state);
+
+    if state.tiling.is_some() || state.batch.is_some() {
+        ui.add_space(4.0);
+        show_batch(ui, state, action);
+    }
+    ui.add_space(4.0);
+
+    show_preflight(ui, state);
+    ui.add_space(4.0);
+
+    show_destination(ui, state, action);
+}
+
+/// Where the job goes: the machine, the port, and the settings that will reach
+/// the cutter. Changing any of it is Settings' job, so these rows only read.
+fn show_destination(ui: &mut egui::Ui, state: &CutBearState, action: &mut CutBearAction) {
+    section(ui, "Destination");
+    let port = state.effective_port();
+    let profile = state.profile();
+    let mut settings = state.settings;
+    settings.normalize_speed(profile.max_speed_mm_s);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Machine").small().color(muted(ui)));
+        ui.label(RichText::new(state.machine_name()).small().color(text(ui)));
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Port").small().color(muted(ui)));
+        match &port {
+            Some(port) => {
+                ui.label(
+                    RichText::new(port.display().to_string())
+                        .small()
+                        .color(text(ui)),
+                );
+            }
+            None => {
+                ui.label(
+                    RichText::new("no port selected")
+                        .small()
+                        .color(Color32::from_rgb(225, 120, 120)),
+                );
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Sends").small().color(muted(ui)));
+        ui.label(
+            RichText::new(format!(
+                "{} at {} gf, {} pass(es)",
+                state.units.format_speed(f32::from(settings.speed_mm_s)),
+                settings.force_gf,
+                state.production.passes
+            ))
+            .small()
+            .color(text(ui)),
+        );
+    });
+    ui.label(
+        RichText::new(format!(
+            "Speed is sent in whole centimetres per second; the value snaps to {}.",
+            format_dimension(10.0, state.units)
+        ))
+        .small()
+        .color(muted(ui)),
+    );
+    if port.is_none() {
+        ui.label(
+            RichText::new("Choose a port before sending.")
+                .small()
+                .color(Color32::from_rgb(225, 160, 80)),
+        );
+    }
+    if ui
+        .button(if port.is_none() {
+            "Choose a port"
+        } else {
+            "Change machine or port"
+        })
+        .on_hover_text("The machine and port are chosen in Settings")
+        .clicked()
+    {
+        *action = CutBearAction::OpenSettings;
+    }
 }
 
 /// Version and provenance, so anyone can quote the running build in a bug
@@ -5388,12 +5567,7 @@ fn send_request(
     }
 }
 
-fn show_job(
-    ui: &mut egui::Ui,
-    doc: &CanvasDoc,
-    state: &mut CutBearState,
-    action: &mut CutBearAction,
-) {
+fn show_job(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) {
     let tiled = state.tiling.as_ref();
     let selected_sheet = tiled.and_then(|tiling| tiling.sheets.get(state.sheet_index));
     if let Some(sheet) = selected_sheet {
@@ -5521,13 +5695,6 @@ fn show_job(
     }
 
     show_simulation(ui, state);
-
-    show_ledger(ui, state);
-
-    if state.tiling.is_some() || state.batch.is_some() {
-        ui.add_space(4.0);
-        show_batch(ui, state, action);
-    }
 }
 
 fn show_ledger(ui: &mut egui::Ui, state: &CutBearState) {
@@ -7284,13 +7451,20 @@ mod tests {
     }
     #[test]
     fn a_fresh_panel_starts_on_the_set_up_stage() {
-        let state = CutBearState::default();
+        let mut state = CutBearState::default();
         assert!(!state.is_running());
         assert_eq!(state.stage(), PanelStage::Setup);
         assert_eq!(
             [PanelStage::Setup, PanelStage::Send, PanelStage::Cut].map(PanelStage::label),
             ["Set up", "Send", "Cut"]
         );
+
+        // Reviewing the job is the Send stage, and stepping back is Set up
+        // again; neither needs anything but the panel's own state.
+        state.review_send();
+        assert_eq!(state.stage(), PanelStage::Send);
+        state.close_review();
+        assert_eq!(state.stage(), PanelStage::Setup);
     }
 
     #[test]

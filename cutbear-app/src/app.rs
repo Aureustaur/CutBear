@@ -3317,19 +3317,89 @@ mod tests {
     #[test]
     fn cutter_panel_fits_its_minimum_width() {
         let doc = probe_doc();
-        let mut cut = CutBearState::default();
-        cut.host_is_imagebear = false;
-        let overflow = panel_overflow(
-            egui::Panel::left("probe_cutter"),
-            CUTTER_PANEL_MIN_WIDTH,
-            |ui| {
-                show_cutbear_panel(ui, &doc, 1, &mut cut);
-            },
-        );
-        assert!(
-            overflow.is_empty(),
-            "cutter panel does not fit {CUTTER_PANEL_MIN_WIDTH} points: {overflow:#?}"
-        );
+        for review_send in [false, true] {
+            let mut cut = CutBearState::default();
+            cut.host_is_imagebear = false;
+            if review_send {
+                cut.review_send();
+            }
+            let stage = cut.stage();
+            let overflow = panel_overflow(
+                egui::Panel::left("probe_cutter"),
+                CUTTER_PANEL_MIN_WIDTH,
+                |ui| {
+                    show_cutbear_panel(ui, &doc, 1, &mut cut);
+                },
+            );
+            assert!(
+                overflow.is_empty(),
+                "cutter panel {stage:?} does not fit {CUTTER_PANEL_MIN_WIDTH} points: {overflow:#?}"
+            );
+        }
+    }
+
+    /// Set up holds the controls; Send holds the summary, the checks and the
+    /// destination. The split is the point of the stage, so it is checked in
+    /// the drawn text rather than by reading the code.
+    #[test]
+    fn only_the_send_stage_shows_the_summary_preflight_and_destination() {
+        fn drawn(width: f32, review_send: bool) -> Vec<String> {
+            let doc = probe_doc();
+            let mut cut = CutBearState::default();
+            cut.host_is_imagebear = false;
+            if review_send {
+                cut.review_send();
+            }
+            let ctx = egui::Context::default();
+            ctx.all_styles_mut(apply_text_styles);
+            let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 900.0));
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            });
+            let mut root = egui::Ui::new(
+                ctx.clone(),
+                egui::Id::unique("stage probe"),
+                egui::UiBuilder::new().max_rect(rect),
+            );
+            egui::Panel::left(format!("stage probe {review_send}"))
+                .default_size(width)
+                .min_size(width)
+                .resizable(false)
+                .show(&mut root, |ui| {
+                    show_cutbear_panel(ui, &doc, 1, &mut cut);
+                });
+            let mut output = ctx.end_pass();
+            let drawn = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+            output.textures_delta.clear();
+            drawn
+        }
+
+        for width in [CUTTER_PANEL_MIN_WIDTH, 400.0] {
+            let setup = drawn(width, false);
+            let send = drawn(width, true);
+            for heading in ["Summary", "Preflight", "Destination"] {
+                assert!(
+                    send.iter().any(|line| line == heading),
+                    "the Send stage does not show {heading} at {width}"
+                );
+                assert!(
+                    !setup.iter().any(|line| line == heading),
+                    "Set up still shows {heading} at {width}"
+                );
+            }
+            assert!(
+                setup.iter().any(|line| line == "Production"),
+                "Set up lost its controls at {width}"
+            );
+        }
     }
 
     /// The frame and the footer are the two parts that must never scroll away:

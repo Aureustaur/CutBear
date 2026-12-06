@@ -18,13 +18,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A fixed frame at the top of the cutter panel: a machine and port chip that
   opens Settings when clicked, the cutter's own status with its Query status
   button, and a `Set up · Send · Cut` stepper marking the stage the panel is in
-  (a running job shows Cut). The frame and the footer stay put while only the
-  stage body between them scrolls.
-- A pinned footer under the cutter panel with one primary button — Send, or
-  Cut all colours when the artwork has more than one — plus a **More…** menu
-  holding Save Capture, the colour queue, the score-and-cut queue, the test
-  square, the handoff to the standalone app and Refresh preview. While a job
-  runs the same row carries Cancel and Pause.
+  (a running job shows Cut) with the earlier stages clickable. The frame and the
+  footer stay put while only the stage body between them scrolls.
+- A **Send** stage between the frame and the send: the job summary, the
+  preflight findings and the destination (machine, port, and the speed, force
+  and passes the cutter will receive), reached with **Review and send** on Set
+  up, by clicking the stepper, or with Ctrl+Enter. The send button lives there
+  beside **Back**, so one screen is one primary.
+- A pinned footer under the cutter panel with one primary button that follows
+  the stage — Review and send on Set up, Send (or Cut all N colours when the
+  artwork has more than one) on Send — plus a **More…** menu holding Save
+  Capture, the colour queue, the score-and-cut queue, the test square, the
+  handoff to the standalone app and Refresh preview. While a job runs the same
+  row carries Cancel and Pause.
 - While a job is running the cutter panel leads with what the machine is doing:
   the machine name, a progress bar of paths sent, the estimated time left at
   the job's speed, and the current status, with the outcome staying there once
@@ -42,11 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The rarely changed **Cutter Setup**, **Print & Cut**, **Saved Jobs** and
   **About** sections of the cutter panel start collapsed, so the panel opens on
   the controls a job actually changes.
-- The cutter panel is one **Set up** stage for now: the send buttons that used to
-  sit at the bottom of the Job section moved into the footer, and the panel
-  itself scrolls its stage body instead of the whole panel, so the frame and
-  the send button no longer scroll out of reach. Send and Cut get their own
-  bodies next.
+- The cutter panel scrolls its stage body instead of the whole panel, so the
+  frame and the send button no longer scroll out of reach, and the batch queue
+  moved from the Job section to the Send stage beside the preflight.
+- Set up no longer carries the job summary or the preflight list; it ends on
+  Recent jobs until the Cut stage's history takes them.
 
 - The standalone app sets its own text sizes instead of taking egui's 14 px
   body: body text is 16 px, buttons 15 px, small text 13 px, monospace 14 px,
