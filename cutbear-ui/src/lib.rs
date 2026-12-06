@@ -3198,7 +3198,7 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         changed = true;
     }
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Port");
         let selected = state
             .selected_port
@@ -3210,8 +3210,11 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
             .iter()
             .map(|port| (port.clone(), state.port_label(port)))
             .collect::<Vec<_>>();
+        // Keep the Refresh button on the same line in a narrow panel instead of
+        // letting the combo push it out of the panel.
+        let combo_width = (ui.available_width() - 84.0).clamp(120.0, 260.0);
         egui::ComboBox::from_id_salt("cutbear_port")
-            .width(260.0)
+            .width(combo_width)
             .selected_text(selected)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut state.selected_port, None, "Select port");

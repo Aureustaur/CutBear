@@ -138,6 +138,23 @@ enum ConnectEvent {
     },
 }
 
+/// The app's text ramp. Shared with the layout check below, so the panels are
+/// measured at the sizes they are drawn at.
+fn apply_text_styles(style: &mut egui::Style) {
+    style.spacing.item_spacing = vec2(6.0, 4.0);
+    style.spacing.button_padding = vec2(9.0, 5.0);
+    // egui's 14 px body is small on a wide desktop, and the welcome screen and
+    // the panels both read a step too fine at that size.
+    style.text_styles = [
+        (egui::TextStyle::Heading, FontId::proportional(24.0)),
+        (egui::TextStyle::Body, FontId::proportional(17.0)),
+        (egui::TextStyle::Button, FontId::proportional(16.0)),
+        (egui::TextStyle::Small, FontId::proportional(14.0)),
+        (egui::TextStyle::Monospace, FontId::monospace(15.0)),
+    ]
+    .into();
+}
+
 /// What the welcome screen asked for this frame.
 #[derive(Default)]
 struct WelcomeRequest {
@@ -216,20 +233,8 @@ impl CutBearApp {
         visuals.extreme_bg_color = Color32::from_rgb(44, 44, 44);
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
         cc.egui_ctx.set_visuals(visuals);
-        cc.egui_ctx.style_mut_of(egui::Theme::Dark, |style| {
-            style.spacing.item_spacing = vec2(6.0, 4.0);
-            style.spacing.button_padding = vec2(9.0, 5.0);
-            // egui's 14 px body is small on a wide desktop, and the welcome
-            // screen and the panels both read a step too fine at that size.
-            style.text_styles = [
-                (egui::TextStyle::Heading, FontId::proportional(24.0)),
-                (egui::TextStyle::Body, FontId::proportional(17.0)),
-                (egui::TextStyle::Button, FontId::proportional(16.0)),
-                (egui::TextStyle::Small, FontId::proportional(14.0)),
-                (egui::TextStyle::Monospace, FontId::monospace(15.0)),
-            ]
-            .into();
-        });
+        cc.egui_ctx
+            .style_mut_of(egui::Theme::Dark, apply_text_styles);
         cc.egui_ctx.set_theme(egui::Theme::Dark);
 
         let mut cut = CutBearState::default();
@@ -1763,7 +1768,7 @@ impl eframe::App for CutBearApp {
         if self.doc.is_some() {
             egui::Panel::left("cutbear_design")
                 .default_size(280.0)
-                .min_size(250.0)
+                .min_size(DESIGN_PANEL_MIN_WIDTH)
                 .resizable(true)
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -1787,7 +1792,7 @@ impl eframe::App for CutBearApp {
                 let cut = &mut self.cut;
                 egui::Panel::right("cutbear_panel")
                     .default_size(390.0)
-                    .min_size(330.0)
+                    .min_size(CUTTER_PANEL_MIN_WIDTH)
                     .resizable(true)
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
@@ -2796,6 +2801,11 @@ fn fit_rect(available: egui::Rect, width_mm: f32, height_mm: f32) -> egui::Rect 
     egui::Rect::from_center_size(available.center(), size)
 }
 
+/// Narrowest the side panels can be dragged to, in points. The layout tests in
+/// this file keep every row inside these widths.
+const DESIGN_PANEL_MIN_WIDTH: f32 = 250.0;
+const CUTTER_PANEL_MIN_WIDTH: f32 = 330.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2882,6 +2892,122 @@ mod tests {
             "the opened file leads the list: {remembered:?}"
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// A document with artwork and a text layer, so the layout probes exercise
+    /// the rows that grow when the panels are narrow.
+    fn probe_doc() -> CanvasDoc {
+        let mut doc = CanvasDoc::new_blank("Panels", 120, 90, None);
+        doc.dpi = 25.4;
+        doc.add_vector_layer(
+            "Square",
+            VectorContent::Path {
+                path: VectorPath::rectangle(10.0, 10.0, 40.0, 30.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::from_rgba(0, 0, 0, 255)),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        doc
+    }
+
+    /// Lays a panel out at `width` in a headless egui pass and returns whatever
+    /// was drawn past that width. A row that does not fit shows up here either
+    /// as clipped content or as a panel that widened itself to avoid wrapping.
+    ///
+    /// The panel is measured on the left edge even for the right-hand panel: a
+    /// right panel would grow to the left, where this check cannot see it.
+    fn panel_overflow(
+        panel: egui::Panel,
+        width: f32,
+        content: impl FnOnce(&mut egui::Ui),
+    ) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(apply_text_styles);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 4000.0));
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        });
+        let mut root = egui::Ui::new(
+            ctx.clone(),
+            egui::Id::unique("panel layout probe"),
+            egui::UiBuilder::new().max_rect(rect),
+        );
+        panel
+            .default_size(width)
+            .min_size(width)
+            .resizable(false)
+            .show(&mut root, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("panel layout probe scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, content);
+            });
+        let mut output = ctx.end_pass();
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|clipped| matches!(clipped.shape, egui::Shape::Text(_))),
+            "the panel drew no text, so this probe measured nothing"
+        );
+        let mut overflow = Vec::new();
+        for clipped in &output.shapes {
+            let drawn = clipped.shape.visual_bounding_rect();
+            if !drawn.is_finite() || drawn.max.x <= width + 0.5 {
+                continue;
+            }
+            let what = match &clipped.shape {
+                egui::Shape::Text(text) => format!("text {:?}", text.galley.text()),
+                egui::Shape::LineSegment { .. } => "line".to_string(),
+                other => format!("{other:?}").chars().take(60).collect(),
+            };
+            overflow.push(format!(
+                "x {:.0}..{:.0} y {:.0}..{:.0}: {what}",
+                drawn.min.x, drawn.max.x, drawn.min.y, drawn.max.y
+            ));
+        }
+        overflow.sort();
+        overflow.dedup();
+        output.textures_delta.clear();
+        overflow
+    }
+
+    #[test]
+    fn design_panel_fits_its_minimum_width() {
+        let mut doc = probe_doc();
+        let mut cut = CutBearState::default();
+        let mut design = DesignTools::default();
+        let overflow = panel_overflow(
+            egui::Panel::left("probe_design"),
+            DESIGN_PANEL_MIN_WIDTH,
+            |ui| {
+                design.show(ui, &mut doc, &mut cut);
+            },
+        );
+        assert!(
+            overflow.is_empty(),
+            "design panel does not fit {DESIGN_PANEL_MIN_WIDTH} points: {overflow:#?}"
+        );
+    }
+
+    #[test]
+    fn cutter_panel_fits_its_minimum_width() {
+        let doc = probe_doc();
+        let mut cut = CutBearState::default();
+        cut.host_is_imagebear = false;
+        let overflow = panel_overflow(
+            egui::Panel::left("probe_cutter"),
+            CUTTER_PANEL_MIN_WIDTH,
+            |ui| {
+                show_cutbear_panel(ui, &doc, 1, &mut cut);
+            },
+        );
+        assert!(
+            overflow.is_empty(),
+            "cutter panel does not fit {CUTTER_PANEL_MIN_WIDTH} points: {overflow:#?}"
+        );
     }
 
     #[test]

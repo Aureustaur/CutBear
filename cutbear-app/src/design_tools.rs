@@ -247,7 +247,7 @@ impl DesignTools {
             .map(|(_, name)| name.clone())
             .unwrap_or_else(|| "Second layer".to_string());
         let mut operand = self.boolean_operand;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("With");
             egui::ComboBox::from_id_salt("cutbear_boolean_operand")
                 .selected_text(operand_name)
@@ -259,7 +259,7 @@ impl DesignTools {
         });
         self.boolean_operand = operand;
         let can_apply = subject_is_path && self.boolean_operand.is_some();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(can_apply, egui::Button::new("Subtract"))
                 .clicked()
@@ -437,8 +437,10 @@ impl DesignTools {
         }
         ui.horizontal(|ui| {
             ui.label("Font");
+            // Leave the label room, so a narrow panel shows the whole name.
+            let font_width = (ui.available_width() - 56.0).clamp(110.0, 190.0);
             egui::ComboBox::from_id_salt("cutbear_font_family")
-                .width(190.0)
+                .width(font_width)
                 .selected_text(if self.font_family.is_empty() {
                     "Sans-Serif"
                 } else {
@@ -455,6 +457,8 @@ impl DesignTools {
                     }
                 });
         });
+        // One field per row: two of these at 17 px do not fit a narrow panel,
+        // and wrapping between two fields reads as a broken row.
         ui.horizontal(|ui| {
             ui.label("Size");
             changed |= ui
@@ -466,6 +470,8 @@ impl DesignTools {
                         .suffix(" mm"),
                 )
                 .changed();
+        });
+        ui.horizontal(|ui| {
             ui.label("Tracking");
             changed |= ui
                 .add(

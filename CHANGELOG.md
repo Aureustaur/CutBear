@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   facts sized to match. The About facts and the welcome hints no longer use
   the small style, and the cut-order badges and sheet captions on the canvas
   are larger.
+- With the larger text, both side panels still fit their minimum widths: the
+  design panel gives Size and Tracking a row each and shortens the font
+  picker, and the cutter panel's port, boolean and action rows wrap instead of
+  running past the panel edge. A layout test lays both panels out at their
+  minimum width and fails if anything is drawn past it.
 
 ## [0.1.6] - 2026-12-06
 
