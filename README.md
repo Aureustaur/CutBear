@@ -253,7 +253,9 @@ Implemented in this repository:
   without USB metadata. A direct USB bulk transport is not implemented yet.
 - Direct SVG cutting, raster tracing, selection cuts, grid copies,
   true-shape nested copies with quarter-turn rotations, mirroring, tiling,
-  registration crosses, and the operator-confirmed batch queue. Visible
+  registration crosses, and the operator-confirmed batch queue. An SVG clip
+  path that is a single convex shape trims the cut to the visible artwork,
+  while other clips and masks are reported rather than silently unclipped. Visible
   through-cut layers can be grouped by fill or stroke colour into one
   operator-confirmed job per colour, with a vinyl swap between jobs, while
   oversized artwork stays with its tiled sheets instead. Each colour can

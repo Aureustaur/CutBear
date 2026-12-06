@@ -100,6 +100,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marks remain the machine measurement: a scan's origin and rotation say
   nothing about the cutter bed, so a mounted, calibrated camera is still
   hardware-gated.
+- SVG clip paths. A clip that is a single convex shape, such as the artboard
+  rectangle many exports wrap around their artwork, now trims the cut
+  geometry to the visible area instead of cutting the unclipped shape. Filled
+  contours are closed along the clip, open stroke centrelines are kept only
+  inside it, nested groups inherit their parent's clip, and the clip's own
+  transform is applied. Clipped geometry is flattened at 0.1 user units,
+  because a cut follows straight segments anyway. A clip with several
+  contours, an open or non-convex shape, more than 1,024 points, or a nested
+  clip is left unapplied and still reported, and that warning now says
+  exactly what was skipped. A `<symbol>` instance no longer reports a clip it
+  already honours. `<use>`, `<style>` rules, pattern, and gradient fills
+  already resolved through the parser and now have tests.
 
 ### Changed
 

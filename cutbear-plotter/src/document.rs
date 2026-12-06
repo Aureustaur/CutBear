@@ -1749,7 +1749,7 @@ mod tests {
     }
 
     #[test]
-    fn svg_clip_paths_warn_without_dropping_geometry() {
+    fn svg_clip_paths_trim_the_cut_geometry() {
         let mut doc = path_doc(100, 100);
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
             <defs><clipPath id="clip"><rect width="5" height="5"/></clipPath></defs>
@@ -1774,9 +1774,9 @@ mod tests {
         )
         .expect("SVG layer should cut");
 
-        assert!((plan.width_mm - 20.0).abs() < 1e-4);
-        assert_eq!(plan.warnings.len(), 1);
-        assert!(plan.warnings[0].contains("clip paths are ignored"));
+        assert!((plan.width_mm - 5.0).abs() < 1e-4, "{}", plan.width_mm);
+        assert!((plan.height_mm - 5.0).abs() < 1e-4, "{}", plan.height_mm);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
     }
 
     #[test]
