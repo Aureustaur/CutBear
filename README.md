@@ -71,9 +71,12 @@ Download the latest CutBear build from the
 
 Each archive contains the `cutbear` desktop application, `cutbear-cli`, this
 README, the project license, and both the CutBear logo and app icon. SHA-256
-manifests are published beside every archive. The macOS build is unsigned, so
-the first launch may require right-clicking the app and choosing Open. The CLI is the
-`cutbear-cli` file beside the app in the macOS archive.
+manifests are published beside every archive. The macOS bundle is signed with a
+Developer ID certificate, notarized by Apple, and stapled when the release
+workflow has the signing secrets, so it opens without a Gatekeeper override. A
+release built without those secrets is unsigned, and its first launch needs
+right-clicking the app and choosing Open. The CLI is the `cutbear-cli` file
+beside the app in the macOS archive.
 
 ## Workspace
 
@@ -257,7 +260,7 @@ Implemented in this repository:
   path trims the cut to the visible artwork, with any number of contours,
   concave shapes, holes, and even-odd clip rules, and a mask of fully opaque
   shapes trims it the same way, mask rectangle included; a clip that cannot be
-    intersected and a mask that blends or paints with partial alpha are reported
+  intersected and a mask that blends or paints with partial alpha are reported
   rather than silently unclipped, and a document that links an external
   stylesheet is reported rather than cut unstyled. A stroke-only SVG path cuts
   as both edges of its visible band, not as a line down the middle. Visible

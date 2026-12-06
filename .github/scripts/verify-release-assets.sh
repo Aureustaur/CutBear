@@ -2,6 +2,7 @@
 set -euo pipefail
 
 directory="${1:?usage: verify-release-assets.sh PUBLISHED_ASSET_DIRECTORY}"
+macos_expected="${MACOS_SIGNING_EXPECTED:-false}"
 cd "$directory"
 shopt -s nullglob
 
@@ -49,6 +50,19 @@ for artifact in "${artifacts[@]}"; do
     *.exe)
       echo "Checking installer ${artifact}"
       test -s "$artifact"
+      ;;
+  esac
+
+  case "$artifact" in
+    cutbear-macos-*.zip)
+      if unzip -l "$artifact" | grep -q 'CutBear\.app/Contents/_CodeSignature/CodeResources'; then
+        echo "The macOS bundle in ${artifact} is signed."
+      elif [ "$macos_expected" = "true" ]; then
+        echo "${artifact} carries no code signature, but a Developer ID certificate is configured." >&2
+        exit 1
+      else
+        echo "The macOS bundle in ${artifact} is unsigned (no Developer ID certificate is configured)."
+      fi
       ;;
   esac
 

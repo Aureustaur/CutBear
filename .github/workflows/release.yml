@@ -136,7 +136,7 @@ jobs:
         env:
           matrix_artifact: ${{ matrix.artifact }}
 
-      - name: Package macOS application bundle
+      - name: Assemble macOS application bundle
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -159,6 +159,30 @@ jobs:
               --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
           done
           iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
+
+      # Signing runs before the archive is written, so the zip carries the
+      # signature and the stapled notarization ticket. With no secrets the
+      # script leaves the bundle unsigned and the release still publishes.
+      - name: Sign and notarize macOS bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash .github/scripts/macos-sign-notarize.sh dist/CutBear.app dist/cutbear-cli
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+
+      - name: Archive macOS bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
           (cd dist && zip -ry "../release/${matrix_artifact}" CutBear.app cutbear-cli README.md LICENSE)
         env:
           matrix_artifact: ${{ matrix.artifact }}
@@ -245,4 +269,6 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir published --clobber
 
       - name: Verify published assets
+        env:
+          MACOS_SIGNING_EXPECTED: ${{ secrets.MACOS_SIGNING_IDENTITY != '' }}
         run: bash .github/scripts/verify-release-assets.sh published

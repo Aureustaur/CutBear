@@ -197,6 +197,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stay inside the caps, and finish in bounded time, and hand-built documents
   that exceed one path's points, the contour count, or deep nesting are
   stopped by the cap that owns them.
+- The macOS release bundle is signed and notarized when the signing secrets
+  are set. The tag workflow assembles the app, signs both the app and
+  `cutbear-cli` with the hardened runtime and a secure timestamp, submits the
+  app to Apple's notary service, staples the ticket, and checks the result
+  with Gatekeeper before the archive is written, so the zip carries the
+  signature. With no secrets the step warns and publishes unsigned instead,
+  and a half-configured set fails the release. The published-asset check
+  fails when a Developer ID certificate is configured but the macOS archive
+  has no signature.
 - The CutBear panel shows a recent-job ledger of up to 50 finished, failed,
   and cancelled jobs with path counts and messages. The ledger is restored
   with the queue and survives a project switch.
