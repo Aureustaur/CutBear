@@ -18,10 +18,10 @@ use cutbear_core::{
     discover_usb_serial_ports, inspect, material, polyline_length,
 };
 use cutbear_plotter::{
-    CutFlow, CutLayerInfo, CutLayout, CutPlan, JobEvent, JobHandle, JobProgress, LayerRole,
-    RasterTraceMode, RasterTraceSettings, TiledCutPlan, available_ports, build_color_cut_plan,
-    build_cut_flow, build_cut_plan, build_raster_cut_plan, build_selection_cut_plan, color_groups,
-    cut_layers, tile_cut_plan,
+    CutFlow, CutLayerInfo, CutLayout, CutPlan, CutSheet, JobEvent, JobHandle, JobProgress,
+    LayerRole, RasterTraceMode, RasterTraceSettings, TiledCutPlan, available_ports,
+    build_color_cut_plan, build_cut_flow, build_cut_plan, build_raster_cut_plan,
+    build_selection_cut_plan, color_groups, cut_layers, tile_cut_plan,
 };
 use editor_core::{CanvasDoc, ColorRgba8, Layer, LayerId};
 use egui::{Color32, CornerRadius, RichText, Sense, Stroke, vec2};
@@ -2537,6 +2537,11 @@ impl CutBearState {
         probe.media_width_mm = 1_000_000.0;
         probe.media_height_mm = 1_000_000.0;
         let full = self.build_for_layout(doc, probe)?;
+        // A repeated grid pages whole copies; only artwork wider than a sheet is
+        // split through its geometry.
+        if let Some(paged) = self.paginate_copies(&full) {
+            return Ok(paged);
+        }
         // Each tiled sheet is a fresh piece of vinyl, so the single-sheet origin
         // would only push the rightmost tile past the edge of every sheet.
         let mut sheet_layout = self.layout;
@@ -2553,6 +2558,123 @@ impl CutBearState {
         )?;
         tiled.warnings = full.warnings;
         Ok(tiled)
+    }
+
+    /// Pages a repeated grid of copies sheet by sheet so no copy is sliced at a
+    /// sheet edge: as many whole copies as fit go on each sheet and the rest move
+    /// to the next one. Returns `None` when a single copy is already wider than
+    /// the sheet, where splitting the artwork is the only option.
+    fn paginate_copies(&self, full: &CutPlan) -> Option<TiledCutPlan> {
+        let layout = self.layout;
+        let across = layout.copies_x.max(1);
+        let along = layout.copies_y.max(1);
+        if across as u64 * along as u64 <= 1 {
+            return None;
+        }
+        let gap_mm = layout.gap_mm.max(0.0);
+        let pitch_x = if across > 1 {
+            (full.width_mm + gap_mm) / across as f32
+        } else {
+            full.width_mm
+        };
+        let pitch_y = if along > 1 {
+            (full.height_mm + gap_mm) / along as f32
+        } else {
+            full.height_mm
+        };
+        if !pitch_x.is_finite() || pitch_x <= 0.0 || !pitch_y.is_finite() || pitch_y <= 0.0 {
+            return None;
+        }
+        let media_width_mm = layout.media_width_mm;
+        let media_height_mm = layout.media_height_mm;
+        let origin_x_mm = layout.origin_x_mm;
+        let origin_y_mm = layout.origin_y_mm;
+        let per_sheet = |pitch: f32, gap: f32, count: u32, origin: f32, media: f32| -> u32 {
+            let mut fits = ((media - origin + gap) / pitch).floor() as u32;
+            fits = fits.clamp(1, count);
+            while fits > 1 && fits as f32 * pitch - gap + origin > media + 1.0e-4 {
+                fits -= 1;
+            }
+            fits
+        };
+        let across_per_sheet = per_sheet(pitch_x, gap_mm, across, origin_x_mm, media_width_mm);
+        let along_per_sheet = per_sheet(pitch_y, gap_mm, along, origin_y_mm, media_height_mm);
+        // One copy alone already overflows: fall back to clipping the artwork.
+        if (across > 1 && pitch_x - gap_mm + origin_x_mm > media_width_mm + 1.0e-4)
+            || (along > 1 && pitch_y - gap_mm + origin_y_mm > media_height_mm + 1.0e-4)
+        {
+            return None;
+        }
+        if across_per_sheet >= across && along_per_sheet >= along {
+            return None;
+        }
+        let columns = across.div_ceil(across_per_sheet);
+        let rows = along.div_ceil(along_per_sheet);
+        let copy_index = |value: f32, pitch: f32, count: u32| -> u32 {
+            if count <= 1 {
+                0
+            } else {
+                ((value / pitch).floor() as u32).min(count - 1)
+            }
+        };
+        let mut sheets = Vec::with_capacity((columns * rows) as usize);
+        for row in 0..rows {
+            for column in 0..columns {
+                let first_x = column * across_per_sheet;
+                let first_y = row * along_per_sheet;
+                let mut polylines = Vec::new();
+                for polyline in &full.job.polylines {
+                    let Some(bounds) = Bounds::from_polylines(std::slice::from_ref(polyline))
+                    else {
+                        continue;
+                    };
+                    let x = copy_index(bounds.min_x, pitch_x, across);
+                    let y = copy_index(bounds.min_y, pitch_y, along);
+                    if x < first_x
+                        || x >= first_x + across_per_sheet
+                        || y < first_y
+                        || y >= first_y + along_per_sheet
+                    {
+                        continue;
+                    }
+                    let mut placed = polyline.clone();
+                    for point in &mut placed.points {
+                        point.x += origin_x_mm - first_x as f32 * pitch_x;
+                        point.y += origin_y_mm - first_y as f32 * pitch_y;
+                    }
+                    polylines.push(placed);
+                }
+                if polylines.is_empty() {
+                    continue;
+                }
+                let cut_length_mm = polylines.iter().map(polyline_length).sum();
+                let path_count = polylines.len();
+                sheets.push(CutSheet {
+                    index: sheets.len() as u32 + 1,
+                    column: column + 1,
+                    row: row + 1,
+                    job: CutJob::new(polylines, self.settings),
+                    width_mm: media_width_mm,
+                    height_mm: media_height_mm,
+                    path_count,
+                    cut_length_mm,
+                });
+            }
+        }
+        if sheets.is_empty() {
+            return None;
+        }
+        Some(TiledCutPlan {
+            columns,
+            rows,
+            overlap_mm: 0.0,
+            artwork_width_mm: full.width_mm,
+            artwork_height_mm: full.height_mm,
+            layer_count: full.layer_count,
+            sheets,
+            preview_polylines: full.preview_polylines.clone(),
+            warnings: full.warnings.clone(),
+        })
     }
 
     /// Total cutting distance of the selected job, in millimetres.
@@ -8173,6 +8295,61 @@ mod tests {
         assert_eq!(jobs[0].settings.force_gf, state.score_settings.force_gf);
         assert_eq!(jobs[1].settings.force_gf, state.settings.force_gf);
         assert_eq!(state.selected_ids(&doc), vec![outline]);
+    }
+
+    #[test]
+    fn copies_are_paged_whole_instead_of_sliced_at_the_sheet_edge() {
+        let mut doc = CanvasDoc::new_blank("Grid", 96, 48, None);
+        doc.add_vector_layer(
+            "Outline",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 96.0, 48.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState {
+            fit_cut_area_to_job: false,
+            ..CutBearState::default()
+        };
+        state.layout.tile_oversized = true;
+        state.layout.copies_x = 6;
+        state.layout.copies_y = 1;
+        state.layout.gap_mm = 2.0;
+        state.layout.origin_x_mm = 1.0;
+        state.layout.origin_y_mm = 1.0;
+        state.production.weed_box = true;
+        state.production.weed_margin_mm = 2.0;
+        // Five copies plus their gaps per sheet, so the sixth has to page.
+        let (art_width_mm, art_height_mm) = document_size_mm(&doc);
+        let pitch_mm = art_width_mm + 2.0 * 2.0 + 2.0;
+        state.layout.media_width_mm = 5.0 * pitch_mm;
+        state.layout.media_height_mm = art_height_mm + 2.0 * 2.0 + 2.0;
+
+        state.refresh_preview(&doc);
+
+        let tiled = state.tiling.expect("the copy grid should page");
+        assert_eq!(tiled.sheets.len(), 2);
+        assert_eq!(tiled.overlap_mm, 0.0, "pages do not share a band");
+        // Two closed paths per copy: the artwork outline and its weed box.
+        let closed: Vec<usize> = tiled
+            .sheets
+            .iter()
+            .map(|sheet| sheet.job.polylines.iter().filter(|p| p.closed).count())
+            .collect();
+        assert_eq!(closed, vec![10, 2], "five whole copies, then the sixth");
+        for sheet in &tiled.sheets {
+            for polyline in &sheet.job.polylines {
+                for point in &polyline.points {
+                    assert!(
+                        point.x >= -1.0e-4 && point.x <= sheet.width_mm + 1.0e-4,
+                        "a copy crossed the sheet edge at {}",
+                        point.x
+                    );
+                }
+            }
+        }
     }
 
     #[test]

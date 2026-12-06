@@ -514,6 +514,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The last copy was sliced at the sheet edge.** A repeated grid that runs past
+  the cut area was tiled like one oversized drawing, so the copy crossing the edge
+  was cut through and left half on each sheet. Copies now page whole: as many as
+  fit go on a sheet and the rest move to the next one, with no shared band. The
+  CM-24's 584 mm (22.99 in) cut width is the limit, so six 4 in copies still need
+  two sheets.
 - **Weed margin is adjustable where the weeding switches are.** The weeding
   margin is now a field beside the Layout & cut Weed box / Easy-weed switches and
   stays visible in Production for every weeding aid, not only the box and splits.
