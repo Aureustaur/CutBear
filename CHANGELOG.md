@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Units** are chosen in **Settings** (millimetres or inches) and saved to
   `ui.json`, so the cutter panel, every readout, speeds, and new projects open
   in the chosen units on the next launch.
-- **Vinyl stock** entry in the Set up stage: a preset picker with 15 in pin feed
+- **Vinyl stock** entry in the Production panel, just under **Material**: a preset
+  picker with 15 in pin feed
   (14 in usable) and 12 in pin feed, plain 24/15/12 in rolls, or a custom stock
   with its full width, feed type, and the pin margin reserved on each side. The
   usable width feeds the roll and cut area, and the stock is saved with the app

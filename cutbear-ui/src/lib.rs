@@ -4953,6 +4953,181 @@ fn dimension_drag(
 
 /// Blade, pass, cleanup, and weeding controls. Returns whether the preview
 /// needs rebuilding.
+/// The vinyl itself: size, feed, and pin margin, kept beside the material it is
+/// cut from so a shop stock is chosen in one place.
+fn show_vinyl_stock(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
+    let mut changed = false;
+    let units = state.units;
+    let mut vinyl = state.vinyl;
+    let mut save_open = state.vinyl_save_open;
+    let mut forget: Option<usize> = None;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Vinyl size");
+        let stock_label = VINYL_PRESETS
+            .iter()
+            .find(|preset| preset.stock == vinyl)
+            .map(|preset| preset.label.to_string())
+            .or_else(|| {
+                state
+                    .saved_vinyl
+                    .iter()
+                    .find(|saved| saved.stock == vinyl)
+                    .map(|saved| saved.name.clone())
+            })
+            .unwrap_or_else(|| "Custom size".to_string());
+        egui::ComboBox::from_id_salt("cutbear_vinyl_preset")
+            .selected_text(stock_label)
+            .width(170.0)
+            .show_ui(ui, |ui| {
+                for preset in VINYL_PRESETS {
+                    if ui
+                        .selectable_label(vinyl == preset.stock, preset.label)
+                        .clicked()
+                    {
+                        vinyl = preset.stock;
+                    }
+                }
+                if !state.saved_vinyl.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("Saved sizes").small().color(muted(ui)));
+                    for (index, saved) in state.saved_vinyl.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(vinyl == saved.stock, &saved.name)
+                                .clicked()
+                            {
+                                vinyl = saved.stock;
+                            }
+                            if ui
+                                .small_button("✕")
+                                .on_hover_text("Remove this size from the list")
+                                .clicked()
+                            {
+                                forget = Some(index);
+                            }
+                        });
+                    }
+                }
+            });
+        if ui
+            .button("Save size…")
+            .on_hover_text("Keep this width and pin margin in the picker")
+            .clicked()
+        {
+            save_open = true;
+            if state.vinyl_save_name.trim().is_empty() {
+                state.vinyl_save_name = default_vinyl_name(vinyl, units);
+            }
+        }
+    });
+    if let Some(index) = forget {
+        state.forget_saved_vinyl(index);
+    }
+
+    if save_open {
+        egui::Modal::new(egui::Id::unique("cutbear_save_vinyl")).show(ui.ctx(), |ui| {
+            ui.set_width(320.0);
+            ui.label(RichText::new("Save vinyl size").strong().color(text(ui)));
+            ui.label(
+                RichText::new("Name it and it joins the vinyl list on every launch.")
+                    .small()
+                    .color(muted(ui)),
+            );
+            ui.add_space(4.0);
+            let response = ui.text_edit_singleline(&mut state.vinyl_save_name);
+            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let named = !state.vinyl_save_name.trim().is_empty();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let save = ui
+                    .add_enabled(named, egui::Button::new("Save size"))
+                    .on_hover_text("Add this width, feed, and pin margin to the picker")
+                    .clicked()
+                    || (enter && named);
+                if save {
+                    let name = state.vinyl_save_name.trim().to_string();
+                    if state.save_vinyl(&name) {
+                        save_open = false;
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    save_open = false;
+                }
+            });
+        });
+    }
+    state.vinyl_save_open = save_open;
+
+    ui.horizontal(|ui| {
+        ui.label("Feed");
+        let mut pin_feed = vinyl.pin_feed;
+        ui.selectable_value(&mut pin_feed, true, "Pin feed");
+        ui.selectable_value(&mut pin_feed, false, "Plain");
+        if pin_feed != vinyl.pin_feed {
+            vinyl.pin_feed = pin_feed;
+            if pin_feed && vinyl.edge_margin_mm <= 0.0 {
+                vinyl.edge_margin_mm = 12.7;
+            }
+        }
+        if vinyl.pin_feed && ui.small_button("1/2 in each side").clicked() {
+            vinyl.edge_margin_mm = 12.7;
+        }
+    });
+
+    egui::Grid::new("cutbear_vinyl_stock")
+        .num_columns(2)
+        .spacing([6.0, 3.0])
+        .show(ui, |ui| {
+            ui.label("Full width");
+            if dimension_drag(
+                ui,
+                &mut vinyl.full_width_mm,
+                1.0..=MAX_VINYL_WIDTH_MM,
+                1.0,
+                units,
+            )
+            .changed()
+            {
+                changed = true;
+            }
+            ui.end_row();
+
+            if vinyl.pin_feed {
+                ui.label("Pin margin each side");
+                if dimension_drag(ui, &mut vinyl.edge_margin_mm, 0.0..=50.0, 0.5, units).changed() {
+                    changed = true;
+                }
+                ui.end_row();
+            }
+        });
+
+    if vinyl.pin_feed {
+        ui.label(
+            RichText::new(format!(
+                "Usable width {}, with {} reserved for the pins on each side.",
+                format_dimension(vinyl.usable_width_mm(), units),
+                format_dimension(vinyl.edge_margin_mm, units)
+            ))
+            .small()
+            .color(muted(ui)),
+        );
+    }
+    ui.label(
+        RichText::new(
+            "Pin-feed vinyl keeps a strip on each edge for the tractor pins; only the middle is cut.",
+        )
+        .small()
+        .color(muted(ui)),
+    );
+
+    if vinyl != state.vinyl {
+        state.set_vinyl(vinyl);
+        changed = true;
+    }
+    changed
+}
+
 fn show_production(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
     let mut changed = false;
     let selected_name = material(&state.material_id).map_or("Custom", |preset| preset.name);
@@ -4980,6 +5155,7 @@ fn show_production(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
     if let Some(preset) = material(&state.material_id) {
         ui.label(RichText::new(preset.note).small().color(muted(ui)));
     }
+    changed |= show_vinyl_stock(ui, state);
 
     let units = state.units;
     egui::Grid::new("cutbear_production")
@@ -5283,124 +5459,6 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
         );
     });
 
-    let mut vinyl = state.vinyl;
-    let mut save_open = state.vinyl_save_open;
-    let mut forget: Option<usize> = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Vinyl");
-        let stock_label = VINYL_PRESETS
-            .iter()
-            .find(|preset| preset.stock == vinyl)
-            .map(|preset| preset.label.to_string())
-            .or_else(|| {
-                state
-                    .saved_vinyl
-                    .iter()
-                    .find(|saved| saved.stock == vinyl)
-                    .map(|saved| saved.name.clone())
-            })
-            .unwrap_or_else(|| "Custom size".to_string());
-        egui::ComboBox::from_id_salt("cutbear_vinyl_preset")
-            .selected_text(stock_label)
-            .width(210.0)
-            .show_ui(ui, |ui| {
-                for preset in VINYL_PRESETS {
-                    if ui
-                        .selectable_label(vinyl == preset.stock, preset.label)
-                        .clicked()
-                    {
-                        vinyl = preset.stock;
-                    }
-                }
-                if !state.saved_vinyl.is_empty() {
-                    ui.separator();
-                    ui.label(RichText::new("Saved sizes").small().color(muted(ui)));
-                    for (index, saved) in state.saved_vinyl.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .selectable_label(vinyl == saved.stock, &saved.name)
-                                .clicked()
-                            {
-                                vinyl = saved.stock;
-                            }
-                            if ui
-                                .small_button("✕")
-                                .on_hover_text("Remove this size from the list")
-                                .clicked()
-                            {
-                                forget = Some(index);
-                            }
-                        });
-                    }
-                }
-            });
-        if ui
-            .button("Save size…")
-            .on_hover_text("Keep this width and pin margin in the picker")
-            .clicked()
-        {
-            save_open = true;
-            if state.vinyl_save_name.trim().is_empty() {
-                state.vinyl_save_name = default_vinyl_name(vinyl, units);
-            }
-        }
-        let mut pin_feed = vinyl.pin_feed;
-        ui.selectable_value(&mut pin_feed, true, "Pin feed");
-        ui.selectable_value(&mut pin_feed, false, "Plain");
-        if pin_feed != vinyl.pin_feed {
-            vinyl.pin_feed = pin_feed;
-            if pin_feed && vinyl.edge_margin_mm <= 0.0 {
-                vinyl.edge_margin_mm = 12.7;
-            }
-        }
-        if vinyl.pin_feed && ui.small_button("1/2 in each side").clicked() {
-            vinyl.edge_margin_mm = 12.7;
-        }
-    });
-    if let Some(index) = forget {
-        state.forget_saved_vinyl(index);
-    }
-    if save_open {
-        egui::Modal::new(egui::Id::unique("cutbear_save_vinyl")).show(ui.ctx(), |ui| {
-            ui.set_width(320.0);
-            ui.label(RichText::new("Save vinyl size").strong().color(text(ui)));
-            ui.label(
-                RichText::new("Name it and it joins the vinyl list on every launch.")
-                    .small()
-                    .color(muted(ui)),
-            );
-            ui.add_space(4.0);
-            let response = ui.text_edit_singleline(&mut state.vinyl_save_name);
-            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let named = !state.vinyl_save_name.trim().is_empty();
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let save = ui
-                    .add_enabled(named, egui::Button::new("Save size"))
-                    .on_hover_text("Add this width, feed, and pin margin to the picker")
-                    .clicked()
-                    || (enter && named);
-                if save {
-                    let name = state.vinyl_save_name.trim().to_string();
-                    if state.save_vinyl(&name) {
-                        save_open = false;
-                    }
-                }
-                if ui.button("Cancel").clicked() {
-                    save_open = false;
-                }
-            });
-        });
-    }
-    state.vinyl_save_open = save_open;
-    ui.label(
-        RichText::new(
-            "Pin-feed vinyl keeps a strip on each edge for the tractor pins; only the middle is cut.",
-        )
-        .small()
-        .color(muted(ui)),
-    );
-
     let previous_roll = state.roll;
     let mut length_mm = state.roll.total_mm();
     let mut length_changed = false;
@@ -5408,29 +5466,6 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
         .num_columns(2)
         .spacing([6.0, 3.0])
         .show(ui, |ui| {
-            ui.label("Full width");
-            if dimension_drag(
-                ui,
-                &mut vinyl.full_width_mm,
-                1.0..=MAX_VINYL_WIDTH_MM,
-                1.0,
-                units,
-            )
-            .changed()
-            {
-                changed = true;
-            }
-            ui.end_row();
-
-            if vinyl.pin_feed {
-                ui.label("Pin margin each side");
-                if dimension_drag(ui, &mut vinyl.edge_margin_mm, 0.0..=50.0, 0.5, units).changed()
-                {
-                    changed = true;
-                }
-                ui.end_row();
-            }
-
             ui.label("Vinyl length");
             length_changed =
                 dimension_drag(ui, &mut length_mm, 1.0..=MAX_VINYL_LENGTH_MM, 10.0, units)
@@ -5465,10 +5500,6 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
         });
     if length_changed {
         let _ = state.roll.set_length_mm(length_mm);
-    }
-    if vinyl != state.vinyl {
-        state.set_vinyl(vinyl);
-        changed = true;
     }
     if state.roll != previous_roll {
         state.clamp_layout_to_profile();
