@@ -6,18 +6,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    println!("cargo:rerun-if-env-changed=CUTBEAR_GIT_COMMIT");
     let commit = git_commit(env!("CARGO_MANIFEST_DIR"));
     let epoch = build_epoch();
-    // A generated source file rather than `rustc-env`, so an incremental or
-    // cross-crate cached build can never link a stale stamp.
     let out = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR for build scripts");
     let path = format!("{out}/build_info.rs");
     let contents = format!(
-        "pub(crate) const GIT_COMMIT: &str = {commit:?};\npub(crate) const BUILD_EPOCH: u64 = {epoch};\n"
+        "pub(crate) const GIT_COMMIT: &str = {commit:?};\n\
+         pub(crate) const BUILD_EPOCH: u64 = {epoch};\n"
     );
     if std::fs::read_to_string(&path).ok().as_deref() != Some(contents.as_str()) {
         std::fs::write(&path, contents).expect("write build info");
     }
+    // A changing output makes cargo rebuild this crate, so the file included
+    // by the crate always matches the build that is being linked.
+    println!("cargo:rustc-env=CUTBEAR_BUILD_STAMP={commit}@{epoch}");
 }
 
 /// The commit being built, marked `-dirty` when tracked files have local
