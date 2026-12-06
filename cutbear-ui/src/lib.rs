@@ -2248,10 +2248,14 @@ impl CutBearState {
         if self.tiling.is_some() {
             return Err(PlotterError::TiledColorQueue);
         }
-        let copies = self.color_quantity(color);
-        let mut layout = self.build_layout();
-        layout.copies_x = copies;
-        layout.copies_y = 1;
+        // Show the whole copy layout in that colour, not just the colour
+        // queue's per-colour quantity: clicking Simulate used to drop a
+        // 25-copy sheet to a single cut.
+        let layout = self.build_layout();
+        let copies = layout
+            .copies_x
+            .max(1)
+            .saturating_mul(layout.copies_y.max(1));
         let mut separated =
             match build_color_cut_plan(doc, &self.layer_roles, layout, self.settings, color) {
                 Ok(plan) => plan,
@@ -5130,7 +5134,7 @@ fn show_color_split_body(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBear
                 if ui
                     .add_enabled(!active, egui::Button::new(label).small())
                     .on_hover_text(
-                        "Show this colour's job alone in the layout, cut simulation and preflight",
+                        "Show this colour across the current copy layout in the cut simulation and preflight",
                     )
                     .clicked()
                     && let Err(error) = state.preview_color(doc, color)
@@ -6608,29 +6612,21 @@ fn show_media_layout(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearStat
         });
     if let Some(polylines) = paths {
         let stroke = Stroke::new(1.2, Color32::from_rgb(30, 30, 28));
-        let mut drawn = 0usize;
         for polyline in polylines {
-            let mut previous = None;
-            for point in &polyline.points {
-                let next = map(point);
-                if let Some(previous) = previous {
-                    painter.line_segment([previous, next], stroke);
-                }
-                previous = Some(next);
-                drawn += 1;
-                if drawn >= 6_000 {
-                    break;
-                }
+            // Sample long paths down to a few dozen points instead of stopping
+            // at a total budget: a 25-copy sheet used to hit the old cap partway
+            // through and show only the first row.
+            let points = layout_points(polyline);
+            if points.len() < 2 {
+                continue;
             }
-            if drawn < 6_000
-                && polyline.closed
-                && let (Some(first), Some(last)) = (polyline.points.first(), polyline.points.last())
-            {
-                painter.line_segment([map(last), map(first)], stroke);
+            let step = points.len().div_ceil(96);
+            let mut screen: Vec<egui::Pos2> = points.iter().step_by(step).map(map).collect();
+            let last = map(&points[points.len() - 1]);
+            if screen.last().copied() != Some(last) {
+                screen.push(last);
             }
-            if drawn >= 6_000 {
-                break;
-            }
+            painter.add(egui::Shape::line(screen, stroke));
         }
     } else {
         painter.text(
@@ -8719,7 +8715,9 @@ mod tests {
         assert_eq!(batch.sheets[1].job.polylines.len(), 1);
 
         let mut preview_state = CutBearState::default();
-        preview_state.set_color_quantity(black, 2);
+        // The preview follows the layout's copy grid, not the colour queue's
+        // per-colour quantity.
+        preview_state.layout.copies_x = 2;
         preview_state
             .preview_color(&doc, black)
             .expect("the colour preview should build");

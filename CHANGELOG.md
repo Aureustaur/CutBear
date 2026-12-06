@@ -518,6 +518,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The Vinyl Layout preview showed only the first row of a busy sheet.** Its
+  drawing stopped after 6,000 points, which a 25-copy design reached partway
+  through. It now samples each path down to a few dozen points, so every copy is
+  drawn even on a dense sheet.
+- **Colour preview showed a single cut.** Clicking Simulate on a colour now
+  keeps the layout's copy grid in that colour, instead of resetting to the
+  colour queue's per-colour quantity (one by default), so the preview matches the
+  sheet you are looking at.
 - **A paged copy grid now says why.** When copies move to another sheet, the
   sheet pager explains the width the copies need and the cutter's cut width. If a
   weeding aid is in the cut it adds the weed margin that would bring them back
