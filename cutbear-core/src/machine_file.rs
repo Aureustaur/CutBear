@@ -17,9 +17,15 @@
 //! baud_rate = 9600
 //! flow_control = rts_cts
 //! protocol = hpgl
-//! tool_commands = camm-gl3
 //! note = Press ENTER to leave the menu, then send the cut.
 //! ```
+//!
+//! `tool_commands` selects the tool instructions. It defaults to
+//! `sp-and-force`, the `SP`/`!FS` pair the CAMM-1 CM and GX profiles send.
+//! `camm-gl3` sends `!ST` (tool numbered from zero) and no force, which is
+//! what the Roland PNC-900 manual documents; a machine file should ask for it
+//! only when its own manual or a capture confirms that reading, because other
+//! CAMM-GL III documentation describes `!ST` differently.
 //!
 //! Every key is optional except `id` and `name`; a missing value keeps the
 //! CAMM-1 default, and a file without `protocol` keeps the HP-GL / CAMM-GL

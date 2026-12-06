@@ -31,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Capture, the colour queue, the score-and-cut queue, the test square, the
   handoff to the standalone app and Refresh preview. While a job runs the same
   row carries Cancel and Pause.
+- A built-in **Roland PNC-900** profile, the CAMM-GL III machine the manual in
+  `info/` documents: a job selects its tool with `!ST0` — the manual's
+  "Select Tool", numbered from zero — sends no force because the blade force
+  is a panel slider, and uses the documented `ESC.B`, `ESC.O` and `ESC.E`
+  queries. The CM-12, CM-24 and GX-24 profiles still send `SP` and `!FS`.
 - A CAMM-GL III send asks the cutter how much buffer space is left before each
   chunk: the documented `ESC.B` query answers with the free bytes of the
   1024-byte I/O buffer, and a full buffer makes the worker wait and ask again

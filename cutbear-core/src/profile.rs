@@ -60,9 +60,17 @@ impl Default for CutterLimits {
 
 /// Which tool instructions a profile's firmware understands.
 ///
-/// CAMM-GL III documents `!ST` for picking a tool station and has no force
-/// instruction at all; the Roland CAMM-1 CM and GX series also accept the
-/// HP-GL `SP` and `!FS` extensions. A profile says which of the two it sends.
+/// The Roland PNC-900 manual is the primary source: its CAMM-GL III mode1 and
+/// mode2 instruction list gives `!ST n`, n = 0 or 1, as "Select Tool", and the
+/// same manual has no force instruction at all, because the blade force is a
+/// front-panel slider. The CAMM-1 CM and GX series instead accept the HP-GL
+/// `SP` and `!FS` extensions, and their profiles keep sending those.
+///
+/// A third-party CM-24 guide under `info/` calls `!ST` a sheet-type
+/// (roll/piece) command instead. Both readings cannot be right, and no Roland
+/// CAM-24 manual or capture here settles it, so `Station` is used only where a
+/// machine's own manual backs it: the PNC-900 profile below, and machine files
+/// whose author asks for it explicitly.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolCommands {
@@ -71,6 +79,11 @@ pub enum ToolCommands {
     SpAndForce,
     /// CAMM-GL III `!ST` selects the station, and the force stays on the
     /// machine's own control.
+    ///
+    /// Source: Roland PNC-900 User's Manual, section 8 (mode1 and mode2
+    /// instructions: `!ST n [terminator]`, n [0, 1], "Select Tool") and
+    /// section 11 (the force is a panel slider). The PNC-900 numbers its one
+    /// tool from zero, so a job on station 1 sends `!ST0`.
     Station,
 }
 
@@ -418,7 +431,36 @@ pub const CAMM1_GX24: CutterProfile = CutterProfile {
 };
 
 /// Cutters offered in the CutBear machine menu.
-pub const CUTTER_PROFILES: &[CutterProfile] = &[CAMM1_CM12, CAMM1_CM24, CAMM1_GX24];
+/// Roland PNC-900 profile.
+///
+/// Source: Roland PNC-900 User's Manual, sections 8 and 11. It is the one
+/// CAMM-GL III machine these manual files document, so it is the profile the
+/// `!ST` tool-select path is written for: a job selects the tool with `!ST0`
+/// and sends no force, because the blade force is a front-panel slider.
+/// Speed runs 10-200 mm/s, or 100 mm/s with DIP switch SW-8 ON; the 280 mm
+/// maximum cutting area is narrower than the 50-305 mm loadable media width.
+pub const PNC900: CutterProfile = CutterProfile {
+    id: "roland-pnc-900",
+    display_name: "Roland PNC-900",
+    limits: CutterLimits {
+        units_per_mm: 40,
+        max_media_width_mm: 280.0,
+        max_media_length_mm: 24_998.0,
+        min_force_gf: 30,
+        max_force_gf: 200,
+        max_speed_mm_s: 200,
+        default_force_gf: 80,
+        default_speed_mm_s: 100,
+        tool_stations: 1,
+    },
+    serial: CM24_SERIAL_CONFIG,
+    protocol: Protocol::Hpgl,
+    tool_commands: ToolCommands::Station,
+    setup_note: "Set the blade force with the front-panel slider; CAMM-GL III has no force command.",
+    status_query: Some(CAMM1_STATUS_QUERY),
+};
+
+pub const CUTTER_PROFILES: &[CutterProfile] = &[CAMM1_CM12, CAMM1_CM24, CAMM1_GX24, PNC900];
 
 /// Finds a built-in profile by its stable identifier.
 pub fn cutter_profile(id: &str) -> Option<&'static CutterProfile> {
@@ -539,8 +581,12 @@ mod tests {
             assert!(profile.default_speed_mm_s <= profile.max_speed_mm_s);
             assert!(profile.serial.baud_rate > 0);
             assert_eq!(profile.protocol, Protocol::Hpgl);
-            assert_eq!(profile.tool_commands, ToolCommands::SpAndForce);
-            assert!(profile.sends_force());
+            // Each built-in follows its own manual: the CAMM-1 profiles send
+            // `SP` and `!FS`, while the PNC-900 sends `!ST` and no force.
+            match profile.tool_commands {
+                ToolCommands::SpAndForce => assert!(profile.sends_force()),
+                ToolCommands::Station => assert!(!profile.sends_force()),
+            }
             assert!(profile.status_query.is_some());
         }
     }
@@ -551,6 +597,7 @@ mod tests {
             (CAMM1_CM12, 280.0, 30, 200, 400),
             (CAMM1_CM24, 584.0, 30, 200, 400),
             (CAMM1_GX24, 584.0, 30, 250, 500),
+            (PNC900, 280.0, 30, 200, 200),
         ];
 
         for (profile, width, min_force, max_force, max_speed) in expected {
@@ -594,9 +641,19 @@ mod tests {
     }
 
     #[test]
+    fn the_pnc_900_is_the_station_select_machine() {
+        assert_eq!(PNC900.tool_commands, ToolCommands::Station);
+        assert!(!PNC900.sends_force(), "the force is a panel slider");
+        assert!(PNC900.queries_buffer(), "CAMM-GL III documents ESC.B");
+        assert_eq!(PNC900.tool_stations, 1);
+        assert!(PNC900.setup_note.contains("front-panel"));
+    }
+
+    #[test]
     fn profiles_can_be_found_by_id() {
         assert_eq!(cutter_profile(CAMM1_CM24.id), Some(&CAMM1_CM24));
         assert_eq!(cutter_profile(CAMM1_GX24.id), Some(&CAMM1_GX24));
+        assert_eq!(cutter_profile(PNC900.id), Some(&PNC900));
         assert_eq!(cutter_profile("missing"), None);
     }
 

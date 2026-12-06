@@ -15,6 +15,11 @@ use crate::transport::{Transport, pen_up_command};
 /// emits `PU`/`PD` moves in plotter units. A profile that takes the HP-GL
 /// extensions selects the station with `SP` and sets force with `!FS`; a
 /// CAMM-GL III profile selects it with `!ST` and sends no force.
+///
+/// The `!ST` form follows the Roland PNC-900 manual's mode1/mode2 instruction
+/// list, where `!ST n` (n = 0 or 1) selects the tool; that manual gives no
+/// force instruction. A third-party CM-24 guide reads `!ST` as sheet type, so
+/// only a profile whose own manual or capture backs `Station` may use it.
 pub fn encode_job(profile: &CutterProfile, job: &CutJob) -> Result<String, PlotterError> {
     Ok(encode_job_chunks(profile, job)?.concat())
 }
@@ -207,6 +212,16 @@ mod tests {
         assert_eq!(
             stream,
             "IN;PU;SP1;!FS80;VS10;PA;PU400,400;PD800,400;PD800,800;PD400,800;PD400,400;PU;"
+        );
+    }
+
+    #[test]
+    fn a_pnc_900_job_selects_the_tool_with_st_and_sends_no_force() {
+        let stream = encode_job(&crate::PNC900, &square_job()).expect("square job should encode");
+
+        assert_eq!(
+            stream,
+            "IN;PU;!ST0;VS10;PA;PU400,400;PD800,400;PD800,800;PD400,800;PD400,400;PU;"
         );
     }
 
