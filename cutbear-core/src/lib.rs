@@ -104,7 +104,7 @@ pub use transport::{
 pub use transports::{TcpTransport, cups_queues, send_cups_raw, write_protocol_file};
 pub use units::CutUnits;
 pub use usb::{MAX_USB_DEVICES, UsbDevice, discover_usb_serial_ports};
-pub use weeding::{WeedingReport, WeedingSettings};
+pub use weeding::{WeedingReport, WeedingSettings, add_weeding};
 
 /// A short, operator-facing name for a paint colour.
 ///

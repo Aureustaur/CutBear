@@ -2837,8 +2837,9 @@ fn artwork_size_mm(doc: &CanvasDoc, layout: CutLayout) -> (f32, f32) {
     } else {
         1.0
     };
+    let scale_y = layout.scale_y();
     let width = doc.width as f32 * mm_per_px * scale;
-    let height = doc.height as f32 * mm_per_px * scale;
+    let height = doc.height as f32 * mm_per_px * scale_y;
     let angle = if layout.rotation_degrees.is_finite() {
         layout.rotation_degrees.to_radians()
     } else {
@@ -3201,6 +3202,7 @@ fn artwork_fills(doc: &CanvasDoc, layout: CutLayout, art_bounds: [f32; 4]) -> Ve
         return Vec::new();
     }
     let mm_per_px = 25.4 / doc.dpi * scale;
+    let mm_per_px_y = 25.4 / doc.dpi * layout.scale_y();
     let [min_x, _, max_x, max_y] = art_bounds;
     // Mirroring happens around the artwork's centre, before it is offset onto
     // the media, exactly as `finish_plan` does it.
@@ -3209,7 +3211,7 @@ fn artwork_fills(doc: &CanvasDoc, layout: CutLayout, art_bounds: [f32; 4]) -> Ve
     let copies_y = layout.copies_y.max(1);
     let gap_mm = layout.gap_mm.max(0.0);
     let copy_width_mm = (max_x - min_x) * mm_per_px;
-    let copy_height_mm = (max_y - art_bounds[1]) * mm_per_px;
+    let copy_height_mm = (max_y - art_bounds[1]) * mm_per_px_y;
     // Preview geometry only: cap the work so a very dense file still paints.
     let mut budget = 60_000usize;
     let mut fills = Vec::new();
@@ -4679,6 +4681,7 @@ mod tests {
             &doc,
             CutLayout {
                 scale_percent: 50.0,
+                scale_y_percent: 0.0,
                 ..CutLayout::default()
             },
         );
@@ -4689,6 +4692,7 @@ mod tests {
             &doc,
             CutLayout {
                 scale_percent: 50.0,
+                scale_y_percent: 0.0,
                 rotation_degrees: 90.0,
                 ..CutLayout::default()
             },

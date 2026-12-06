@@ -73,8 +73,12 @@ pub struct CutLayout {
     pub origin_x_mm: f32,
     /// Lower-left job origin on the media, in millimetres.
     pub origin_y_mm: f32,
-    /// Uniform scale applied to the document geometry.
+    /// Scale applied to the document's width.
     pub scale_percent: f32,
+    /// Scale applied to the document's height. Zero follows `scale_percent`, so
+    /// the artwork keeps its proportions unless this is set.
+    #[serde(default)]
+    pub scale_y_percent: f32,
     /// Mirrors the job around its horizontal centre for cutters that need the
     /// artwork reversed (for example, cutting on the back of the media).
     pub mirror_horizontal: bool,
@@ -114,6 +118,7 @@ impl Default for CutLayout {
             origin_x_mm: 0.0,
             origin_y_mm: 0.0,
             scale_percent: 100.0,
+            scale_y_percent: 0.0,
             mirror_horizontal: false,
             rotation_degrees: 0.0,
             media_width_mm: 584.0,
@@ -131,6 +136,21 @@ impl Default for CutLayout {
 }
 
 impl CutLayout {
+    /// The horizontal scale as a multiplier.
+    pub fn scale_x(&self) -> f32 {
+        self.scale_percent / 100.0
+    }
+
+    /// The vertical scale as a multiplier. Zero in `scale_y_percent` follows the
+    /// horizontal scale, which keeps the artwork proportional.
+    pub fn scale_y(&self) -> f32 {
+        if self.scale_y_percent.is_finite() && self.scale_y_percent > 0.0 {
+            self.scale_y_percent / 100.0
+        } else {
+            self.scale_x()
+        }
+    }
+
     /// Fits the media size to the document's physical dimensions, capped to
     /// the cutter's limits. Origin and scale are left at their defaults.
     pub fn for_document(doc: &CanvasDoc, profile: CutterProfile) -> Self {
@@ -393,8 +413,9 @@ fn build_plan_for(
     settings: CutterSettings,
 ) -> Result<CutPlan, PlotterError> {
     let mm_per_px = validate_layout(doc, layout)?;
-    let scale = layout.scale_percent / 100.0;
-    let doc_to_mm = Affine2D::scale(mm_per_px * scale, mm_per_px * scale);
+    let scale = layout.scale_x();
+    let scale_y = layout.scale_y();
+    let doc_to_mm = Affine2D::scale(mm_per_px * scale, mm_per_px * scale_y);
     let mut polylines = Vec::new();
     let mut warnings = Vec::new();
     let mut layer_count = 0usize;
@@ -682,8 +703,9 @@ pub fn build_selection_cut_plan(
     settings: CutterSettings,
 ) -> Result<CutPlan, PlotterError> {
     let mm_per_px = validate_layout(doc, layout)?;
-    let scale = layout.scale_percent / 100.0;
-    let doc_to_mm = Affine2D::scale(mm_per_px * scale, mm_per_px * scale);
+    let scale = layout.scale_x();
+    let scale_y = layout.scale_y();
+    let doc_to_mm = Affine2D::scale(mm_per_px * scale, mm_per_px * scale_y);
 
     if let Some((covered, layer_count)) = covered_vector_selection(doc) {
         let polylines = transform_polylines(covered, doc_to_mm);
@@ -1789,6 +1811,7 @@ mod tests {
         );
         let layout = CutLayout {
             scale_percent: 200.0,
+            scale_y_percent: 0.0,
             ..CutLayout::default()
         };
 
@@ -2040,6 +2063,7 @@ mod tests {
         let id = add_square(&mut doc, 10.0, 10.0, 20.0, 10.0, ColorRgba8::BLACK);
         let layout = CutLayout {
             scale_percent: 200.0,
+            scale_y_percent: 0.0,
             origin_x_mm: 5.0,
             origin_y_mm: 7.0,
             mirror_horizontal: true,

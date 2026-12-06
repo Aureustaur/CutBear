@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The artwork's own ratio lock.** Placement and the Layout & cut toolbar have a
+  Lock ratio box next to the artwork size, on by default. Untick it and Artwork
+  width and Artwork height size the two axes independently (the artwork is then
+  stretched); the Scale % field, Actual size and Fit artwork to sheet put it back
+  in proportion.
 - **The right panel folds.** Every section (Cutter Setup, Production, Print &
   Cut, Saved Jobs, Cut Source and its parts, Placement, Vinyl Layout, About, and
   the Send stage's Summary, Colours, Batch, Preflight and Destination) is a
@@ -509,6 +514,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Every copy gets its own weeding.** With copies on the sheet, the weeding box
+  and easy-weed splits are now added around each copy instead of one box around
+  the whole job, so increasing the copies increases the weeding paths. The weed
+  margin is capped at half the copy gap, so neighbouring boxes cannot overlap, and
+  easy-weed sections stay inside a copy instead of cutting across the sheet.
 - **A tiled job showed an empty sheet.** The Layout & cut sheet only knew how
   to draw the single-sheet preview, so once a job was tiled (or the fit check sent
   it to tiling) the sheet stayed blank and changing Instances appeared to do

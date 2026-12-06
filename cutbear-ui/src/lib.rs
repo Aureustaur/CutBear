@@ -14,8 +14,8 @@ use cutbear_core::{
     MATERIAL_PRESETS, MAX_SAVED_VINYL, MachineProfile, MaterialPreset, PlotterError, Point,
     Polyline, PreflightOptions, PreflightReport, PrintCutCorrection, ProductionSettings, Protocol,
     RollStock, SavedVinyl, SerialFlowControl, SerialParity, Severity, UsbDevice, VINYL_PRESETS,
-    VinylStock, apply_production, color_label, cutter_profile, discover_usb_serial_ports, inspect,
-    material, polyline_length,
+    VinylStock, WeedingSettings, add_weeding, apply_production, color_label, cutter_profile,
+    discover_usb_serial_ports, inspect, material, polyline_length,
 };
 use cutbear_plotter::{
     CutFlow, CutLayerInfo, CutLayout, CutPlan, JobEvent, JobHandle, JobProgress, LayerRole,
@@ -621,6 +621,8 @@ pub struct CutBearState {
     selected_saved_job: Option<usize>,
     /// Keep the cut width and length proportional when either one changes.
     pub lock_cut_ratio: bool,
+    /// Keep the artwork's width and height proportional while sizing it.
+    pub lock_artwork_ratio: bool,
     /// Whether the cut area is grown and shrunk to hold every copy. Sizing the
     /// cut area by hand turns this off.
     pub fit_cut_area_to_job: bool,
@@ -743,6 +745,7 @@ impl Default for CutBearState {
             job_name: String::new(),
             selected_saved_job: None,
             lock_cut_ratio: true,
+            lock_artwork_ratio: true,
             fit_cut_area_to_job: true,
             source: CutSourceMode::SelectedArtwork,
             trace: RasterTraceSettings::default(),
@@ -2456,13 +2459,92 @@ impl CutBearState {
     }
 
     fn apply_production_to_plan(&self, plan: &mut CutPlan) {
-        let report = apply_production(&mut plan.job, self.production);
+        let copies = self.layout.copies_x.max(1) * self.layout.copies_y.max(1);
+        let weeding_requested = self.production.weed_box
+            || self.production.weed_split_horizontal
+            || self.production.weed_split_vertical
+            || self.production.weed_sections;
+        // With copies on the sheet each copy gets its own weeding aids, added
+        // below; a single sheet-sized box would box them all in together.
+        let mut settings = self.production;
+        if copies > 1 && weeding_requested {
+            settings.weed_box = false;
+            settings.weed_split_horizontal = false;
+            settings.weed_split_vertical = false;
+            settings.weed_sections = false;
+        }
+        let report = apply_production(&mut plan.job, settings);
         plan.warnings.extend(report.warnings);
+        if copies > 1 && weeding_requested {
+            self.weed_each_copy(plan);
+        }
         plan.path_count = plan.job.polylines.len();
         plan.cut_length_mm = plan.job.polylines.iter().map(polyline_length).sum();
         if let Some(bounds) = Bounds::from_polylines(&plan.job.polylines) {
             plan.width_mm = bounds.width();
             plan.height_mm = bounds.height();
+        }
+    }
+
+    /// Adds the weeding box and weed splits around each repeated copy, using the
+    /// copy grid the layout already places them on. The margin is capped at half
+    /// the copy gap so neighbouring boxes cannot overlap.
+    fn weed_each_copy(&self, plan: &mut CutPlan) {
+        let copies_x = self.layout.copies_x.max(1);
+        let copies_y = self.layout.copies_y.max(1);
+        let gap = self.layout.gap_mm.max(0.0);
+        let art_width_mm = (plan.width_mm - gap * (copies_x - 1) as f32) / copies_x as f32;
+        let art_height_mm = (plan.height_mm - gap * (copies_y - 1) as f32) / copies_y as f32;
+        if !(art_width_mm > 0.0 && art_height_mm > 0.0) {
+            return;
+        }
+        let margin = if gap > 0.0 {
+            self.production.weed_margin_mm.min(gap / 2.0)
+        } else {
+            0.0
+        };
+        let settings = WeedingSettings {
+            box_enabled: self.production.weed_box,
+            margin_mm: margin,
+            horizontal_split: self.production.weed_split_horizontal,
+            vertical_split: self.production.weed_split_vertical,
+            section_splits: self.production.weed_sections,
+        };
+        let cell_width_mm = art_width_mm + gap;
+        let cell_height_mm = art_height_mm + gap;
+        let mut cells: Vec<Vec<Polyline>> = vec![Vec::new(); (copies_x * copies_y) as usize];
+        for polyline in std::mem::take(&mut plan.job.polylines) {
+            let (min_x, max_x, min_y, max_y) = polyline.points.iter().fold(
+                (
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                ),
+                |(min_x, max_x, min_y, max_y), point| {
+                    (
+                        min_x.min(point.x),
+                        max_x.max(point.x),
+                        min_y.min(point.y),
+                        max_y.max(point.y),
+                    )
+                },
+            );
+            if !min_x.is_finite() {
+                continue;
+            }
+            let center_x = (min_x + max_x) * 0.5 - self.layout.origin_x_mm;
+            let center_y = (min_y + max_y) * 0.5 - self.layout.origin_y_mm;
+            let copy_x = ((center_x / cell_width_mm).floor() as i64)
+                .clamp(0, i64::from(copies_x) - 1) as usize;
+            let copy_y = ((center_y / cell_height_mm).floor() as i64)
+                .clamp(0, i64::from(copies_y) - 1) as usize;
+            cells[copy_y * copies_x as usize + copy_x].push(polyline);
+        }
+        for mut cell in cells {
+            let report = add_weeding(&mut cell, settings);
+            plan.warnings.extend(report.warnings);
+            plan.job.polylines.extend(cell);
         }
     }
 
@@ -2639,6 +2721,7 @@ impl CutBearState {
         if fit.is_finite() && fit > 0.0 {
             let scaled = (self.layout.scale_percent * fit).clamp(1.0, 1_000.0);
             self.layout.scale_percent = (scaled * 10.0).floor() / 10.0;
+            self.layout.scale_y_percent = 0.0;
             self.preview_dirty = true;
         }
     }
@@ -5103,12 +5186,12 @@ pub fn apply_artwork_width(
     if native_width_mm <= 0.0 {
         return false;
     }
-    set_artwork_scale(
-        state,
-        native_width_mm,
-        native_height_mm,
-        width_mm / native_width_mm * 100.0,
-    )
+    state.layout.scale_percent = (width_mm / native_width_mm * 100.0).clamp(1.0, 1_000.0);
+    if state.lock_artwork_ratio {
+        state.layout.scale_y_percent = 0.0;
+    }
+    fit_cut_area_to_native(state, native_width_mm, native_height_mm);
+    true
 }
 
 /// Sizes the artwork so it is `height_mm` tall; the width follows.
@@ -5121,12 +5204,26 @@ pub fn apply_artwork_height(
     if native_height_mm <= 0.0 {
         return false;
     }
-    set_artwork_scale(
-        state,
-        native_width_mm,
-        native_height_mm,
-        height_mm / native_height_mm * 100.0,
-    )
+    let percent = (height_mm / native_height_mm * 100.0).clamp(1.0, 1_000.0);
+    if state.lock_artwork_ratio {
+        state.layout.scale_percent = percent;
+        state.layout.scale_y_percent = 0.0;
+    } else {
+        state.layout.scale_y_percent = percent;
+    }
+    fit_cut_area_to_native(state, native_width_mm, native_height_mm);
+    true
+}
+
+/// Turns the artwork's ratio lock on or off. Turning it off keeps the current
+/// height so the two fields can then be sized on their own.
+pub fn set_artwork_ratio_lock(state: &mut CutBearState, locked: bool) {
+    state.lock_artwork_ratio = locked;
+    if locked {
+        state.layout.scale_y_percent = 0.0;
+    } else if state.layout.scale_y_percent <= 0.0 {
+        state.layout.scale_y_percent = state.layout.scale_x() * 100.0;
+    }
 }
 
 /// The artwork's size after rotation, in millimetres.
@@ -5150,9 +5247,11 @@ fn fit_cut_area_to_native(state: &mut CutBearState, native_width_mm: f32, native
     if !state.fit_cut_area_to_job {
         return;
     }
-    let scale = state.layout.scale_percent / 100.0;
-    let (art_width_mm, art_height_mm) =
-        rotated_artwork_size(state, native_width_mm * scale, native_height_mm * scale);
+    let (art_width_mm, art_height_mm) = rotated_artwork_size(
+        state,
+        native_width_mm * state.layout.scale_x(),
+        native_height_mm * state.layout.scale_y(),
+    );
     let copies_x = state.layout.copies_x.max(1) as f32;
     let copies_y = state.layout.copies_y.max(1) as f32;
     let gap_mm = state.layout.gap_mm;
@@ -5164,22 +5263,8 @@ fn fit_cut_area_to_native(state: &mut CutBearState, native_width_mm: f32, native
     state.layout.media_height_mm = along_mm.max(1.0);
 }
 
-/// Sets the artwork's scale and then the cut area to the artwork plus the origin
-/// margin, so the sheet never stays larger than the artwork it holds.
-fn set_artwork_scale(
-    state: &mut CutBearState,
-    native_width_mm: f32,
-    native_height_mm: f32,
-    scale_percent: f32,
-) -> bool {
-    let scale_percent = scale_percent.clamp(1.0, 1_000.0);
-    state.layout.scale_percent = scale_percent;
-    fit_cut_area_to_native(state, native_width_mm, native_height_mm);
-    true
-}
-
-/// The Layout & cut toolbar's artwork size: the width is editable, the height
-/// follows it, and the cut area follows both.
+/// The Layout & cut toolbar's artwork size: width and height are both editable,
+/// and a ratio lock keeps them proportional.
 pub fn artwork_size_fields(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> bool {
     let (native_width_mm, native_height_mm) = document_size_mm(doc);
     if native_width_mm <= 0.0 || native_height_mm <= 0.0 {
@@ -5187,8 +5272,8 @@ pub fn artwork_size_fields(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBe
     }
     let units = state.units;
     let mut changed = false;
-    let mut width_mm = native_width_mm * state.layout.scale_percent / 100.0;
     ui.label("Artwork size");
+    let mut width_mm = native_width_mm * state.layout.scale_x();
     if sized_dimension_drag(
         ui,
         &mut width_mm,
@@ -5197,19 +5282,35 @@ pub fn artwork_size_fields(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBe
         units,
         native_width_mm,
     )
-    .on_hover_text(
-        "The artwork's width: type 4in, 100mm, or a percentage. The height and cut area follow",
-    )
+    .on_hover_text("The artwork's width; type 4in, 100mm, or a percentage")
     .changed()
     {
         changed |= apply_artwork_width(state, native_width_mm, native_height_mm, width_mm);
     }
-    let height_mm = native_height_mm * state.layout.scale_percent / 100.0;
-    ui.label(
-        RichText::new(format!("\u{00d7} {}", format_dimension(height_mm, units)))
-            .small()
-            .color(muted(ui)),
-    );
+    ui.label("×");
+    let mut height_mm = native_height_mm * state.layout.scale_y();
+    if sized_dimension_drag(
+        ui,
+        &mut height_mm,
+        1.0..=10_000.0,
+        1.0,
+        units,
+        native_height_mm,
+    )
+    .on_hover_text("The artwork's height; unlock the ratio to change it on its own")
+    .changed()
+    {
+        changed |= apply_artwork_height(state, native_width_mm, native_height_mm, height_mm);
+    }
+    let mut locked = state.lock_artwork_ratio;
+    if ui
+        .checkbox(&mut locked, "Lock ratio")
+        .on_hover_text("Keep the artwork's width and height proportional while sizing it")
+        .changed()
+    {
+        set_artwork_ratio_lock(state, locked);
+        changed = true;
+    }
     changed
 }
 
@@ -5893,7 +5994,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
         .spacing([6.0, 3.0])
         .show(ui, |ui| {
             ui.label("Artwork width");
-            let mut art_width_mm = native_width_mm * state.layout.scale_percent / 100.0;
+            let mut art_width_mm = native_width_mm * state.layout.scale_x();
             if sized_dimension_drag(
                 ui,
                 &mut art_width_mm,
@@ -5912,7 +6013,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
             ui.end_row();
 
             ui.label("Artwork height");
-            let mut art_height_mm = native_height_mm * state.layout.scale_percent / 100.0;
+            let mut art_height_mm = native_height_mm * state.layout.scale_y();
             if sized_dimension_drag(
                 ui,
                 &mut art_height_mm,
@@ -5926,6 +6027,20 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
             {
                 changed |=
                     apply_artwork_height(state, native_width_mm, native_height_mm, art_height_mm);
+            }
+            ui.end_row();
+
+            ui.label("Artwork ratio");
+            let mut locked = state.lock_artwork_ratio;
+            if ui
+                .checkbox(&mut locked, "Lock ratio")
+                .on_hover_text(
+                    "Keep the artwork's width and height proportional; untick to size them on their own",
+                )
+                .changed()
+            {
+                set_artwork_ratio_lock(state, locked);
+                changed = true;
             }
             ui.end_row();
 
@@ -6007,6 +6122,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
                 )
                 .changed()
             {
+                state.layout.scale_y_percent = 0.0;
                 changed = true;
             }
             ui.end_row();
@@ -6151,6 +6267,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
             .clicked()
         {
             state.layout.scale_percent = 100.0;
+            state.layout.scale_y_percent = 0.0;
             changed = true;
         }
     });
@@ -8605,6 +8722,25 @@ mod tests {
     }
 
     #[test]
+    fn unlocking_the_artwork_ratio_sizes_the_axes_separately() {
+        let mut state = CutBearState::default();
+        state.layout.origin_x_mm = 0.0;
+        state.layout.origin_y_mm = 0.0;
+        assert!(state.lock_artwork_ratio);
+        set_artwork_ratio_lock(&mut state, false);
+
+        assert!(apply_artwork_width(&mut state, 100.0, 50.0, 80.0));
+        assert!((state.layout.scale_percent - 80.0).abs() < 0.001);
+        assert!((state.layout.scale_y() - 1.0).abs() < 0.001);
+
+        assert!(apply_artwork_height(&mut state, 100.0, 50.0, 25.0));
+        assert!((state.layout.scale_y() - 0.5).abs() < 0.001);
+        assert!((state.layout.scale_percent - 80.0).abs() < 0.001);
+        assert!((state.layout.media_width_mm - 80.0).abs() < 0.01);
+        assert!((state.layout.media_height_mm - 25.0).abs() < 0.01);
+    }
+
+    #[test]
     fn sizing_the_artwork_sizes_the_cut_area_with_it() {
         let mut state = CutBearState::default();
         state.layout.origin_x_mm = 0.0;
@@ -8954,6 +9090,7 @@ mod tests {
                 origin_x_mm: 5.0,
                 origin_y_mm: 5.0,
                 scale_percent: 25.7,
+                scale_y_percent: 0.0,
                 copies_x: 6,
                 gap_mm: 3.0,
                 ..CutLayout::default()
