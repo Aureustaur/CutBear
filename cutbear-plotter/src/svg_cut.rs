@@ -204,8 +204,8 @@ enum SvgTextTag {
 }
 
 /// Whether the source points at a stylesheet the importer will not read: an
-/// `<?xml-stylesheet?>` instruction, a `<link rel="stylesheet">`, or an
-/// `@import` inside a style block.
+/// `<?xml-stylesheet?>` instruction, a `<link>` whose `rel` names a stylesheet,
+/// or an `@import` inside a style block.
 ///
 /// Resolving one would mean following a file or network reference out of an
 /// untrusted document, and honouring it faithfully would need a CSS cascade
@@ -214,11 +214,56 @@ enum SvgTextTag {
 /// blocks inside the document are read by the parser and need no warning.
 fn has_external_stylesheet(raw_svg: &str) -> bool {
     let lower = raw_svg.to_ascii_lowercase();
-    let linked = lower.contains("<link")
-        && (lower.contains("rel=\"stylesheet\"")
-            || lower.contains("rel='stylesheet'")
-            || lower.contains("rel=stylesheet"));
-    lower.contains("xml-stylesheet") || lower.contains("@import") || linked
+    lower.contains("xml-stylesheet") || links_a_stylesheet(&lower) || style_blocks_import(&lower)
+}
+
+/// Whether any `<link>` tag's `rel` token list names a stylesheet.
+///
+/// The value is split on whitespace, so `rel="alternate stylesheet"` and
+/// `rel="preload stylesheet"` count as well as a bare `rel="stylesheet"`.
+fn links_a_stylesheet(lower: &str) -> bool {
+    let mut cursor = 0;
+    while let Some(offset) = lower[cursor..].find("<link") {
+        let start = cursor + offset;
+        let Some(end) = find_tag_end(lower, start + "<link".len()) else {
+            return false;
+        };
+        let tag = &lower[start + "<link".len()..end];
+        let quoted = attribute_value(tag, "rel").is_some_and(|rel| {
+            rel.split_ascii_whitespace()
+                .any(|token| token == "stylesheet")
+        });
+        // An unquoted value cannot contain a space, so a bare stylesheet rel
+        // is still recognised without the token split.
+        if quoted || tag.contains("rel=stylesheet") {
+            return true;
+        }
+        cursor = end;
+    }
+    false
+}
+
+/// Whether any `<style>` block's CSS contains an `@import` rule.
+///
+/// Only the text between `<style>` and its closing tag is searched, so artwork
+/// text or an attribute value that merely mentions `@import` stays silent.
+fn style_blocks_import(lower: &str) -> bool {
+    let mut cursor = 0;
+    while let Some(offset) = lower[cursor..].find("<style") {
+        let start = cursor + offset;
+        let Some(open_end) = find_tag_end(lower, start + "<style".len()) else {
+            return false;
+        };
+        let body = &lower[open_end + 1..];
+        let Some(close) = body.find("</style") else {
+            return false;
+        };
+        if body[..close].contains("@import") {
+            return true;
+        }
+        cursor = open_end + 1 + close;
+    }
+    false
 }
 
 /// Whether the source contains any opening `<text>` or `<tspan>` tag.
@@ -2169,6 +2214,45 @@ mod tests {
 
         assert!(
             geometry.warnings.contains(&SvgCutFeature::ExternalStyles),
+            "{:?}",
+            geometry.warnings
+        );
+    }
+
+    #[test]
+    fn an_alternate_stylesheet_is_reported() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><link rel="alternate stylesheet" href="cut.css"/></defs><rect width="10" height="10" fill="#000"/></svg>"##;
+
+        let geometry = svg_cut_geometry(svg).expect("the drawing imports");
+
+        assert!(
+            geometry.warnings.contains(&SvgCutFeature::ExternalStyles),
+            "{:?}",
+            geometry.warnings
+        );
+    }
+
+    #[test]
+    fn a_link_that_is_not_a_stylesheet_is_not_reported() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><link rel="icon" href="cut.png"/></defs><rect width="10" height="10" fill="#000"/></svg>"##;
+
+        let geometry = svg_cut_geometry(svg).expect("the drawing imports");
+
+        assert!(
+            !geometry.warnings.contains(&SvgCutFeature::ExternalStyles),
+            "{:?}",
+            geometry.warnings
+        );
+    }
+
+    #[test]
+    fn artwork_text_that_mentions_an_import_is_not_reported() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><text x="10" y="20" font-family="CutBearTestSans" font-size="8">@import url(cut.css)</text><rect width="10" height="10" fill="#000"/></svg>"##;
+
+        let geometry = svg_cut_geometry_with_test_font(svg).expect("the drawing imports");
+
+        assert!(
+            !geometry.warnings.contains(&SvgCutFeature::ExternalStyles),
             "{:?}",
             geometry.warnings
         );

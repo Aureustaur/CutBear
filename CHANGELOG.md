@@ -131,8 +131,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stroke, or is itself masked is reported and cut unmasked, and that warning
   now says so.
 - External stylesheets. A document that links one — `<?xml-stylesheet?>`,
-  `<link rel="stylesheet">`, or `@import` — is reported instead of being cut
-  as though the stylesheet had no say. Resolving one would mean reading a file
+  a `<link>` whose `rel` names a stylesheet (including
+  `rel="alternate stylesheet"`), or an `@import` rule inside a `<style>` block
+  — is reported instead of being cut as though the stylesheet had no say. Resolving one would mean reading a file
   or network resource out of an untrusted document, and honouring it
   faithfully would need a CSS cascade over the mark-up, so it is out of scope
   for a local import and the warning says which shapes may come out unstyled.
