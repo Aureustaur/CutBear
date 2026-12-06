@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Layout & cut** screen: a **Design / Layout & cut** switch above the main canvas.
+  Layout & cut draws the whole vinyl sheet at true proportions, with the pin strips,
+  the cut-area border, and the repeated job at its real size and position. The same
+  screen sets the **instances** (copies across and along), the **gap** between them,
+  the total instance count, and **Fit media** / **Single copy**.
+- **Easy-weed sections** in Production: cuts a split line through every empty band
+  in both directions, so a large waste web lifts in smaller pieces. Lines are only
+  placed where no path crosses them, and a warning is shown when no band is wide
+  enough.
 - **Units** are chosen in **Settings** (millimetres or inches) and saved to
   `ui.json`, so the cutter panel, every readout, speeds, and new projects open
   in the chosen units on the next launch.
@@ -448,6 +457,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The chosen units were reset to millimetres when a new project reset the cutter
+  panel, so an inch setting looked like it had not been saved. A document reset now
+  keeps the units, and a regression test covers it.
 - The artwork fills behind the blade lines were drawn in document pixels
   rather than where the job was placed, so a filled copy of the artwork sat
   mirrored and offset from its own cut lines, and the counters in letters were
