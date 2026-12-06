@@ -2519,6 +2519,31 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
             )
             .on_hover_text("Scale the whole cut up or down")
             .changed();
+        ui.label("Rotation");
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut cut.layout.rotation_degrees)
+                    .range(-360.0..=360.0)
+                    .speed(1.0)
+                    .update_while_editing(false)
+                    .suffix("°"),
+            )
+            .on_hover_text("Turn the whole job before it is placed on the sheet")
+            .changed();
+        if ui.small_button("90°").clicked() {
+            cut.layout.rotation_degrees =
+                (cut.layout.rotation_degrees + 90.0).rem_euclid(360.0);
+            changed = true;
+        }
+        if ui.small_button("-90°").clicked() {
+            cut.layout.rotation_degrees =
+                (cut.layout.rotation_degrees - 90.0).rem_euclid(360.0);
+            changed = true;
+        }
+        if ui.small_button("0°").clicked() {
+            cut.layout.rotation_degrees = 0.0;
+            changed = true;
+        }
         changed |= ui
             .checkbox(&mut cut.layout.mirror_horizontal, "Mirror")
             .on_hover_text("Reverse the job for cutting on the back of the media")
@@ -3324,7 +3349,14 @@ fn inside_triangle(point: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bo
 /// The artwork fills for the canvas, or nothing when the job is placed per
 /// sheet or copy and one placement would put them somewhere else.
 fn preview_fills(doc: &CanvasDoc, cut: &CutBearState) -> Vec<ArtworkFill> {
-    if cut.tiling.is_some() || cut.layout.nest_copies || cut.print_cut_enabled {
+    // The fills are built from unrotated document geometry, so a rotated job
+    // shows its blade lines only rather than a fill that would not line up.
+    if cut.tiling.is_some()
+        || cut.layout.nest_copies
+        || cut.print_cut_enabled
+        || (cut.layout.rotation_degrees.is_finite()
+            && cut.layout.rotation_degrees.rem_euclid(360.0) > 1.0e-3)
+    {
         return Vec::new();
     }
     let Some(plan) = cut.preview.as_ref() else {

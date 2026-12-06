@@ -98,6 +98,11 @@ impl CutJobPreset {
         self.layout.copies_y = self.layout.copies_y.clamp(1, 20);
         self.layout.gap_mm =
             finite_dimension(self.layout.gap_mm, fallback.gap_mm).clamp(0.0, 100.0);
+        self.layout.rotation_degrees = if self.layout.rotation_degrees.is_finite() {
+            self.layout.rotation_degrees.rem_euclid(360.0)
+        } else {
+            0.0
+        };
         self.layout.tile_overlap_mm =
             finite_dimension(self.layout.tile_overlap_mm, fallback.tile_overlap_mm)
                 .clamp(0.0, 100.0);
@@ -1316,6 +1321,11 @@ impl CutBearState {
             self.layout.origin_y_mm = self.layout.origin_y_mm.clamp(0.0, profile_length_mm);
         }
         self.layout.origin_x_mm = self.layout.origin_x_mm.clamp(0.0, max_cut_width.max(0.0));
+        self.layout.rotation_degrees = if self.layout.rotation_degrees.is_finite() {
+            self.layout.rotation_degrees.rem_euclid(360.0)
+        } else {
+            0.0
+        };
     }
 
     /// Loads a fresh roll of the currently loaded length.
@@ -7361,6 +7371,16 @@ mod tests {
             point_along(std::slice::from_ref(&path), 11.0).expect("head on the closing edge");
         assert!((head.x - 0.8).abs() < 1e-4, "{head:?}");
         assert!((head.y - 0.6).abs() < 1e-4, "{head:?}");
+    }
+
+    #[test]
+    fn a_layout_rotation_stays_within_one_turn() {
+        let mut state = CutBearState::default();
+        state.layout.rotation_degrees = 450.0;
+
+        state.layout_changed();
+
+        assert!((state.layout.rotation_degrees - 90.0).abs() < 0.01);
     }
 
     #[test]

@@ -78,6 +78,10 @@ pub struct CutLayout {
     /// Mirrors the job around its horizontal centre for cutters that need the
     /// artwork reversed (for example, cutting on the back of the media).
     pub mirror_horizontal: bool,
+    /// Rotation applied to the whole job before placement, in degrees clockwise
+    /// on screen. Zero leaves the artwork upright.
+    #[serde(default)]
+    pub rotation_degrees: f32,
     /// Usable media width in millimetres.
     pub media_width_mm: f32,
     /// Usable media length in millimetres.
@@ -111,6 +115,7 @@ impl Default for CutLayout {
             origin_y_mm: 0.0,
             scale_percent: 100.0,
             mirror_horizontal: false,
+            rotation_degrees: 0.0,
             media_width_mm: 584.0,
             media_height_mm: 1_000.0,
             copies_x: 1,
@@ -1137,6 +1142,10 @@ fn finish_plan(
         return Err(no_cut_layers(warnings));
     }
 
+    // Rotation happens before placement, so the copies, the fit check, and the
+    // preview all see the turned artwork.
+    rotate_polylines(&mut polylines, layout.rotation_degrees);
+
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
@@ -1288,6 +1297,47 @@ fn finish_plan(
     })
 }
 
+/// Turns flattened geometry about its own centre. A positive angle is
+/// clockwise on screen, where document y grows down. Anything that is not a
+/// finite angle, or a whole turn, is left alone.
+fn rotate_polylines(polylines: &mut [Polyline], degrees: f32) {
+    if !degrees.is_finite() {
+        return;
+    }
+    let angle = degrees.rem_euclid(360.0);
+    if angle <= 1.0e-3 {
+        return;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for point in polylines.iter().flat_map(|polyline| &polyline.points) {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return;
+        }
+        min_x = min_x.min(point.x);
+        min_y = min_y.min(point.y);
+        max_x = max_x.max(point.x);
+        max_y = max_y.max(point.y);
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return;
+    }
+    let center_x = (min_x + max_x) * 0.5;
+    let center_y = (min_y + max_y) * 0.5;
+    let (sin, cos) = angle.to_radians().sin_cos();
+    for point in polylines
+        .iter_mut()
+        .flat_map(|polyline| polyline.points.iter_mut())
+    {
+        let dx = point.x - center_x;
+        let dy = point.y - center_y;
+        point.x = center_x + dx * cos - dy * sin;
+        point.y = center_y + dx * sin + dy * cos;
+    }
+}
+
 fn preview_polylines(polylines: &[Polyline], doc_scale: f32) -> Vec<Polyline> {
     let inv = 1.0 / doc_scale;
     polylines
@@ -1426,6 +1476,38 @@ mod tests {
             Some(ColorRgba8::from_rgba(20, 40, 60, 255))
         );
         assert!(layers[0].cuttable);
+    }
+
+    #[test]
+    fn a_rotated_job_is_turned_before_it_is_placed() {
+        let mut doc = path_doc(100, 100);
+        let id = add_square(&mut doc, 10.0, 10.0, 40.0, 20.0, ColorRgba8::BLACK);
+
+        // A cut area too narrow for the upright 40 mm square, but wide enough
+        // once it is turned on its side.
+        let narrow = CutLayout {
+            media_width_mm: 30.0,
+            media_height_mm: 60.0,
+            ..CutLayout::default()
+        };
+        assert!(build_cut_plan(&doc, &[id], narrow, CutterSettings::new(80, 100)).is_err());
+
+        let turned = build_cut_plan(
+            &doc,
+            &[id],
+            CutLayout {
+                rotation_degrees: 90.0,
+                ..narrow
+            },
+            CutterSettings::new(80, 100),
+        )
+        .expect("the turned job fits the narrow cut area");
+        assert!((turned.width_mm - 20.0).abs() < 0.01, "{}", turned.width_mm);
+        assert!(
+            (turned.height_mm - 40.0).abs() < 0.01,
+            "{}",
+            turned.height_mm
+        );
     }
 
     #[test]

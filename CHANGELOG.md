@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Rotation for Layout & cut.** The sheet has a rotation field plus 90°, -90° and
+  0° buttons. The whole job is turned about its own centre before copies, the fit
+  check and the preview, so a job that is too wide for the cut area can be cut on
+  its side. Rotation is saved with cut jobs and restored with them.
 - **Design and Layout are separate screens.** A project opens in the Design
   editing area with its design tools and no cutter panel; **Layout & cut** shows
   the sheet and the cutter panel, with the vinyl and machine settings as the
