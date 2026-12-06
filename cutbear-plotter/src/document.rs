@@ -1205,22 +1205,12 @@ fn finish_plan(
     if art_width_mm == 0.0 && art_height_mm == 0.0 {
         return Err(no_cut_layers(warnings));
     }
-    // Copies are spaced by the gap plus a clear weeding margin on each side, so
-    // neighbouring weed boxes can never end up pushed together.
-    let weeding_margin_mm = if layout.weeding.box_enabled
-        || layout.weeding.horizontal_split
-        || layout.weeding.vertical_split
-        || layout.weeding.section_splits
-    {
-        layout.weeding.margin_mm
-    } else {
-        0.0
-    };
-    let copy_gap_mm = layout.gap_mm + 2.0 * weeding_margin_mm;
+    // The bounds already include the weeding box, so the gap is the clear sheet
+    // between neighbouring boxes.
     let grid_width_mm = art_width_mm * layout.copies_x as f32
-        + copy_gap_mm * (layout.copies_x.saturating_sub(1)) as f32;
+        + layout.gap_mm * (layout.copies_x.saturating_sub(1)) as f32;
     let grid_height_mm = art_height_mm * layout.copies_y as f32
-        + copy_gap_mm * (layout.copies_y.saturating_sub(1)) as f32;
+        + layout.gap_mm * (layout.copies_y.saturating_sub(1)) as f32;
     if !layout.nest_copies {
         let right = layout.origin_x_mm + grid_width_mm;
         let top = layout.origin_y_mm + grid_height_mm;
@@ -1263,7 +1253,7 @@ fn finish_plan(
             NestOptions {
                 media_width_mm: available_width,
                 media_length_mm: available_length,
-                gap_mm: copy_gap_mm,
+                gap_mm: layout.gap_mm,
                 rotate: true,
             },
         )
@@ -1292,8 +1282,8 @@ fn finish_plan(
 
         for copy_y in 0..layout.copies_y {
             for copy_x in 0..layout.copies_x {
-                let dx = copy_x as f32 * (art_width_mm + copy_gap_mm);
-                let dy = copy_y as f32 * (art_height_mm + copy_gap_mm);
+                let dx = copy_x as f32 * (art_width_mm + layout.gap_mm);
+                let dy = copy_y as f32 * (art_height_mm + layout.gap_mm);
                 for polyline in &polylines {
                     let mut copy = polyline.clone();
                     for point in &mut copy.points {
@@ -1534,10 +1524,10 @@ mod tests {
         boxes.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
         assert_eq!(boxes.len(), 2, "one weeding box per copy");
-        // 5 mm gap plus the 2 mm weed margin either side of the boxes.
+        // The 5 mm gap is the clear sheet between the two boxes.
         assert!(
-            (boxes[1].0 - boxes[0].0 - 43.0).abs() < 0.01,
-            "the weed boxes are kept clear of each other: {boxes:?}"
+            (boxes[1].0 - boxes[0].0 - 39.0).abs() < 0.01,
+            "the copies are a gap apart: {boxes:?}"
         );
     }
 

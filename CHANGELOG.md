@@ -517,9 +517,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Weeding belongs to each copy, not the sheet.** The weeding box and easy-weed
   splits are now added to the artwork before its copies are repeated, so every
   copy gets its own box and its own section lines; there is no guesswork about
-  which copy a path belongs to. Copies are now spaced by the gap plus the weed
-  margin on either side, so neighbouring boxes never touch, and the cut area is
-  sized to hold that separation.
+  which copy a path belongs to. The gap is measured between the weed boxes, and
+  the cut area is sized to hold every box, its gap and the origin margins.
 - **A tiled job showed an empty sheet.** The Layout & cut sheet only knew how
   to draw the single-sheet preview, so once a job was tiled (or the fit check sent
   it to tiling) the sheet stayed blank and changing Instances appeared to do

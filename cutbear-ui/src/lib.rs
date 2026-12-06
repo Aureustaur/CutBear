@@ -5215,13 +5215,10 @@ fn fit_cut_area_to_native(state: &mut CutBearState, native_width_mm: f32, native
     };
     let cell_width_mm = art_width_mm + 2.0 * weeding_margin_mm;
     let cell_height_mm = art_height_mm + 2.0 * weeding_margin_mm;
-    // The planner keeps the gap plus a margin either side between copies, so the
-    // cut area has to hold that same separation.
-    let copy_gap_mm = gap_mm + 2.0 * weeding_margin_mm;
     let across_mm =
-        copies_x * cell_width_mm + (copies_x - 1.0) * copy_gap_mm + 2.0 * state.layout.origin_x_mm;
+        copies_x * cell_width_mm + (copies_x - 1.0) * gap_mm + 2.0 * state.layout.origin_x_mm;
     let along_mm =
-        copies_y * cell_height_mm + (copies_y - 1.0) * copy_gap_mm + 2.0 * state.layout.origin_y_mm;
+        copies_y * cell_height_mm + (copies_y - 1.0) * gap_mm + 2.0 * state.layout.origin_y_mm;
     state.layout.media_width_mm = across_mm.clamp(1.0, MAX_VINYL_WIDTH_MM);
     state.layout.media_height_mm = along_mm.max(1.0);
 }
@@ -8198,8 +8195,7 @@ mod tests {
         let art_height_mm = native_height_mm * state.layout.scale_y();
         let cell_width_mm = art_width_mm + 2.0 * 4.0;
         let cell_height_mm = art_height_mm + 2.0 * 4.0;
-        let copy_gap_mm = 2.0 + 2.0 * 4.0;
-        let across_mm = 3.0 * cell_width_mm + 2.0 * copy_gap_mm;
+        let across_mm = 3.0 * cell_width_mm + 2.0 * 2.0;
         let along_mm = cell_height_mm;
 
         assert!((state.layout.media_width_mm - across_mm).abs() < 0.01);
