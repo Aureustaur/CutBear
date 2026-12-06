@@ -83,6 +83,9 @@ struct RasterImportDialog {
     action: RasterImportAction,
     trace: RasterTraceSettings,
     hide_source: bool,
+    /// The image is already in the document, opened as its own project, so the
+    /// dialog traces that layer instead of placing another copy of it.
+    source_layer: Option<LayerId>,
     error: Option<String>,
 }
 
@@ -95,6 +98,7 @@ impl Default for RasterImportDialog {
             action: RasterImportAction::Trace,
             trace: RasterTraceSettings::default(),
             hide_source: true,
+            source_layer: None,
             error: None,
         }
     }
@@ -355,7 +359,28 @@ impl CutBearApp {
         else {
             return;
         };
+        if is_raster_path(&path) {
+            if self.open_path(&path) {
+                self.offer_trace_for_loaded_image(&path);
+            }
+            return;
+        }
         self.open_path(&path);
+    }
+
+    /// Offers the same trace-or-keep choice as Add Artwork for an image that
+    /// was just opened as its own project.
+    fn offer_trace_for_loaded_image(&mut self, path: &Path) {
+        let Some(source) = self.doc.as_ref().and_then(first_raster_layer_id) else {
+            return;
+        };
+        self.raster_import = RasterImportDialog {
+            open: true,
+            path: path.to_path_buf(),
+            companion: vector_companion(path),
+            source_layer: Some(source),
+            ..RasterImportDialog::default()
+        };
     }
 
     fn add_artwork_dialog(&mut self) {
@@ -419,15 +444,23 @@ impl CutBearApp {
         // A previous failure must not keep the dialog open after a successful
         // retry.
         self.raster_import.error = None;
-        let source = match place_image_layer_from_file(doc, &path) {
-            Ok(id) => id,
-            Err(error) => {
-                self.raster_import.error = Some(format!("Could not place image: {error}"));
-                return;
-            }
+        let already_open = self.raster_import.source_layer;
+        let source = match already_open {
+            Some(id) => id,
+            None => match place_image_layer_from_file(doc, &path) {
+                Ok(id) => id,
+                Err(error) => {
+                    self.raster_import.error = Some(format!("Could not place image: {error}"));
+                    return;
+                }
+            },
         };
         if action == RasterImportAction::KeepRaster {
-            self.status = Some(format!("Added raster artwork from {}", path.display()));
+            self.status = Some(if already_open.is_some() {
+                format!("Kept {} as a raster layer", path.display())
+            } else {
+                format!("Added raster artwork from {}", path.display())
+            });
             return;
         }
         match trace_raster_to_vector(doc, source, trace) {
@@ -477,10 +510,13 @@ impl CutBearApp {
             .show(ctx, |ui| {
                 ui.set_min_width(450.0);
                 ui.label(RichText::new(file_name).size(16.0).strong().color(TEXT));
+                let loaded = dialog.source_layer.is_some();
                 ui.label(
-                    RichText::new(
-                        "This file has pixels, not cutter paths. CutBear can convert it here before adding it to the project.",
-                    )
+                    RichText::new(if loaded {
+                        "The image is open as a raster layer. Trace it into cut paths now, or keep it as pixels."
+                    } else {
+                        "This file has pixels, not cutter paths. CutBear can convert it here before adding it to the project."
+                    })
                     .small()
                     .color(TEXT_MUTED),
                 );
@@ -590,7 +626,14 @@ impl CutBearApp {
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Import").clicked() {
+                    if ui
+                        .button(if dialog.source_layer.is_some() {
+                            "Apply"
+                        } else {
+                            "Import"
+                        })
+                        .clicked()
+                    {
                         import = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -607,9 +650,16 @@ impl CutBearApp {
         if use_companion {
             dialog.open = false;
             let companion = dialog.companion.take();
+            let loaded_image = dialog.source_layer.take();
             self.raster_import = dialog;
             if let Some(companion) = companion {
-                self.add_artwork(companion);
+                if loaded_image.is_some() {
+                    // The image was opened as this project; the companion
+                    // holds the curves, so it becomes the project instead.
+                    self.open_path(&companion);
+                } else {
+                    self.add_artwork(companion);
+                }
             }
             return;
         }
@@ -1773,6 +1823,14 @@ fn vector_companion(path: &Path) -> Option<PathBuf> {
         let candidate = parent.join(format!("{}.{extension}", stem.to_string_lossy()));
         candidate.is_file().then_some(candidate)
     })
+}
+
+/// The bottom-most raster layer, which is what an opened image becomes.
+fn first_raster_layer_id(doc: &CanvasDoc) -> Option<LayerId> {
+    doc.layers
+        .iter()
+        .find(|layer| layer.as_raster().is_some())
+        .map(|layer| layer.id)
 }
 
 fn is_raster_path(path: &Path) -> bool {
@@ -3056,6 +3114,48 @@ mod tests {
         assert!(app.cut.continue_batch().is_some());
         assert_eq!(app.cut.batch_resume_from(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_opened_image_is_the_layer_the_welcome_dialog_traces() {
+        let mut pixels = vec![255u8; 40 * 40 * 4];
+        for y in 10..30 {
+            for x in 10..30 {
+                let i = (y * 40 + x) * 4;
+                pixels[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        let mut doc = CanvasDoc::from_rgba_image("Photo", 40, 40, &pixels).expect("image document");
+        doc.dpi = 25.4;
+
+        // The welcome screen opens the image as a project, then offers to trace
+        // it, so the dialog has to find the layer that is already in the file.
+        let found = first_raster_layer_id(&doc).expect("a raster layer to trace");
+        assert!(
+            doc.layer(found)
+                .is_some_and(|layer| layer.as_raster().is_some()),
+            "the dialog traces the opened image, not a vector layer"
+        );
+
+        let (id, contours, _) = trace_raster_to_vector(
+            &mut doc,
+            found,
+            RasterTraceSettings {
+                mode: RasterTraceMode::Dark,
+                threshold: 128,
+            },
+        )
+        .expect("the black square should trace");
+        assert_eq!(contours, 1);
+        assert!(doc.layer(id).is_some_and(|layer| layer.is_vector()));
+        assert_eq!(
+            doc.layers
+                .iter()
+                .filter(|layer| layer.as_raster().is_some())
+                .count(),
+            1,
+            "no second copy of the image is placed"
+        );
     }
 
     #[test]

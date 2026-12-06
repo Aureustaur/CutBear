@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A **Load Image...** button on the standalone welcome screen. It opens a PNG,
   JPEG, or other image as a project of its own, so a photo or scan can be
   traced and cut without filling in the New Project form first.
+  A loaded image then offers the same trace-or-keep-raster choice as Add
+  Artwork, tracing the layer already in the project instead of placing a copy.
 - An About section at the bottom of the CutBear panel. It names the running
   version, the git commit the build came from (marked `-dirty` when tracked
   files were edited), the build time in UTC, the license, whether the panel is
