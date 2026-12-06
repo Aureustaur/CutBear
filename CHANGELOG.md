@@ -141,6 +141,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Artwork size is editable directly.** Placement now starts with Artwork width
+  and Artwork height fields (inches, millimetres, or a percentage of the artwork's
+  own size) that change Scale and keep the proportions, so sizing the object no
+  longer means finding Scale. The sheet fields below are renamed Cut area width
+  and Cut area length, and the Fit media button is now Fit artwork to sheet.
 - **Lock ratio is on by default**, so changing the cut width now keeps the cut
   length proportional (and the reverse) unless it is switched off. Saved jobs
   from older files default to locked as well.

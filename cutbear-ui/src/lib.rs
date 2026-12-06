@@ -5717,7 +5717,47 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
         .num_columns(2)
         .spacing([6.0, 3.0])
         .show(ui, |ui| {
-            ui.label("Cut width");
+            ui.label("Artwork width");
+            let mut art_width_mm = native_width_mm * state.layout.scale_percent / 100.0;
+            if sized_dimension_drag(
+                ui,
+                &mut art_width_mm,
+                1.0..=10_000.0,
+                1.0,
+                units,
+                native_width_mm,
+            )
+            .on_hover_text(
+                "The artwork's width: type 4in, 100mm, or a percentage. The height follows to keep its proportions",
+            )
+            .changed()
+            {
+                state.layout.scale_percent =
+                    (art_width_mm / native_width_mm * 100.0).clamp(1.0, 1_000.0);
+                changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Artwork height");
+            let mut art_height_mm = native_height_mm * state.layout.scale_percent / 100.0;
+            if sized_dimension_drag(
+                ui,
+                &mut art_height_mm,
+                1.0..=10_000.0,
+                1.0,
+                units,
+                native_height_mm,
+            )
+            .on_hover_text("The artwork's height; the width follows to keep its proportions")
+            .changed()
+            {
+                state.layout.scale_percent =
+                    (art_height_mm / native_height_mm * 100.0).clamp(1.0, 1_000.0);
+                changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Cut area width");
             width_changed = sized_dimension_drag(
                 ui,
                 &mut state.layout.media_width_mm,
@@ -5730,7 +5770,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
             changed |= width_changed;
             ui.end_row();
 
-            ui.label("Cut length");
+            ui.label("Cut area length");
             length_changed = sized_dimension_drag(
                 ui,
                 &mut state.layout.media_height_mm,
@@ -5771,7 +5811,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
             }
             ui.end_row();
 
-            ui.label("Scale");
+            ui.label("Scale %");
             let parser_units = units;
             if ui
                 .add(
@@ -5908,8 +5948,8 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
     show_calibration(ui, state, &mut changed);
     ui.horizontal_wrapped(|ui| {
         if ui
-            .button("Fit media")
-            .on_hover_text("Scale the cut up or down so it fills the configured media")
+            .button("Fit artwork to sheet")
+            .on_hover_text("Scale the artwork down so it fills the cut area")
             .clicked()
         {
             state.fit_to_media(doc);
@@ -5949,7 +5989,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
     {
         ui.label(
             RichText::new(
-                "Cut does not fit this sheet: check the origin, use Fit media, or enable tiling for oversized artwork.",
+                "Cut does not fit this sheet: check the origin, use Fit artwork to sheet, or enable tiling for oversized artwork.",
             )
             .small()
             .color(Color32::from_rgb(225, 160, 80)),
@@ -6177,9 +6217,11 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
         );
         if plan.width_mm > sheet_width || plan.height_mm > sheet_height {
             ui.label(
-                RichText::new("Layout is larger than the sheet; use Fit media or fewer copies.")
-                    .small()
-                    .color(Color32::from_rgb(225, 160, 80)),
+                RichText::new(
+                    "Layout is larger than the sheet; use Fit artwork to sheet or fewer copies.",
+                )
+                .small()
+                .color(Color32::from_rgb(225, 160, 80)),
             );
         }
     }

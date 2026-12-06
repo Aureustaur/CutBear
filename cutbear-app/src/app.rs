@@ -2457,8 +2457,8 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
             .color(look::muted(ui)),
         );
         if ui
-            .button("Fit media")
-            .on_hover_text("Scale the cut so it fills the sheet")
+            .button("Fit artwork to sheet")
+            .on_hover_text("Scale the artwork so it fills the cut area")
             .clicked()
         {
             cut.fit_to_media(doc);
@@ -2473,7 +2473,7 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
         }
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label("Size");
+        ui.label("Artwork size");
         changed |= stepped_value(
             ui,
             &mut cut.layout.scale_percent,
