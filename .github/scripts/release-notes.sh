@@ -39,6 +39,62 @@ if ! grep -q '^### ' "$changes"; then
   exit 1
 fi
 
+# GitHub renders a release body with hard line breaks. The changelog is wrapped
+# for reading, so reflow each paragraph and bullet onto one line before it is
+# published; otherwise every source line becomes a ragged line on the page.
+python3 - "$changes" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+lines = path.read_text(encoding="utf-8").splitlines()
+out = []
+block = []
+fence = False
+bullet = re.compile(r"^\s*(?:[-*+] |\d+\. )")
+
+def flush():
+    if not block:
+        return
+    first = block[0].strip()
+    if first.startswith(("#", "|", "<")):
+        out.extend(block)
+    else:
+        out.append(" ".join([block[0].rstrip()] + [line.strip() for line in block[1:]]))
+    block.clear()
+
+for line in lines:
+    if fence:
+        out.append(line)
+        if line.lstrip().startswith("```"):
+            fence = False
+        continue
+    if line.lstrip().startswith("```"):
+        flush()
+        out.append(line)
+        fence = True
+        continue
+    if not line.strip():
+        flush()
+        out.append("")
+        continue
+    if line.lstrip().startswith(("#", "|", "<")):
+        flush()
+        out.append(line)
+        continue
+    if bullet.match(line):
+        flush()
+        block = [line]
+        continue
+    if block:
+        block.append(line)
+    else:
+        block = [line]
+flush()
+path.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+
 total="$(awk '
   /^### / { in_section = 1; next }
   in_section && /^- / { count++ }
