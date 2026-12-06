@@ -1662,16 +1662,10 @@ impl CutBearApp {
                 settings_requested = true;
             }
         });
-        // The status used to be laid over this row from the right, where it ran
-        // into the buttons once the window was narrower than the whole bar; it
-        // gets a line of its own and wraps.
+        // The status gets a line of its own and wraps, so warnings are readable
+        // rather than cut off part way through.
         if let Some(status) = &self.status {
-            ui.label(
-                RichText::new(status_summary(status))
-                    .small()
-                    .color(look::muted(ui)),
-            )
-            .on_hover_text(status);
+            ui.add(egui::Label::new(RichText::new(status).small().color(look::muted(ui))).wrap());
         }
         HeaderRequest {
             open: open_requested,
@@ -2169,16 +2163,6 @@ impl eframe::App for CutBearApp {
 
 /// Shortens a long status for the header. The full message stays on hover,
 /// and a bounded label cannot run left over the project name.
-fn status_summary(status: &str) -> String {
-    const MAX_CHARS: usize = 72;
-    if status.chars().count() <= MAX_CHARS {
-        return status.to_string();
-    }
-    let mut summary: String = status.chars().take(MAX_CHARS - 1).collect();
-    summary.push('…');
-    summary
-}
-
 /// A PostScript companion next to a raster file, such as `ohgeeze.eps` for
 /// `ohgeeze.jpg`. The vector file cuts the artwork's true curves, so the
 /// image is only a preview when the companion exists.
@@ -2588,6 +2572,33 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
         cut.layout_changed();
     }
 
+    if cut.preview.is_none()
+        && cut.tiling.is_none()
+        && let Some(error) = &cut.preview_error
+    {
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(54, 32, 32))
+            .inner_margin(egui::Margin::same(8))
+            .corner_radius(CornerRadius::same(4))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("The job does not fit the sheet")
+                        .strong()
+                        .color(ERROR),
+                );
+                ui.label(RichText::new(error).color(ERROR));
+                ui.label(
+                    RichText::new(
+                        "Use Fit media to scale the artwork down, widen the cut area in \
+                             Placement, or tick Tile oversized.",
+                    )
+                    .small()
+                    .color(look::muted(ui)),
+                );
+            });
+        ui.add_space(4.0);
+    }
+
     let margin = if vinyl.pin_feed {
         vinyl.edge_margin_mm
     } else {
@@ -2678,13 +2689,6 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
         Stroke::new(1.0, look::accent(ui)),
         egui::StrokeKind::Inside,
     );
-    painter.text(
-        pos2(cut_rect.center().x, sheet_rect.bottom() - 6.0),
-        Align2::CENTER_BOTTOM,
-        format!("cut area {}", layout_dimension(units, cut_width)),
-        FontId::proportional(10.0),
-        look::muted(ui),
-    );
 
     let project = |x: f32, y: f32| {
         pos2(
@@ -2708,14 +2712,16 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
                 Stroke::new(1.2, Color32::from_rgb(32, 32, 30)),
             ));
         }
-    } else if let Some(error) = &cut.preview_error {
-        ui.label(RichText::new(error).color(ERROR));
     }
 
     painter.text(
         pos2(sheet_rect.center().x, sheet_rect.bottom() + 4.0),
         Align2::CENTER_TOP,
-        layout_dimension(units, full_width),
+        format!(
+            "{} vinyl · {} cut area",
+            layout_dimension(units, full_width),
+            layout_dimension(units, cut_width)
+        ),
         FontId::proportional(11.0),
         look::muted(ui),
     );
@@ -4046,18 +4052,6 @@ mod tests {
         assert!(is_raster_path(Path::new("logo.PNG")));
         assert!(!is_raster_path(Path::new("logo.svg")));
         assert!(!is_raster_path(Path::new("logo.pdf")));
-    }
-
-    #[test]
-    fn a_long_status_is_shortened_for_the_header() {
-        assert_eq!(status_summary("Traced ohgeeze.jpg"), "Traced ohgeeze.jpg");
-
-        let long = "Traced /home/aureus/Nextcloud/Vinyl/ohgeeze.jpg into 114 contour(s), 114 path(s) at 128 on Dark pixels";
-        let summary = status_summary(long);
-
-        assert_eq!(summary.chars().count(), 72);
-        assert!(summary.ends_with('…'));
-        assert!(long.starts_with(summary.trim_end_matches('…')));
     }
 
     #[test]

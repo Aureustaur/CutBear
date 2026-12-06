@@ -478,6 +478,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Long status text was cut off.** The header shortened every status to 72
+  characters, chopping warnings mid-sentence; the status now wraps in full so the
+  warning and the file it came from can be read.
+- **A job that no longer fits looked like lost artwork.** Shrinking the cut area
+  below the job dropped the preview and left a blank sheet with no explanation,
+  because the error label was added after the sheet had taken the whole panel.
+  The sheet now carries a visible message with the sizes and the three ways out
+  (Fit media, a wider cut area, or tiling), and the vinyl and cut-area captions
+  sit below the sheet instead of on top of the artwork.
 - **Layout & cut stretched any job on wider stock.** The sheet drew the cut area
   across the full vinyl width while the job's millimetres were projected across
   its own narrower cut width, so a 17 in cut area on a 24 in roll was drawn 1.4x
