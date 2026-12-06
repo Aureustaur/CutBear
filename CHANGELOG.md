@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A **Colours** section in the Send panel listing the colour jobs and their
+  copies, with a line saying so when every cut layer shares one colour, and a
+  **Cut all N colours** button beside Send instead of only inside the More…
+  menu.
 - A **Layout** picture in the Send panel: the job drawn to scale under its
   summary, with the cut-order numbers and travel lines when that view is on and
   a blade marker that follows the cut simulation slider, so the layout can be

@@ -2888,6 +2888,20 @@ fn show_panel_footer(
                     }
                 }
             }
+            if color_count > 1
+                && ui
+                    .add_enabled(
+                        !running && state.batch.is_none() && state.tiling.is_none() && has_port,
+                        egui::Button::new(format!("Cut all {color_count} colours")),
+                    )
+                    .on_hover_text(
+                        "Send one job per colour in colour order, waiting after each so you can swap vinyl",
+                    )
+                    .clicked()
+                && let Some(request) = start_colour_batch(doc, state)
+            {
+                *action = request;
+            }
             ui.menu_button("More…", |ui| {
                 if ui
                     .add_enabled(can_capture, egui::Button::new("Save Capture..."))
@@ -2897,22 +2911,6 @@ fn show_panel_footer(
                     .clicked()
                 {
                     if let Some(request) = capture_stream(doc, state) {
-                        *action = request;
-                    }
-                    ui.close();
-                }
-                if color_count > 1
-                    && ui
-                        .add_enabled(
-                            !running && state.batch.is_none() && has_port,
-                            egui::Button::new(format!("Cut all {color_count} colours")),
-                        )
-                        .on_hover_text(
-                            "Send one job per colour in colour order, waiting after each so you can swap vinyl",
-                        )
-                        .clicked()
-                {
-                    if let Some(request) = start_colour_batch(doc, state) {
                         *action = request;
                     }
                     ui.close();
@@ -3216,6 +3214,8 @@ fn show_send_stage(
 
     section(ui, "Summary");
     show_job(ui, doc, state);
+    ui.add_space(4.0);
+    show_color_split(ui, doc, state);
 
     if state.tiling.is_some() || state.batch.is_some() {
         ui.add_space(4.0);
@@ -4515,6 +4515,56 @@ fn color_job_label(
         label.push_str(&format!(" · {layer_count} layer(s)"));
     }
     label
+}
+
+/// The colour split the footer's "Cut all colours" button works through: one
+/// job per fill or stroke colour, in cut order. The Send stage reads it without
+/// changing anything; copies and colour previews stay under Set up.
+fn show_color_split(ui: &mut egui::Ui, doc: &CanvasDoc, state: &CutBearState) {
+    let groups = color_groups(doc, &state.layer_roles);
+    section(ui, "Colours");
+    if groups.is_empty() {
+        ui.label(
+            RichText::new("No cut layer has a fill or stroke colour.")
+                .small()
+                .color(muted(ui)),
+        );
+        return;
+    }
+    for (position, group) in groups.iter().enumerate() {
+        let color = group.color.map(|color| (color.r, color.g, color.b));
+        let copies = state.color_quantity(color);
+        ui.horizontal_wrapped(|ui| {
+            draw_swatch(ui, group.color);
+            ui.label(
+                RichText::new(color_job_label(
+                    group.color,
+                    group.layer_count,
+                    copies,
+                    position + 1,
+                    groups.len(),
+                ))
+                .small()
+                .color(text(ui)),
+            );
+        });
+    }
+    if groups.len() == 1 {
+        ui.label(
+            RichText::new("Every cut layer shares this colour, so the whole job cuts at once.")
+                .small()
+                .color(muted(ui)),
+        );
+    } else {
+        ui.label(
+            RichText::new(format!(
+                "Cut all {} colours sends each colour as its own job from the same origin; copies are set under Set up.",
+                groups.len()
+            ))
+            .small()
+            .color(muted(ui)),
+        );
+    }
 }
 
 fn show_colors(
