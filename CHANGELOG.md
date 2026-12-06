@@ -31,6 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Capture, the colour queue, the score-and-cut queue, the test square, the
   handoff to the standalone app and Refresh preview. While a job runs the same
   row carries Cancel and Pause.
+- An optional `blade_offset = host` machine-profile setting sends `!ZO 0`, so
+  a host that compensates the blade offset itself can turn the cutter's own
+  compensation off. It is off unless a profile asks for it — the PNC-900 manual
+  has no `!ZO` and the CAMM-GL II manual names no offset command, while only a
+  third-party CM-24 guide documents it — and every other profile, and every
+  non-HP-GL stream, never sends it.
 - An optional `motor_hold` machine-profile setting: a CAMM-GL III job that
   asks for it starts with `!MC`, releases the motors with `!MC 0` when its
   last path is buffered, and releases them on cancel as well. It is off

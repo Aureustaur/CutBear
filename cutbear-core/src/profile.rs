@@ -20,7 +20,8 @@ use crate::protocols::Protocol;
 use crate::serial::{CM24_SERIAL_CONFIG, SerialConfig};
 use crate::status::{CAMM1_STATUS_QUERY, CutterStatusQuery};
 use crate::transport::{
-    CAMM_GL3_ABORT_COMMAND, CAMM_GL3_MOTOR_HOLD_COMMAND, CAMM_GL3_MOTOR_RELEASE_COMMAND,
+    CAMM_GL3_ABORT_COMMAND, CAMM_GL3_BLADE_OFFSET_OFF_COMMAND, CAMM_GL3_MOTOR_HOLD_COMMAND,
+    CAMM_GL3_MOTOR_RELEASE_COMMAND,
 };
 
 /// Cutting limits shared by built-in and custom machines.
@@ -136,6 +137,45 @@ impl ToolCommands {
     }
 }
 
+/// Who applies the drag-knife blade offset.
+///
+/// A machine file asks with `blade_offset = host`; the default keeps the
+/// cutter's own compensation and sends nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BladeOffset {
+    /// The cutter compensates for its own blade. No command is sent.
+    #[default]
+    Firmware,
+    /// The host compensates the path, so a job sends `!ZO 0` to turn the
+    /// firmware's compensation off.
+    ///
+    /// Only a third-party CM-24 guide documents `!ZO`; the PNC-900 manual has
+    /// no such instruction and the CAMM-GL II manual names no offset command
+    /// at all. The opt-in is what keeps an undocumented command off every
+    /// machine whose author did not ask for it.
+    Host,
+}
+
+impl BladeOffset {
+    /// Stable key used by machine profile files.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Firmware => "firmware",
+            Self::Host => "host",
+        }
+    }
+
+    /// Parses a machine profile's `blade_offset` value.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "firmware" => Some(Self::Firmware),
+            "host" => Some(Self::Host),
+            _ => None,
+        }
+    }
+}
+
 /// A cutter's command, connection, and physical limits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CutterProfile {
@@ -152,6 +192,9 @@ pub struct CutterProfile {
     /// Whether the profile selects tools with `SP` and sets force with `!FS`,
     /// or uses CAMM-GL III `!ST` and leaves force on the machine.
     pub tool_commands: ToolCommands,
+    /// Who compensates the blade offset. `Host` sends `!ZO 0`; the default
+    /// sends nothing and leaves the compensation to the cutter.
+    pub blade_offset: BladeOffset,
     /// Whether a job energises the motors with `!MC` first and releases them
     /// with `!MC 0` when it ends.
     ///
@@ -210,6 +253,20 @@ impl CutterProfile {
         match self.protocol {
             Protocol::Hpgl => self.tool_commands.abort_command(),
             Protocol::Gpgl | Protocol::Dmpl => None,
+        }
+    }
+
+    /// The command that turns the cutter's own blade-offset compensation off,
+    /// when the profile asked for it.
+    ///
+    /// `!ZO` is a CAMM-GL III instruction, so it only rides an HP-GL stream,
+    /// and only for a profile whose machine file says `blade_offset = host`.
+    pub const fn blade_offset_command(self) -> Option<&'static [u8]> {
+        if matches!(self.protocol, Protocol::Hpgl) && matches!(self.blade_offset, BladeOffset::Host)
+        {
+            Some(CAMM_GL3_BLADE_OFFSET_OFF_COMMAND)
+        } else {
+            None
         }
     }
 
@@ -291,6 +348,10 @@ pub struct CustomCutter {
     /// without the key keeps the previous output, which held nothing.
     #[serde(default)]
     pub motor_hold: bool,
+    /// Who compensates the blade offset. A saved setting without the key keeps
+    /// the firmware's own compensation, which is what this build sent before.
+    #[serde(default)]
+    pub blade_offset: BladeOffset,
 }
 
 impl Default for CustomCutter {
@@ -301,6 +362,7 @@ impl Default for CustomCutter {
             protocol: Protocol::Hpgl,
             tool_commands: ToolCommands::SpAndForce,
             motor_hold: false,
+            blade_offset: BladeOffset::Firmware,
         }
     }
 }
@@ -396,6 +458,7 @@ impl CustomCutter {
             serial: custom.serial,
             protocol: custom.protocol,
             tool_commands: custom.tool_commands,
+            blade_offset: custom.blade_offset,
             motor_hold: custom.motor_hold,
             setup_note: CUSTOM_CUTTER_SETUP_NOTE,
             status_query: None,
@@ -443,6 +506,7 @@ pub const CAMM1_CM12: CutterProfile = CutterProfile {
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
     tool_commands: ToolCommands::SpAndForce,
+    blade_offset: BladeOffset::Firmware,
     motor_hold: false,
     setup_note: "",
     status_query: Some(CAMM1_STATUS_QUERY),
@@ -470,6 +534,7 @@ pub const CAMM1_CM24: CutterProfile = CutterProfile {
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
     tool_commands: ToolCommands::SpAndForce,
+    blade_offset: BladeOffset::Firmware,
     motor_hold: false,
     setup_note: "",
     status_query: Some(CAMM1_STATUS_QUERY),
@@ -498,6 +563,7 @@ pub const CAMM1_GX24: CutterProfile = CutterProfile {
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
     tool_commands: ToolCommands::SpAndForce,
+    blade_offset: BladeOffset::Firmware,
     motor_hold: false,
     setup_note: "Set !FS CMD to ON in GX-24 soft mode (hold Left, Right, and MENU while powering on) so software force settings take effect.",
     status_query: Some(CAMM1_STATUS_QUERY),
@@ -529,6 +595,7 @@ pub const PNC900: CutterProfile = CutterProfile {
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
     tool_commands: ToolCommands::Station,
+    blade_offset: BladeOffset::Firmware,
     motor_hold: false,
     setup_note: "Set the blade force with the front-panel slider; CAMM-GL III has no force command.",
     status_query: Some(CAMM1_STATUS_QUERY),
@@ -734,6 +801,31 @@ mod tests {
     }
 
     #[test]
+    fn the_blade_offset_command_is_opt_in_and_hpgl_only() {
+        for profile in CUTTER_PROFILES {
+            assert_eq!(profile.blade_offset, BladeOffset::Firmware);
+            assert_eq!(profile.blade_offset_command(), None, "{}", profile.id);
+        }
+        for offset in [BladeOffset::Firmware, BladeOffset::Host] {
+            assert_eq!(BladeOffset::from_key(offset.key()), Some(offset));
+        }
+        assert_eq!(BladeOffset::from_key("cutbear"), None);
+
+        let host = CutterProfile {
+            blade_offset: BladeOffset::Host,
+            ..PNC900
+        };
+        assert_eq!(host.blade_offset_command(), Some(&b"!ZO0;"[..]));
+
+        let gpgl = CutterProfile {
+            protocol: Protocol::Gpgl,
+            blade_offset: BladeOffset::Host,
+            ..CAMM1_CM24
+        };
+        assert_eq!(gpgl.blade_offset_command(), None, "GP-GL has no !ZO");
+    }
+
+    #[test]
     fn motors_are_held_only_when_a_profile_asks() {
         for profile in CUTTER_PROFILES {
             assert!(!profile.motor_hold, "{} holds nothing", profile.id);
@@ -797,6 +889,7 @@ mod tests {
             protocol: Protocol::Gpgl,
             tool_commands: ToolCommands::Station,
             motor_hold: true,
+            blade_offset: BladeOffset::Host,
         };
 
         let profile = custom.profile();
@@ -805,7 +898,9 @@ mod tests {
         assert_eq!(profile.protocol, Protocol::Gpgl);
         assert_eq!(profile.tool_commands, ToolCommands::Station);
         assert!(profile.motor_hold);
-        // The setting survives, but a GP-GL job has no `!MC` to send.
+        assert_eq!(profile.blade_offset, BladeOffset::Host);
+        assert_eq!(profile.blade_offset_command(), None, "GP-GL has no !ZO");
+        // The settings survive, but a GP-GL job has no `!MC` or `!ZO` to send.
         assert_eq!(profile.motor_hold_command(), None);
         assert_eq!(profile.motor_release_command(), None);
         assert_eq!(profile.units_per_mm, 20);

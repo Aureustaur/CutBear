@@ -31,6 +31,18 @@ pub const CAMM_GL3_MOTOR_HOLD_COMMAND: &[u8] = b"!MC;";
 /// `!MC 0`, which releases the motor at the end of a held job.
 pub const CAMM_GL3_MOTOR_RELEASE_COMMAND: &[u8] = b"!MC0;";
 
+/// `!ZO 0`, which turns the cutter's own blade-offset compensation off.
+///
+/// Only a profile that opts in with `blade_offset = host` sends it. The
+/// command is not in the Roland documentation here: the PNC-900 manual's
+/// mode1/mode2 instruction list has no `!ZO` at all — its blade offset is DIP
+/// switch SW-7 — and the CAMM-GL II programmer's manual has neither `!ZO` nor
+/// an offset command. Only a third-party CM-24 guide documents `!ZO o` (the
+/// offset in plotter steps, where zero disables the firmware's compensation),
+/// so this stays opt-in: a host that compensates the path itself can ask for
+/// it, and every other profile never sends it.
+pub const CAMM_GL3_BLADE_OFFSET_OFF_COMMAND: &[u8] = b"!ZO0;";
+
 /// The best-effort pen-up command for a dialect, or `None` when lifting the
 /// blade needs no command. GP-GL only lifts at its next `M` move, so sending
 /// an HP-GL `PU;` to a GP-GL machine would be a foreign command.

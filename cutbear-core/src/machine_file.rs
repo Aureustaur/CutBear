@@ -34,6 +34,14 @@
 //! CM-24 guide reads `!MC 1` as servo hold, so a machine file asks for it only
 //! when that model wants it. The PNC-900 manual documents no `!MC`.
 //!
+//! `blade_offset = host` makes each job send `!ZO 0`, telling the cutter's
+//! firmware to leave its own blade-offset compensation off because the job
+//! already carries the compensation. It defaults to `firmware`, which sends
+//! nothing: the PNC-900 manual has no `!ZO` (its offset is DIP switch SW-7) and
+//! the CAMM-GL II manual names no offset command, so only the third-party
+//! CM-24 guide documents the instruction and only a profile that asks for it
+//! gets it.
+//!
 //! Every key is optional except `id` and `name`; a missing value keeps the
 //! CAMM-1 default, and a file without `protocol` keeps the HP-GL / CAMM-GL
 //! output this build sent before the key existed. Unknown keys are ignored so
@@ -45,7 +53,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::profile::{CUSTOM_CUTTER_ID, CustomCutter, CutterLimits, ToolCommands};
+use crate::profile::{BladeOffset, CUSTOM_CUTTER_ID, CustomCutter, CutterLimits, ToolCommands};
 use crate::protocols::Protocol;
 use crate::serial::{CM24_SERIAL_CONFIG, SerialConfig, SerialFlowControl, SerialParity};
 
@@ -73,6 +81,9 @@ pub struct MachineProfile {
     pub protocol: Protocol,
     /// Whether the machine takes `SP` and `!FS`, or CAMM-GL III `!ST`.
     pub tool_commands: ToolCommands,
+    /// Who compensates the blade offset: the firmware, or the host with
+    /// `!ZO 0`.
+    pub blade_offset: BladeOffset,
     /// Whether jobs hold the motors with `!MC` until they end.
     pub motor_hold: bool,
     /// Setup step the operator must perform on the machine.
@@ -90,6 +101,7 @@ impl MachineProfile {
         let mut protocol = Protocol::Hpgl;
         let mut tool_commands = ToolCommands::SpAndForce;
         let mut motor_hold = false;
+        let mut blade_offset = BladeOffset::Firmware;
 
         for (index, raw) in source.lines().enumerate() {
             let line_number = index + 1;
@@ -142,6 +154,7 @@ impl MachineProfile {
                     tool_commands = tool_commands_value(value, line_number)?;
                 }
                 "motor_hold" => motor_hold = on_off_value(value, line_number)?,
+                "blade_offset" => blade_offset = blade_offset_value(value, line_number)?,
                 "write_timeout_ms" => {
                     let millis: u64 = unsigned(key.as_str(), value, line_number)?;
                     serial.write_timeout = Duration::from_millis(millis);
@@ -167,6 +180,7 @@ impl MachineProfile {
             serial,
             protocol,
             tool_commands,
+            blade_offset,
             motor_hold,
             note,
         })
@@ -180,6 +194,7 @@ impl MachineProfile {
             protocol: self.protocol,
             tool_commands: self.tool_commands,
             motor_hold: self.motor_hold,
+            blade_offset: self.blade_offset,
         }
     }
 }
@@ -282,6 +297,14 @@ fn parity(value: &str, line: usize) -> Result<SerialParity, MachineFileError> {
 fn tool_commands_value(value: &str, line: usize) -> Result<ToolCommands, MachineFileError> {
     ToolCommands::from_key(value).ok_or_else(|| MachineFileError::NotAChoice {
         key: "tool_commands".to_string(),
+        value: value.to_string(),
+        line,
+    })
+}
+
+fn blade_offset_value(value: &str, line: usize) -> Result<BladeOffset, MachineFileError> {
+    BladeOffset::from_key(value).ok_or_else(|| MachineFileError::NotAChoice {
+        key: "blade_offset".to_string(),
         value: value.to_string(),
         line,
     })
@@ -599,8 +622,34 @@ note = Press ENTER to leave the menu.
                 serial: CM24_SERIAL_CONFIG,
                 protocol: Protocol::Hpgl,
                 tool_commands: ToolCommands::SpAndForce,
+                blade_offset: BladeOffset::Firmware,
                 motor_hold: false,
                 note: String::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_profile_turns_the_firmware_blade_offset_off_only_when_it_asks() {
+        let host =
+            MachineProfile::parse("id = host\nname = Host\nblade_offset = host\n").expect("parse");
+        assert_eq!(host.blade_offset, BladeOffset::Host);
+        assert_eq!(
+            host.cutter().profile().blade_offset_command(),
+            Some(&b"!ZO0;"[..])
+        );
+
+        let plain =
+            MachineProfile::parse("id = plain\nname = Plain\n").expect("defaults should parse");
+        assert_eq!(plain.blade_offset, BladeOffset::Firmware);
+        assert_eq!(plain.cutter().profile().blade_offset_command(), None);
+
+        assert_eq!(
+            MachineProfile::parse("id = a\nname = A\nblade_offset = maybe\n"),
+            Err(MachineFileError::NotAChoice {
+                key: "blade_offset".to_string(),
+                value: "maybe".to_string(),
+                line: 3,
             })
         );
     }

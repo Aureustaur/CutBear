@@ -6554,6 +6554,7 @@ mod tests {
             serial: CAMM1_CM24.serial,
             protocol: Protocol::Gpgl,
             tool_commands: cutbear_core::profile::ToolCommands::SpAndForce,
+            blade_offset: cutbear_core::profile::BladeOffset::Firmware,
             motor_hold: false,
             note: String::new(),
         };

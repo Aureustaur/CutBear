@@ -45,21 +45,23 @@ pub fn encode_job_chunks(
         });
     }
 
-    // A profile that holds its motors energises them in the header; the
-    // `!MC 0` release goes at the end of the last path chunk below, so the
-    // chunk count still matches the path count a canceller skips through.
-    let motor_hold = profile
-        .motor_hold_command()
+    // Machine setup the profile opts into: its own blade-offset compensation
+    // off, then its motors held for the job. The `!MC 0` release goes at the
+    // end of the last path chunk below, so the chunk count still matches the
+    // path count a canceller skips through.
+    let setup: String = [profile.blade_offset_command(), profile.motor_hold_command()]
+        .into_iter()
+        .flatten()
         .map(String::from_utf8_lossy)
-        .unwrap_or_default();
+        .collect();
     let header = match profile.tool_commands {
         ToolCommands::SpAndForce => format!(
-            "IN;PU;{motor_hold}SP{};!FS{};VS{};PA;",
+            "IN;PU;{setup}SP{};!FS{};VS{};PA;",
             job.tool_station, job.settings.force_gf, speed_cm_s
         ),
         // CAMM-GL III numbers its tools from zero and has no force command.
         ToolCommands::Station => format!(
-            "IN;PU;{motor_hold}!ST{};VS{};PA;",
+            "IN;PU;{setup}!ST{};VS{};PA;",
             job.tool_station.saturating_sub(1),
             speed_cm_s
         ),
@@ -184,7 +186,7 @@ fn coordinate_to_units(value: f32, units_per_mm: u32) -> Result<i32, PlotterErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{CAMM1_CM24, CutterSettings};
+    use crate::profile::{BladeOffset, CAMM1_CM24, CutterSettings};
     use crate::transport::MockTransport;
 
     fn square() -> Polyline {
@@ -321,6 +323,65 @@ mod tests {
             !chunks[1].contains("!MC0;"),
             "no path before the last releases the motors"
         );
+    }
+
+    #[test]
+    fn an_opted_in_profile_turns_the_firmware_blade_offset_off() {
+        let host = CutterProfile {
+            blade_offset: BladeOffset::Host,
+            ..CAMM1_CM24
+        };
+        let stream = encode_job(&host, &square_job()).expect("job should encode");
+        assert!(
+            stream.starts_with("IN;PU;!ZO0;SP1;!FS80;"),
+            "unexpected header: {stream}"
+        );
+
+        let station = CutterProfile {
+            tool_commands: ToolCommands::Station,
+            blade_offset: BladeOffset::Host,
+            ..CAMM1_CM24
+        };
+        let stream = encode_job(&station, &square_job()).expect("job should encode");
+        assert!(
+            stream.starts_with("IN;PU;!ZO0;!ST0;"),
+            "unexpected header: {stream}"
+        );
+
+        let offset_and_hold = CutterProfile {
+            blade_offset: BladeOffset::Host,
+            motor_hold: true,
+            ..CAMM1_CM24
+        };
+        let stream = encode_job(&offset_and_hold, &square_job()).expect("job should encode");
+        assert!(
+            stream.starts_with("IN;PU;!ZO0;!MC;SP1;"),
+            "unexpected header: {stream}"
+        );
+    }
+
+    #[test]
+    fn no_other_profile_ever_sends_a_blade_offset_command() {
+        for profile in crate::CUTTER_PROFILES {
+            assert_eq!(profile.blade_offset_command(), None, "{}", profile.id);
+            let stream = encode_job(profile, &square_job()).expect("built-in should encode");
+            assert!(
+                !stream.contains("!ZO"),
+                "{} sent a blade offset: {stream}",
+                profile.id
+            );
+        }
+
+        // A GP-GL profile that asks for the host offset still sends nothing,
+        // because `!ZO` belongs to the HP-GL stream.
+        let gpgl = CutterProfile {
+            protocol: Protocol::Gpgl,
+            blade_offset: BladeOffset::Host,
+            ..CAMM1_CM24
+        };
+        let stream =
+            encode_protocol(Protocol::Gpgl, &gpgl, &square_job()).expect("GP-GL job should encode");
+        assert!(!stream.contains("!ZO"), "GP-GL stream: {stream}");
     }
 
     #[test]
