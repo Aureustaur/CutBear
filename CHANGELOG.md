@@ -16,8 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   imports, and a link to the project, so a bug report can quote the exact build
   without leaving the app. The commit and time are stamped by a `cutbear-ui`
   build script; a missing `.git` shows `unknown`, and `SOURCE_DATE_EPOCH` keeps
-  packaged builds reproducible. `cutbear --about` prints the same facts for a
-  terminal, so a copied binary can be identified without opening the window.
+  packaged builds reproducible. The standalone welcome screen shows the same
+  About details before any project is open (scrolling when the window is
+  short), and `cutbear --about` prints them for a terminal, so a copied binary
+  can be identified without opening anything.
 - A local print-to-CutBear spool. The desktop app watches
   `$XDG_STATE_HOME/cutbear/spool` (or
   `$HOME/.local/state/cutbear/spool`), with `CUTBEAR_SPOOL` as an override.

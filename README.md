@@ -351,8 +351,9 @@ Implemented in this repository:
   cannot block launch.
 - An About section at the bottom of the CutBear panel showing the running
   version, the git commit and build time of the binary, license, host, cutter
-  language, supported imports, and the project link. `cutbear --about` prints
-  the same facts in a terminal.
+  language, supported imports, and the project link. The standalone welcome
+  screen shows the same details before a project is opened, and
+  `cutbear --about` prints them in a terminal.
 - A recent-job ledger in the CutBear panel. It records finished, failed, and
   cancelled jobs with their path counts and messages, keeps the newest 50, and
   survives a restart with the queue.

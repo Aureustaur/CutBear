@@ -1436,6 +1436,12 @@ impl CutBearApp {
     fn show_welcome(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
         let mut open_requested = false;
         let mut new_requested = false;
+        // Scrolls only when the window is shorter than the welcome content,
+        // which now carries the About details as well.
+        egui::ScrollArea::vertical()
+            .id_salt("cutbear_welcome_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.18).clamp(20.0, 140.0));
             ui.label(RichText::new("CutBear").size(46.0).strong().color(ACCENT));
@@ -1509,7 +1515,15 @@ impl CutBearApp {
                 .small()
                 .color(TEXT_MUTED),
             );
+
+            // Version and build identity before any project is open.
+            ui.add_space(26.0);
+            ui.label(RichText::new("About").size(15.0).strong());
+            ui.add_space(2.0);
+            cutbear_ui::show_about_facts(ui, false);
+            ui.add_space(18.0);
         });
+            });
         (open_requested, new_requested)
     }
 }

@@ -2652,6 +2652,11 @@ pub fn show_cutbear_panel(
 /// report without leaving the app.
 fn show_about(ui: &mut egui::Ui, state: &CutBearState) {
     ui.label(RichText::new("CutBear").strong().color(THEME_TEXT));
+    show_about_facts(ui, state.host_is_imagebear);
+}
+
+/// The About details on their own, for a screen that already names CutBear.
+pub fn show_about_facts(ui: &mut egui::Ui, host_is_imagebear: bool) {
     ui.label(
         RichText::new(
             "Completely local vinyl cutting: artwork in, HPGL out, no account and no cloud calls.",
@@ -2663,7 +2668,7 @@ fn show_about(ui: &mut egui::Ui, state: &CutBearState) {
         .num_columns(2)
         .spacing([12.0, 2.0])
         .show(ui, |ui| {
-            for (label, value) in about_facts(state.host_is_imagebear) {
+            for (label, value) in about_facts(host_is_imagebear) {
                 ui.label(RichText::new(label).small().color(THEME_TEXT_MUTED));
                 ui.label(RichText::new(value).small().color(THEME_TEXT));
                 ui.end_row();
