@@ -2675,16 +2675,17 @@ fn show_about(ui: &mut egui::Ui, state: &CutBearState) {
     );
 }
 
+/// The commit and build time stamped when this crate was compiled.
+mod build_info {
+    include!(concat!(env!("OUT_DIR"), "/build_info.rs"));
+}
+
 /// The facts listed under About, in display order.
 fn about_facts(host_is_imagebear: bool) -> Vec<(&'static str, String)> {
-    let built = env!("CUTBEAR_BUILD_EPOCH")
-        .parse()
-        .map(utc_timestamp)
-        .unwrap_or_else(|_| "unknown".to_string());
     vec![
         ("Version", env!("CARGO_PKG_VERSION").to_string()),
-        ("Commit", env!("CUTBEAR_GIT_COMMIT").to_string()),
-        ("Built", built),
+        ("Commit", build_info::GIT_COMMIT.to_string()),
+        ("Built", utc_timestamp(build_info::BUILD_EPOCH)),
         ("License", "Apache-2.0".to_string()),
         (
             "Runs in",
@@ -5672,7 +5673,7 @@ mod tests {
                 .unwrap_or_default()
         };
         assert_eq!(fact("Version"), env!("CARGO_PKG_VERSION"));
-        assert_eq!(fact("Commit"), env!("CUTBEAR_GIT_COMMIT"));
+        assert_eq!(fact("Commit"), build_info::GIT_COMMIT);
         assert!(!fact("Commit").is_empty(), "{facts:?}");
         assert_eq!(fact("License"), "Apache-2.0");
         assert_eq!(fact("Runs in"), "Standalone app");

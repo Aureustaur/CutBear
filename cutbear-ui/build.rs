@@ -6,11 +6,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
-    println!(
-        "cargo:rustc-env=CUTBEAR_GIT_COMMIT={}",
-        git_commit(env!("CARGO_MANIFEST_DIR"))
+    let commit = git_commit(env!("CARGO_MANIFEST_DIR"));
+    let epoch = build_epoch();
+    // A generated source file rather than `rustc-env`, so an incremental or
+    // cross-crate cached build can never link a stale stamp.
+    let out = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR for build scripts");
+    let path = format!("{out}/build_info.rs");
+    let contents = format!(
+        "pub(crate) const GIT_COMMIT: &str = {commit:?};\npub(crate) const BUILD_EPOCH: u64 = {epoch};\n"
     );
-    println!("cargo:rustc-env=CUTBEAR_BUILD_EPOCH={}", build_epoch());
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(contents.as_str()) {
+        std::fs::write(&path, contents).expect("write build info");
+    }
 }
 
 /// The commit being built, marked `-dirty` when tracked files have local
