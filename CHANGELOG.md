@@ -165,6 +165,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same instant cannot each read the queue before the other's write and
   then drop it, and a save that cannot get the lock in five seconds reports
   that instead of hanging the window. A batch left by a crashed window still restores, and   the window that resumes it claims it.
+- One action cuts every colour. **Cut all colours** beside Send queues one job
+  per colour group in colour order, waits after each colour, and names the
+  colour and its place ("Colour 2 of 2 · Black") in the queue and its Send
+  button, so the operator swaps vinyl and confirms instead of previewing each
+  colour by hand. Copies per colour still apply, and every colour starts from
+  the same origin with the layout and settings captured when the queue started.
 - EPS colour separation. Each paint colour in a PostScript file becomes its own
   layer with that colour as its fill, so a black-and-red design arrives as two
   colour groups the cutter panel can preview and send one at a time, or all

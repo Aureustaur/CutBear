@@ -96,3 +96,34 @@ pub use transports::{TcpTransport, cups_queues, send_cups_raw, write_protocol_fi
 pub use units::CutUnits;
 pub use usb::{MAX_USB_DEVICES, UsbDevice, discover_usb_serial_ports};
 pub use weeding::{WeedingReport, WeedingSettings};
+
+/// A short, operator-facing name for a paint colour.
+///
+/// Named colours keep their name, near-neutral colours report their grey level,
+/// and anything else falls back to its hex value, so a colour job reads "Red"
+/// or "Black" instead of a number the operator has to look up.
+pub fn color_label(color: editor_core::ColorRgba8) -> String {
+    const NAMED: [(&str, [u8; 3]); 8] = [
+        ("Black", [0, 0, 0]),
+        ("White", [255, 255, 255]),
+        ("Red", [255, 0, 0]),
+        ("Green", [0, 255, 0]),
+        ("Blue", [0, 0, 255]),
+        ("Yellow", [255, 255, 0]),
+        ("Cyan", [0, 255, 255]),
+        ("Magenta", [255, 0, 255]),
+    ];
+    const TOLERANCE: u8 = 24;
+    for (name, [r, g, b]) in NAMED {
+        if color.r.abs_diff(r) <= TOLERANCE
+            && color.g.abs_diff(g) <= TOLERANCE
+            && color.b.abs_diff(b) <= TOLERANCE
+        {
+            return name.to_string();
+        }
+    }
+    if color.r.abs_diff(color.g) <= 3 && color.g.abs_diff(color.b) <= 3 {
+        return format!("Gray {}", color.r);
+    }
+    format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b)
+}

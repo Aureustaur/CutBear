@@ -174,6 +174,7 @@ impl SavedBatch {
     /// Restores every still-unfinished sheet as waiting, never as sending.
     pub fn into_batch(self) -> CutBatch {
         CutBatch {
+            kind: crate::BatchKind::Sheets,
             sheets: self
                 .sheets
                 .into_iter()

@@ -12,8 +12,8 @@ use cutbear_core::{
     CutJob, CutterCondition, CutterProfile, CutterSelection, CutterSettings, MATERIAL_PRESETS,
     MachineProfile, MaterialPreset, PlotterError, Point, Polyline, PreflightOptions,
     PreflightReport, PrintCutCorrection, ProductionSettings, Protocol, RollStock,
-    SerialFlowControl, SerialParity, Severity, UsbDevice, apply_production, cutter_profile,
-    discover_usb_serial_ports, inspect, material, polyline_length,
+    SerialFlowControl, SerialParity, Severity, UsbDevice, apply_production, color_label,
+    cutter_profile, discover_usb_serial_ports, inspect, material, polyline_length,
 };
 use cutbear_plotter::{
     CutFlow, CutLayerInfo, CutLayout, CutPlan, JobEvent, JobHandle, JobProgress, LayerRole,
@@ -419,10 +419,24 @@ impl BatchSheet {
     }
 }
 
-/// A tiled job sent one sheet at a time, with an explicit confirmation
-/// between sheets so the operator can load fresh media.
+/// What a batch queues between its operator confirmations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BatchKind {
+    /// Sheets of one oversized, tiled job.
+    #[default]
+    Sheets,
+    /// One job per through-cut colour, in colour order.
+    Colours,
+    /// A score job followed by the outline after the tool change.
+    ToolQueue,
+}
+
+/// A job sent one piece at a time, with an explicit confirmation between pieces
+/// so the operator can load fresh media, swap vinyl, or change the tool.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CutBatch {
+    /// What the queue holds, which decides how its prompts read.
+    pub kind: BatchKind,
     /// Sheets in layout order, with geometry fixed when the batch started.
     pub sheets: Vec<BatchSheet>,
     /// Position of the sheet currently sending or awaiting a result.
@@ -1342,6 +1356,7 @@ impl CutBearState {
             .collect();
         self.color_preview = None;
         self.batch = Some(CutBatch {
+            kind: BatchKind::Sheets,
             sheets,
             current: None,
             cancelled: false,
@@ -1371,7 +1386,8 @@ impl CutBearState {
         if groups.is_empty() {
             return Err(PlotterError::NoCutLayers);
         }
-        let mut sheets = Vec::with_capacity(groups.len());
+        let total = groups.len();
+        let mut sheets = Vec::with_capacity(total);
         for (position, group) in groups.into_iter().enumerate() {
             let color = group.color.map(|color| (color.r, color.g, color.b));
             let copies = self.color_quantity(color);
@@ -1386,7 +1402,13 @@ impl CutBearState {
                 index: position as u32 + 1,
                 column: 1,
                 row: position as u32 + 1,
-                label: color_job_label(separated.color, separated.layer_count, copies),
+                label: color_job_label(
+                    separated.color,
+                    separated.layer_count,
+                    copies,
+                    position + 1,
+                    total,
+                ),
                 height_mm: separated.plan.height_mm,
                 job: separated.plan.job,
                 status: BatchSheetStatus::Pending,
@@ -1395,6 +1417,7 @@ impl CutBearState {
         }
         self.color_preview = None;
         self.batch = Some(CutBatch {
+            kind: BatchKind::Colours,
             sheets,
             current: None,
             cancelled: false,
@@ -1453,6 +1476,7 @@ impl CutBearState {
         ];
         self.color_preview = None;
         self.batch = Some(CutBatch {
+            kind: BatchKind::ToolQueue,
             sheets,
             current: None,
             cancelled: false,
@@ -3649,23 +3673,33 @@ fn draw_swatch(ui: &mut egui::Ui, color: Option<ColorRgba8>) {
     );
 }
 
-fn color_job_label(color: Option<ColorRgba8>, layer_count: usize, copies: u32) -> String {
+/// Label for one colour job in the queue: its place in the order, then the
+/// colour's name, so the operator knows which vinyl to load next.
+fn color_job_label(
+    color: Option<ColorRgba8>,
+    layer_count: usize,
+    copies: u32,
+    position: usize,
+    total: usize,
+) -> String {
     let color = match color {
-        Some(color) => format!("Colour #{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-        None => "Colour: uncoloured".to_string(),
+        Some(color) => color_label(color),
+        None => "uncoloured".to_string(),
     };
+    let mut label = format!("Colour {position} of {total} · {color}");
     if copies > 1 {
-        format!("{color} · {copies} copies · {layer_count} layer(s)")
+        label.push_str(&format!(" · {copies} copies · {layer_count} layer(s)"));
     } else {
-        format!("{color} · {layer_count} layer(s)")
+        label.push_str(&format!(" · {layer_count} layer(s)"));
     }
+    label
 }
 
 fn show_colors(
     ui: &mut egui::Ui,
     doc: &CanvasDoc,
     state: &mut CutBearState,
-    action: &mut CutBearAction,
+    _action: &mut CutBearAction,
 ) {
     let groups = color_groups(doc, &state.layer_roles);
     if groups.is_empty() {
@@ -3676,12 +3710,18 @@ fn show_colors(
         );
         return;
     }
-    for group in &groups {
+    for (position, group) in groups.iter().enumerate() {
         let color = group.color.map(|color| (color.r, color.g, color.b));
         let copies = state.color_quantity(color);
         ui.horizontal(|ui| {
             draw_swatch(ui, group.color);
-            ui.label(color_job_label(group.color, group.layer_count, copies));
+            ui.label(color_job_label(
+                group.color,
+                group.layer_count,
+                copies,
+                position + 1,
+                groups.len(),
+            ));
             let mut requested = copies;
             if ui
                 .add(
@@ -3707,54 +3747,20 @@ fn show_colors(
         });
     }
     ui.label(
-        RichText::new("Set copies per colour and preview it before queueing the next job.")
+        RichText::new(
+            "Set copies per colour, or preview one colour at a time; Cut all colours runs the whole order.",
+        )
             .small()
             .color(THEME_TEXT_MUTED),
     );
-    if groups.len() > 1 {
-        let port = state.effective_port();
-        let can_queue = port.is_some()
-            && state.tiling.is_none()
-            && state.batch.is_none()
-            && !state.is_running();
-        if state.tiling.is_some() {
-            ui.label(
-                RichText::new(
-                    "Colour jobs are unavailable while oversized artwork is tiled; cut the tiled sheets instead.",
-                )
-                .small()
-                .color(Color32::from_rgb(225, 160, 80)),
-            );
-        }
-        if ui
-            .add_enabled(
-                can_queue,
-                egui::Button::new(format!("Queue {} colour jobs...", groups.len())),
+    if groups.len() > 1 && state.tiling.is_some() {
+        ui.label(
+            RichText::new(
+                "Colour jobs are unavailable while oversized artwork is tiled; cut the tiled sheets instead.",
             )
-            .on_hover_text("Cut one colour at a time; change vinyl, then confirm each next colour")
-            .clicked()
-            && let Some(port) = port.clone()
-        {
-            match state.start_color_batch(doc) {
-                Ok(Some(job)) => {
-                    *action = CutBearAction::Resume {
-                        port,
-                        profile: state.profile(),
-                        job,
-                        completed_paths: 0,
-                    };
-                }
-                Ok(None) => {}
-                Err(error) => state.preview_error = Some(error.to_string()),
-            }
-        }
-        if state.batch.is_none() && !state.is_running() && port.is_none() {
-            ui.label(
-                RichText::new("Select a port before queueing colour jobs.")
-                    .small()
-                    .color(THEME_TEXT_MUTED),
-            );
-        }
+            .small()
+            .color(Color32::from_rgb(225, 160, 80)),
+        );
     }
 }
 
@@ -5023,6 +5029,37 @@ fn show_job(
         {
             *action = request;
         }
+        let color_count = color_groups(doc, &state.layer_roles).len();
+        if color_count > 1 {
+            let can_cut_colours = state.tiling.is_none()
+                && state.batch.is_none()
+                && !state.is_running()
+                && port.is_some();
+            if ui
+                .add_enabled(
+                    can_cut_colours,
+                    egui::Button::new(format!("Cut all {color_count} colours")),
+                )
+                .on_hover_text(
+                    "Send one job per colour in colour order, waiting after each so you can swap vinyl",
+                )
+                .clicked()
+                && let Some(port) = port.clone()
+            {
+                match state.start_color_batch(doc) {
+                    Ok(Some(job)) => {
+                        *action = CutBearAction::Resume {
+                            port,
+                            profile: state.profile(),
+                            job,
+                            completed_paths: 0,
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(error) => state.preview_error = Some(error.to_string()),
+                }
+            }
+        }
         if ui
             .add_enabled(can_capture, egui::Button::new("Save Capture..."))
             .on_hover_text(
@@ -5206,6 +5243,7 @@ fn show_ledger(ui: &mut egui::Ui, state: &CutBearState) {
 
 /// Small copy of the batch used while its widgets mutate the queue.
 struct BatchSnapshot {
+    kind: BatchKind,
     total: usize,
     sent: usize,
     cancelled: bool,
@@ -5230,6 +5268,7 @@ fn batch_status_color(status: BatchSheetStatus) -> Color32 {
 /// every following sheet waits for a click, and a failed sheet can be retried.
 fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearAction) {
     let snapshot = state.batch.as_ref().map(|batch| BatchSnapshot {
+        kind: batch.kind,
         total: batch.sheets.len(),
         sent: batch.sent_count(),
         cancelled: batch.cancelled,
@@ -5309,10 +5348,18 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
         return;
     };
 
-    section(ui, "Batch");
-    ui.label(
-        RichText::new(format!("{} of {} jobs sent", batch.sent, batch.total)).color(THEME_TEXT),
-    );
+    let heading = match batch.kind {
+        BatchKind::Colours => "Colour queue",
+        BatchKind::Sheets | BatchKind::ToolQueue => "Batch",
+    };
+    section(ui, heading);
+    let count_text = match batch.kind {
+        BatchKind::Colours => format!("{} of {} colours cut", batch.sent, batch.total),
+        BatchKind::Sheets | BatchKind::ToolQueue => {
+            format!("{} of {} jobs sent", batch.sent, batch.total)
+        }
+    };
+    ui.label(RichText::new(count_text).color(THEME_TEXT));
     if batch.cancelled {
         ui.label(
             RichText::new("Queue cancelled; no further jobs will be sent.")
@@ -5362,10 +5409,23 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
         let port = batch.port.clone();
         let can_send = !state.is_running() && port.is_some();
         if let Some(next) = batch.next_pending {
-            let label = format!("Send job {} of {}", next + 1, batch.total);
+            let (label, hover) = match batch.kind {
+                BatchKind::Colours => (
+                    format!("Send colour {} of {}", next + 1, batch.total),
+                    "Swap to this colour's vinyl, then send it from the same origin",
+                ),
+                BatchKind::ToolQueue => (
+                    "Send outline".to_string(),
+                    "Change the tool, then cut the outline from the same origin",
+                ),
+                BatchKind::Sheets => (
+                    format!("Send job {} of {}", next + 1, batch.total),
+                    "Prepare the next job and send it",
+                ),
+            };
             if ui
                 .add_enabled(can_send, egui::Button::new(label))
-                .on_hover_text("Prepare the next job and send it")
+                .on_hover_text(hover)
                 .clicked()
                 && let Some(port) = port.clone()
                 && let Some(job) = state.continue_batch()
@@ -5382,7 +5442,12 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
             && ui
                 .add_enabled(
                     can_send,
-                    egui::Button::new(format!("Retry sheet {}", failed + 1)),
+                    egui::Button::new(match batch.kind {
+                        BatchKind::Colours => format!("Retry colour {}", failed + 1),
+                        BatchKind::Sheets | BatchKind::ToolQueue => {
+                            format!("Retry sheet {}", failed + 1)
+                        }
+                    }),
                 )
                 .clicked()
             && let Some(port) = port.clone()
@@ -5413,13 +5478,18 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
             state.batch = None;
         }
     });
-    ui.label(
-        RichText::new(
-            "Each sheet waits for confirmation. The queue keeps the sheets, machine, port, and cut settings captured when it started; start a new batch to pick up changes.",
-        )
-        .small()
-        .color(THEME_TEXT_MUTED),
-    );
+    let hint = match batch.kind {
+        BatchKind::Colours => {
+            "Every colour waits for confirmation: swap the vinyl, then send the next colour from the same origin. The queue keeps the colours, machine, port, and cut settings captured when it started."
+        }
+        BatchKind::ToolQueue => {
+            "The outline waits for the tool change. The queue keeps both jobs, the machine, port, and cut settings captured when it started."
+        }
+        BatchKind::Sheets => {
+            "Each sheet waits for confirmation. The queue keeps the sheets, machine, port, and cut settings captured when it started; start a new batch to pick up changes."
+        }
+    };
+    ui.label(RichText::new(hint).small().color(THEME_TEXT_MUTED));
 }
 
 fn test_job(settings: CutterSettings) -> CutJob {
@@ -6132,17 +6202,18 @@ mod tests {
             .expect("the first colour should be ready");
 
         let batch = state.batch.as_ref().expect("a colour batch");
+        assert_eq!(batch.kind, BatchKind::Colours);
         assert_eq!(batch.sheets.len(), 2);
         assert_eq!(batch.current, Some(0));
         assert!(
             batch.sheets[0]
                 .display_label()
-                .starts_with("Colour #000000")
+                .starts_with("Colour 1 of 2 · Black")
         );
         assert!(
             batch.sheets[1]
                 .display_label()
-                .starts_with("Colour #FFFFFF")
+                .starts_with("Colour 2 of 2 · White")
         );
         assert_eq!(first.polylines.len(), 1);
 
@@ -6205,6 +6276,22 @@ mod tests {
                 .expect("a colour preview")
                 .path_count,
             2
+        );
+    }
+
+    #[test]
+    fn a_colour_job_label_names_the_colour_and_its_place() {
+        assert_eq!(
+            color_job_label(Some(ColorRgba8::from_rgba(254, 0, 2, 255)), 1, 1, 1, 2),
+            "Colour 1 of 2 · Red · 1 layer(s)"
+        );
+        assert_eq!(
+            color_job_label(Some(ColorRgba8::BLACK), 2, 3, 2, 2),
+            "Colour 2 of 2 · Black · 3 copies · 2 layer(s)"
+        );
+        assert_eq!(
+            color_job_label(None, 1, 1, 1, 1),
+            "Colour 1 of 1 · uncoloured · 1 layer(s)"
         );
     }
 

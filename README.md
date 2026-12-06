@@ -301,8 +301,11 @@ Implemented in this repository:
   as both edges of its visible band, not as a line down the middle. Visible
   through-cut layers can be grouped by fill or stroke colour into one
   operator-confirmed job per colour, with a vinyl swap between jobs, while
-  oversized artwork stays with its tiled sheets instead. Each colour can
-  request 1–50 copies and be previewed before its job is queued. A mixed
+  oversized artwork stays with its tiled sheets instead. **Cut all colours**
+  queues the whole order in colour order in one click and names each colour and
+  its place ("Colour 2 of 2 · Black") at every prompt, so no colour needs
+  previewing by hand. Each colour can request 1–50 copies and be previewed on
+  its own before its job is queued. A mixed
   score/cut job uses its own force and speed. An HP-GL profile with two or
   more tool stations sends the score on station 1 and the outline on station
   2 in one automatic stream; a one-station profile queues the tool change and

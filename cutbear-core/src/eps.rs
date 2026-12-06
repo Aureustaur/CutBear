@@ -958,7 +958,7 @@ fn build_document(
     let first_layer = doc.active_layer_id;
     let mut last_layer = None;
     for (color, subpaths) in groups {
-        let name = format!("EPS {}", color_name(color));
+        let name = format!("EPS {}", crate::color_label(color));
         last_layer = Some(doc.add_vector_layer(
             &name,
             VectorContent::Path {
@@ -995,34 +995,6 @@ fn subpath_bounds(subpath: &VectorSubpath) -> Option<[f32; 4]> {
     }
     (min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite())
         .then_some([min_x, min_y, max_x, max_y])
-}
-
-/// A short name for a paint colour, used in the layer name the cutter panel
-/// shows beside each colour group.
-fn color_name(color: ColorRgba8) -> String {
-    const NAMED: [(&str, [u8; 3]); 8] = [
-        ("Black", [0, 0, 0]),
-        ("White", [255, 255, 255]),
-        ("Red", [255, 0, 0]),
-        ("Green", [0, 255, 0]),
-        ("Blue", [0, 0, 255]),
-        ("Yellow", [255, 255, 0]),
-        ("Cyan", [0, 255, 255]),
-        ("Magenta", [255, 0, 255]),
-    ];
-    const TOLERANCE: u8 = 24;
-    for (name, [r, g, b]) in NAMED {
-        if color.r.abs_diff(r) <= TOLERANCE
-            && color.g.abs_diff(g) <= TOLERANCE
-            && color.b.abs_diff(b) <= TOLERANCE
-        {
-            return name.to_string();
-        }
-    }
-    if color.r.abs_diff(color.g) <= 3 && color.g.abs_diff(color.b) <= 3 {
-        return format!("Gray {}", color.r);
-    }
-    format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b)
 }
 
 /// One colour channel from its PostScript `0..1` value.
