@@ -7,6 +7,7 @@ mod print_endpoint;
 mod queue_store;
 mod recent;
 mod spool_watch;
+mod ui_store;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -66,8 +67,10 @@ fn main() -> eframe::Result {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("CutBear")
-        .with_inner_size([1500.0, 950.0])
-        .with_min_inner_size([1000.0, 680.0]);
+        .with_inner_size([app::WINDOW_DEFAULT_WIDTH, app::WINDOW_DEFAULT_HEIGHT])
+        // Low enough for a 1024 x 600 laptop panel, where the app then opens
+        // the window at the screen's own size.
+        .with_min_inner_size([860.0, 560.0]);
 
     eframe::run_native(
         "CutBear",

@@ -7,7 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A **Settings** window, opened from the top bar, with three palettes (Dark,
+  Midnight and Light), an interface scale from 0.8x to 1.6x for small laptop
+  screens and wall displays, and a button that lays the side panels out again
+  for the current window. The palette repaints the panels, the canvas surround
+  and every control; the choices are saved to `ui.json` in the user's config
+  directory as they change, so the next launch opens the same way.
+- While a job is running the cutter panel leads with what the machine is doing:
+  the machine name, a progress bar of paths sent, the estimated time left at
+  the job's speed, and the current status.
+
 ### Changed
+
+- The side panels open at a share of the window (17% design, 25% cutter, held
+  between their minimum widths and 340/470 points) instead of a fixed 280 and
+  390, so a laptop panel and a wide display both open with a sensible split.
+- The window opens at 94% of the screen when the screen is smaller than the
+  1500 x 950 default, and its minimum size drops to 860 x 560 so it fits a
+  1024 x 600 laptop panel.
+- The rarely changed **Cutter Setup**, **Print & Cut**, **Saved Jobs** and
+  **About** sections of the cutter panel start collapsed, so the panel opens on
+  the controls a job actually changes.
 
 - The standalone app sets its own text sizes instead of taking egui's 14 px
   body: body text is 17 px, buttons 16 px, small text 14 px, and headings

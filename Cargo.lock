@@ -833,6 +833,7 @@ dependencies = [
  "libc",
  "photobear-editor-core",
  "rfd",
+ "serde",
  "serde_json",
 ]
 
