@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::protocols::Protocol;
 use crate::serial::{CM24_SERIAL_CONFIG, SerialConfig};
 use crate::status::{CAMM1_STATUS_QUERY, CutterStatusQuery};
+use crate::transport::CAMM_GL3_ABORT_COMMAND;
 
 /// Cutting limits shared by built-in and custom machines.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -115,6 +116,19 @@ impl ToolCommands {
     pub const fn queries_buffer(self) -> bool {
         matches!(self, Self::Station)
     }
+
+    /// The firmware abort this command set documents, if any.
+    ///
+    /// `ESC.K` comes from the PNC-900 manual's device-control list: it aborts
+    /// the CAMM-GL III instruction in progress and clears the data buffer. The
+    /// CAMM-1 `SP`/`!FS` profiles have no abort in the material here, so they
+    /// keep the best-effort pen-up alone.
+    pub const fn abort_command(self) -> Option<&'static [u8]> {
+        match self {
+            Self::SpAndForce => None,
+            Self::Station => Some(CAMM_GL3_ABORT_COMMAND),
+        }
+    }
 }
 
 /// A cutter's command, connection, and physical limits.
@@ -168,6 +182,12 @@ impl CutterProfile {
     /// Whether a long job on this profile waits for documented buffer space.
     pub const fn queries_buffer(self) -> bool {
         self.tool_commands.queries_buffer()
+    }
+
+    /// The device-control instruction that stops a cancelled job on this
+    /// machine, when its manual documents one.
+    pub const fn abort_command(self) -> Option<&'static [u8]> {
+        self.tool_commands.abort_command()
     }
 }
 

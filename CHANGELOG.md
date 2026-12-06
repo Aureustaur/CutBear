@@ -31,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Capture, the colour queue, the score-and-cut queue, the test square, the
   handoff to the standalone app and Refresh preview. While a job runs the same
   row carries Cancel and Pause.
+- Cancelling a CAMM-GL III job sends the documented `ESC.K` abort before the
+  pen-up, so the cutter ends the instruction in progress and clears its buffer
+  instead of finishing every path already streamed into it; a transport
+  failure still only lifts the blade. Profiles whose manuals document no abort
+  keep the pen-up alone.
 - A built-in **Roland PNC-900** profile, the CAMM-GL III machine the manual in
   `info/` documents: a job selects its tool with `!ST0` — the manual's
   "Select Tool", numbered from zero — sends no force because the blade force

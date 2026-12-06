@@ -11,6 +11,15 @@ pub const PEN_UP_COMMAND: &[u8] = b"PU;";
 /// DMPL's own pen-up and park sequence.
 pub const DMPL_PARK_COMMAND: &[u8] = b"P0,U0,0,Z ";
 
+/// `ESC.K`, the CAMM-GL III abort.
+///
+/// The PNC-900 manual's device-control list reads: "Continues to execute the
+/// CAMM-GL III instruction in operation, aborts other incoming CAMM-GL III
+/// instructions and clears the data buffer." A cancelled job sends it before
+/// the pen-up so the cutter stops instead of finishing everything already
+/// streamed into its buffer.
+pub const CAMM_GL3_ABORT_COMMAND: &[u8] = b"\x1b.K";
+
 /// The best-effort pen-up command for a dialect, or `None` when lifting the
 /// blade needs no command. GP-GL only lifts at its next `M` move, so sending
 /// an HP-GL `PU;` to a GP-GL machine would be a foreign command.

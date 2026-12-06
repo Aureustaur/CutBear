@@ -3,9 +3,11 @@
 //! The worker owns its [`Transport`], so a serial port can be moved off the UI
 //! thread. It writes the encoded header and then one polyline at a time. A
 //! cancellation request is checked before each polyline, so it never starts a
-//! new path, and progress events are sent after each completed path. Whenever
-//! a job stops early or its transport fails, the worker makes a best-effort
-//! pen-up and flush before reporting the terminal event.
+//! new path, and progress events are sent after each completed path. A
+//! cancellation sends the profile's documented abort (the CAMM-GL III
+//! `ESC.K`, which also clears the cutter's buffer) before the pen-up; a
+//! transport failure just makes a best-effort pen-up. Both flush before the
+//! terminal event is reported.
 
 use std::error::Error;
 use std::fmt;
@@ -90,6 +92,10 @@ struct SendPlan {
     /// Pen-up command written between paths and after a stop, when the dialect
     /// has one.
     pen_up: Option<&'static [u8]>,
+    /// Device-control abort that ends the instruction in progress and clears
+    /// the cutter's buffer when a job is cancelled, when the profile's manual
+    /// documents one.
+    abort: Option<&'static [u8]>,
     /// Whether the profile declares the CAMM-GL III `ESC.B` buffer query.
     queries_buffer: bool,
 }
@@ -235,6 +241,7 @@ where
         .map_err(JobStartError::Protocol)?;
     let plan = SendPlan {
         pen_up: pen_up_command(profile.protocol),
+        abort: profile.abort_command(),
         queries_buffer: profile.queries_buffer(),
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -293,6 +300,7 @@ where
     }
     let plan = SendPlan {
         pen_up: pen_up_command(profile.protocol),
+        abort: profile.abort_command(),
         queries_buffer: profile.queries_buffer(),
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -323,6 +331,7 @@ fn run_flow<T: Transport>(
 ) {
     let SendPlan {
         pen_up,
+        abort,
         queries_buffer,
     } = plan;
     let total_bytes: usize = streams.iter().flatten().map(String::len).sum();
@@ -341,19 +350,19 @@ fn run_flow<T: Transport>(
         let mut chunks = chunks.into_iter();
         let header = chunks.next().expect("encoded job includes a header");
         if cancel.load(Ordering::SeqCst) {
-            park(&mut transport, pen_up);
+            stop(&mut transport, pen_up, abort);
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
         if !wait_while_paused(&paused, &cancel, &tx, progress) {
-            park(&mut transport, pen_up);
+            stop(&mut transport, pen_up, abort);
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
         match write_chunk(&mut transport, &header, queries_buffer, &cancel) {
             Ok(true) => {}
             Ok(false) => {
-                park(&mut transport, pen_up);
+                stop(&mut transport, pen_up, abort);
                 let _ = tx.send(JobEvent::Cancelled(progress));
                 return;
             }
@@ -367,19 +376,19 @@ fn run_flow<T: Transport>(
 
         for chunk in chunks {
             if cancel.load(Ordering::SeqCst) {
-                park(&mut transport, pen_up);
+                stop(&mut transport, pen_up, abort);
                 let _ = tx.send(JobEvent::Cancelled(progress));
                 return;
             }
             if !wait_while_paused(&paused, &cancel, &tx, progress) {
-                park(&mut transport, pen_up);
+                stop(&mut transport, pen_up, abort);
                 let _ = tx.send(JobEvent::Cancelled(progress));
                 return;
             }
             match write_chunk(&mut transport, &chunk, queries_buffer, &cancel) {
                 Ok(true) => {}
                 Ok(false) => {
-                    park(&mut transport, pen_up);
+                    stop(&mut transport, pen_up, abort);
                     let _ = tx.send(JobEvent::Cancelled(progress));
                     return;
                 }
@@ -416,6 +425,7 @@ fn run_job<T: Transport>(
 ) {
     let SendPlan {
         pen_up,
+        abort,
         queries_buffer,
     } = plan;
     let total_bytes = chunks.iter().map(String::len).sum();
@@ -429,7 +439,7 @@ fn run_job<T: Transport>(
     };
 
     if cancel.load(Ordering::SeqCst) {
-        park(&mut transport, pen_up);
+        stop(&mut transport, pen_up, abort);
         let _ = tx.send(JobEvent::Cancelled(progress));
         return;
     }
@@ -439,7 +449,7 @@ fn run_job<T: Transport>(
     match write_chunk(&mut transport, &header, queries_buffer, &cancel) {
         Ok(true) => {}
         Ok(false) => {
-            park(&mut transport, pen_up);
+            stop(&mut transport, pen_up, abort);
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
@@ -453,19 +463,19 @@ fn run_job<T: Transport>(
 
     for chunk in chunks.skip(completed_paths) {
         if cancel.load(Ordering::SeqCst) {
-            park(&mut transport, pen_up);
+            stop(&mut transport, pen_up, abort);
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
         if !wait_while_paused(&paused, &cancel, &tx, progress) {
-            park(&mut transport, pen_up);
+            stop(&mut transport, pen_up, abort);
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
         match write_chunk(&mut transport, &chunk, queries_buffer, &cancel) {
             Ok(true) => {}
             Ok(false) => {
-                park(&mut transport, pen_up);
+                stop(&mut transport, pen_up, abort);
                 let _ = tx.send(JobEvent::Cancelled(progress));
                 return;
             }
@@ -570,6 +580,25 @@ fn wait_for_buffer<T: Transport>(
     }
 }
 
+/// Stops a cancelled job on the machine.
+///
+/// A profile with a documented device-control abort sends it first: `ESC.K`
+/// ends the CAMM-GL III instruction in progress and clears the cutter's data
+/// buffer, so the machine stops instead of cutting everything already
+/// streamed. The best-effort pen-up follows so the blade is lifted. A profile
+/// without a documented abort gets the pen-up alone, which is what every
+/// profile got before.
+fn stop<T: Transport>(
+    transport: &mut T,
+    pen_up: Option<&'static [u8]>,
+    abort: Option<&'static [u8]>,
+) {
+    if let Some(command) = abort {
+        let _ = transport.write_all(command);
+    }
+    let _ = transport.park(pen_up);
+}
+
 /// Best-effort pen-up after a stop or transport failure. The park failure is
 /// deliberately ignored so the original cancellation or transport error is kept.
 fn park<T: Transport>(transport: &mut T, command: Option<&'static [u8]>) {
@@ -587,7 +616,7 @@ fn send_failure<E: fmt::Display>(tx: &Sender<JobEvent>, error: E, progress: JobP
 mod tests {
     use super::*;
     use crate::{
-        CAMM1_CM24, CutterLimits, CutterProfile, CutterSettings, Point, Polyline, Protocol,
+        CAMM1_CM24, CutterLimits, CutterProfile, CutterSettings, PNC900, Point, Polyline, Protocol,
         ToolCommands, encode_job, encode_job_chunks, encode_protocol, encode_protocol_chunks,
     };
     use std::collections::VecDeque;
@@ -1071,6 +1100,40 @@ mod tests {
             "dropping a job should finish with a pen-up: {:?}",
             String::from_utf8_lossy(&bytes)
         );
+        assert!(
+            !bytes.contains(&0x1b),
+            "a profile without a documented abort sends none: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+
+    #[test]
+    fn cancelling_a_camm_gl3_job_sends_the_documented_abort() {
+        let job = two_path_job();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let transport = GatedTransport {
+            written: Arc::clone(&written),
+            writes: Arc::new(AtomicUsize::new(0)),
+            blocked: blocked_tx,
+            release: release_rx,
+        };
+
+        let handle = spawn_job(PNC900, job, transport).expect("worker should start");
+        blocked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker should reach the first path");
+        let dropped = thread::spawn(move || drop(handle));
+        release_tx.send(()).expect("release worker");
+        dropped.join().expect("drop should join the worker");
+
+        let bytes = written.lock().expect("recording lock poisoned");
+        assert!(
+            bytes.ends_with(b"\x1b.KPU;"),
+            "the ESC.K abort precedes the pen-up: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
     }
 
     #[test]
@@ -1276,8 +1339,8 @@ mod tests {
                 .lock()
                 .expect("buffer recording poisoned")
                 .as_slice(),
-            b"PU;",
-            "nothing is written into a full buffer beyond the pen-up"
+            b"\x1b.KPU;",
+            "nothing is written into a full buffer beyond the abort and pen-up"
         );
     }
 }
