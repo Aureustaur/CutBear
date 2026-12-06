@@ -5,3 +5,4 @@ release/
 *.psd
 *.plt
 .DS_Store
+info/
