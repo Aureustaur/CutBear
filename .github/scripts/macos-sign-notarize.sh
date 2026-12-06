@@ -117,7 +117,8 @@ if [ "$want_sign" = false ]; then
   if [ "${MACOS_SIGNING_REQUIRED:-0}" = "1" ]; then
     fail "$message MACOS_SIGNING_REQUIRED is set."
   fi
-  warn "$message macOS will ask the user to right-click the app and choose Open."
+  printf '::notice::%s macOS blocks the first launch until the user right-clicks the app and chooses Open, or clears the download quarantine flag, as the README describes.\n' "$message"
+  say "$message"
   summary "- macOS bundle: unsigned (no Developer ID certificate secrets)."
   exit 0
 fi

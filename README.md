@@ -71,12 +71,27 @@ Download the latest CutBear build from the
 
 Each archive contains the `cutbear` desktop application, `cutbear-cli`, this
 README, the project license, and both the CutBear logo and app icon. SHA-256
-manifests are published beside every archive. The macOS bundle is signed with a
-Developer ID certificate, notarized by Apple, and stapled when the release
-workflow has the signing secrets, so it opens without a Gatekeeper override. A
-release built without those secrets is unsigned, and its first launch needs
-right-clicking the app and choosing Open. The CLI is the `cutbear-cli` file
-beside the app in the macOS archive.
+manifests and build provenance attestations are published beside every archive.
+
+CutBear does not pay for an Apple Developer Program membership, so the macOS
+build is unsigned and not notarized. macOS stops the first launch with a
+message that Apple could not verify the app. Both ways past it are yours to
+choose:
+
+1. In Finder, right-click (or Control-click) `CutBear.app`, choose **Open**, and
+   confirm **Open** in the dialog. macOS remembers the choice.
+2. Or clear the download quarantine flag once:
+   `xattr -dr com.apple.quarantine /Applications/CutBear.app`
+
+What you run is still checkable without a certificate: the archive is built by
+the public release workflow from this repository, its SHA-256 is in the
+manifest beside the download, and its build provenance can be verified with
+`gh attestation verify <archive> --repo morganlowe/CutBear`. The release
+workflow can sign and notarize instead if a Developer ID certificate is ever
+configured (`.github/scripts/macos-sign-notarize.sh`), but no release is built
+that way today. The CLI is the `cutbear-cli` file beside the app in the macOS
+archive; it is unsigned too and starts without that prompt, because Gatekeeper
+enforces the check on downloaded bundles rather than bare binaries.
 
 ## Workspace
 

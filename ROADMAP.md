@@ -86,16 +86,17 @@ No release has been cut for these yet, so they are in `main` and covered by
   its rectangle. A clip or mask the cut cannot intersect is reported and cut
   unclipped. An external stylesheet is out of scope by design and reported,
   because the import is local and has no base path to resolve one against.
-- The macOS release is signed and notarized when the signing secrets exist.
-  The tag workflow assembles `CutBear.app`, signs the app and `cutbear-cli`
-  with the hardened runtime and a secure timestamp, submits the app to Apple's
+- The release workflow can sign and notarize the macOS bundle, but releases
+  are unsigned by decision: notarization requires a paid Apple Developer
+  Program membership. The tag workflow assembles `CutBear.app` and will sign
+  the app and `cutbear-cli` with the hardened runtime, submit to Apple's
   notary service with either an App Store Connect key or Apple ID credentials,
-  staples the ticket, and checks the result with Gatekeeper before zipping.
-  Without secrets the step warns and the release publishes unsigned; a partial
-  secret set, a rejected submission, or a bundle that is not signed by a
-  Developer ID certificate fails the release. The published-asset check fails
-  when the certificate is configured but the macOS archive carries no
-  signature.
+  staple the ticket, and check the result with Gatekeeper if a certificate is
+  ever configured, before zipping; a partial secret set or a rejected
+  submission fails the release. A release without secrets publishes unsigned,
+  and the README documents both Gatekeeper overrides plus the checksum
+  manifest and build provenance attestation that let a user check a download
+  without a certificate.
 - A direct SVG cut is bounded like every other import. A document above the
   64 MiB limit is refused before it is parsed, the deadline is rechecked for
   every visited group, one path is capped at 250,000 points, and the whole
@@ -170,7 +171,7 @@ item with a newly proposed extension.
 | 7 | Color-separated and multi-tool production flows | **Existing + new; shipped** | Visible through-cut layers are grouped by fill or stroke colour into one operator-confirmed job per colour, and a mixed score/cut job uses its own force and speed. An HP-GL profile with two or more tool stations changes tools inline, sending the score on station 1 and the outline on station 2; a one-station profile keeps the confirmed tool change. Colour queues are rejected while oversized artwork is tiled. Each colour can request 1–50 copies and preview that colour with its copies before queueing. Real media and color validation remains part of the physical cutter acceptance work. |
 | 8 | Camera or scan-assisted print-and-cut | **Existing + new; software half shipped** | A scan of the printed sheet is decoded and its four registration crosses are detected from the greyscale pixels. A scan cannot supply machine coordinates — its origin and rotation are unrelated to the cutter bed — so the typed two-mark measurement stays, and the scan reports what it can know: the print's size and shape from its six mark-to-mark distances, a flag when the print is stretched, and a flag when the typed gap disagrees with the print. A cutter-mounted camera, its bed calibration, and scanned-image testing on real prints remain hardware-gated. |
 | 9 | SVG fidelity beyond path extraction | **Existing + new; shipped** | `<use>`, `<symbol>` instances, `<style>` rules, and pattern or gradient fills already resolve through the parser and are covered by tests. A clip path trims the cut geometry with any number of contours, concave shapes, holes, and even-odd clip children, including nested groups and the clip's own transform; a path that lies wholly inside keeps its curves, a single convex clip is trimmed in linear time with the half-plane clipper, and a concave or multi-contour clip flattens the cut through the Boolean. A clip that cannot be intersected — a nested one, or one above the point cap — is reported and cut unclipped. A stroke-only path is expanded to its visible band — width, caps, joins, and dashes — so both edges are cut instead of the centre line, while a filled path is cut at its fill. A mask of fully opaque shapes trims the cut like a clip path, rectangle included, while a mask that blends or paints with partial alpha is reported. External stylesheets are out of scope by design: the importer holds the document text and no base path, is deliberately offline, and a partial CSS cascade would drop fills silently, so a document that links one is reported rather than cut unstyled. |
-| 10 | Code signing and macOS notarization | **New; workflow ready, account-gated** | The macOS job now assembles the bundle, signs the app and `cutbear-cli` with the hardened runtime and a secure timestamp, submits the app to Apple's notary service, staples the ticket, and checks it with Gatekeeper before the archive is written. With no secrets it warns and publishes unsigned, a half-configured secret set fails the release, and the published-asset check fails as soon as a certificate is configured but the macOS archive has no signature. An Apple Developer Program membership, a Developer ID Application certificate, and notary credentials remain. Windows Authenticode signing is still open, and SBOM and signed release artifacts are tracked separately. |
+| 10 | Code signing and macOS notarization | **Declined for now; releases stay unsigned** | Signing and notarization are wired into the release workflow, but they need a paid Apple Developer Program membership, which the project does not pay for, so macOS releases are unsigned by decision. The README explains the two Gatekeeper overrides and points at the SHA-256 manifest and build provenance attestation, which give users a way to check a download without a certificate. Windows Authenticode has the same paid-authority problem and stays open. SBOM and signed release artifacts are tracked separately. |
 | 11 | Operator accessibility and recovery hardening | **Existing** | Keyboard-first operation matters in a shop, while multi-instance locking and Windows/macOS crash recovery protect against data loss. |
 | 12 | Packaging breadth | **New** | AppImage/Flatpak, Linux ARM64, Windows ARM64, and optional universal macOS builds would reduce installation friction, though they rank below cutter correctness. |
 | 13 | Watch folders, job costing, and barcode recall | **New** | These appear in the product proposal but not the roadmap. They are useful shop features, but should follow the reliability and workflow foundations above. |
