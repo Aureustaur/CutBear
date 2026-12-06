@@ -514,11 +514,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Every copy gets its own weeding.** With copies on the sheet, the weeding box
-  and easy-weed splits are now added around each copy instead of one box around
-  the whole job, so increasing the copies increases the weeding paths. The weed
-  margin is capped at half the copy gap, so neighbouring boxes cannot overlap, and
-  easy-weed sections stay inside a copy instead of cutting across the sheet.
+- **Weeding belongs to each copy, not the sheet.** The weeding box and easy-weed
+  splits are now added to the artwork before its copies are repeated, so every
+  copy gets its own box and its own section lines; there is no guesswork about
+  which copy a path belongs to. The weed margin also counts toward the cut area.
 - **A tiled job showed an empty sheet.** The Layout & cut sheet only knew how
   to draw the single-sheet preview, so once a job was tiled (or the fit check sent
   it to tiling) the sheet stayed blank and changing Instances appeared to do

@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use cutbear_core::{Calibration, NestOptions, nest_copies};
+use cutbear_core::{Calibration, NestOptions, WeedingSettings, add_weeding, nest_copies};
 use editor_core::{
     Affine2D, CanvasDoc, ColorRgba8, Layer, LayerId, LayerKind, PixelRect, VectorContent,
     VectorFill,
@@ -110,6 +110,10 @@ pub struct CutLayout {
     /// is validated against the same media it is cut on.
     #[serde(default)]
     pub calibration: Calibration,
+    /// Weeding aids added to the artwork before its copies are repeated, so
+    /// every copy gets its own box and easy-weed splits.
+    #[serde(default)]
+    pub weeding: WeedingSettings,
 }
 
 impl Default for CutLayout {
@@ -119,6 +123,7 @@ impl Default for CutLayout {
             origin_y_mm: 0.0,
             scale_percent: 100.0,
             scale_y_percent: 0.0,
+            weeding: WeedingSettings::default(),
             mirror_horizontal: false,
             rotation_degrees: 0.0,
             media_width_mm: 584.0,
@@ -1168,6 +1173,17 @@ fn finish_plan(
     // preview all see the turned artwork.
     rotate_polylines(&mut polylines, layout.rotation_degrees);
 
+    // Weeding belongs to the artwork, not the sheet: adding it before the copies
+    // are placed gives every copy its own box and easy-weed splits, and keeps the
+    // copies the gap apart instead of boxing them in together.
+    if layout.weeding.box_enabled
+        || layout.weeding.horizontal_split
+        || layout.weeding.vertical_split
+        || layout.weeding.section_splits
+    {
+        add_weeding(&mut polylines, layout.weeding);
+    }
+
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
@@ -1444,6 +1460,72 @@ mod tests {
             },
             Affine2D::IDENTITY,
         )
+    }
+
+    #[test]
+    fn weeding_is_added_before_the_copies_so_each_copy_gets_a_box() {
+        let mut doc = path_doc(100, 80);
+        let red = ColorRgba8::from_rgba(255, 0, 0, 255);
+        let id = add_square(&mut doc, 10.0, 20.0, 30.0, 15.0, red);
+        let layout = CutLayout {
+            scale_percent: 100.0,
+            scale_y_percent: 0.0,
+            copies_x: 2,
+            copies_y: 1,
+            gap_mm: 5.0,
+            origin_x_mm: 0.0,
+            origin_y_mm: 0.0,
+            media_width_mm: 200.0,
+            media_height_mm: 200.0,
+            weeding: WeedingSettings {
+                box_enabled: true,
+                margin_mm: 2.0,
+                ..WeedingSettings::default()
+            },
+            ..CutLayout::default()
+        };
+
+        let plan = build_cut_plan(&doc, &[id], layout, CutterSettings::new(80, 100))
+            .expect("the two copies fit");
+
+        let mut boxes: Vec<(f32, f32)> = plan
+            .job
+            .polylines
+            .iter()
+            .filter(|path| path.closed)
+            .filter_map(|path| {
+                let min_x = path
+                    .points
+                    .iter()
+                    .map(|point| point.x)
+                    .fold(f32::INFINITY, f32::min);
+                let max_x = path
+                    .points
+                    .iter()
+                    .map(|point| point.x)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let min_y = path
+                    .points
+                    .iter()
+                    .map(|point| point.y)
+                    .fold(f32::INFINITY, f32::min);
+                let max_y = path
+                    .points
+                    .iter()
+                    .map(|point| point.y)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                // The 30 x 15 mm artwork with its 2 mm weeding margin.
+                ((max_x - min_x - 34.0).abs() < 0.01 && (max_y - min_y - 19.0).abs() < 0.01)
+                    .then_some((min_x, min_y))
+            })
+            .collect();
+        boxes.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        assert_eq!(boxes.len(), 2, "one weeding box per copy");
+        assert!(
+            (boxes[1].0 - boxes[0].0 - 39.0).abs() < 0.01,
+            "the copies are a gap apart: {boxes:?}"
+        );
     }
 
     #[test]
@@ -1812,6 +1894,7 @@ mod tests {
         let layout = CutLayout {
             scale_percent: 200.0,
             scale_y_percent: 0.0,
+            weeding: WeedingSettings::default(),
             ..CutLayout::default()
         };
 
@@ -2064,6 +2147,7 @@ mod tests {
         let layout = CutLayout {
             scale_percent: 200.0,
             scale_y_percent: 0.0,
+            weeding: WeedingSettings::default(),
             origin_x_mm: 5.0,
             origin_y_mm: 7.0,
             mirror_horizontal: true,

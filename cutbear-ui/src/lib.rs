@@ -14,7 +14,7 @@ use cutbear_core::{
     MATERIAL_PRESETS, MAX_SAVED_VINYL, MachineProfile, MaterialPreset, PlotterError, Point,
     Polyline, PreflightOptions, PreflightReport, PrintCutCorrection, ProductionSettings, Protocol,
     RollStock, SavedVinyl, SerialFlowControl, SerialParity, Severity, UsbDevice, VINYL_PRESETS,
-    VinylStock, WeedingSettings, add_weeding, apply_production, color_label, cutter_profile,
+    VinylStock, WeedingSettings, apply_production, color_label, cutter_profile,
     discover_usb_serial_ports, inspect, material, polyline_length,
 };
 use cutbear_plotter::{
@@ -1605,7 +1605,7 @@ impl CutBearState {
         for (position, group) in groups.into_iter().enumerate() {
             let color = group.color.map(|color| (color.r, color.g, color.b));
             let copies = self.color_quantity(color);
-            let mut layout = self.layout;
+            let mut layout = self.build_layout();
             layout.copies_x = copies;
             layout.copies_y = 1;
             let mut separated =
@@ -1657,7 +1657,7 @@ impl CutBearState {
         if self.is_running() || self.batch.is_some() {
             return Ok(None);
         }
-        let flow = self.build_flow_for_layout(doc, self.layout)?;
+        let flow = self.build_flow_for_layout(doc, self.build_layout())?;
         let (Some(score), Some(cut)) = (flow.score, flow.cut) else {
             return Ok(None);
         };
@@ -2249,7 +2249,7 @@ impl CutBearState {
             return Err(PlotterError::TiledColorQueue);
         }
         let copies = self.color_quantity(color);
-        let mut layout = self.layout;
+        let mut layout = self.build_layout();
         layout.copies_x = copies;
         layout.copies_y = 1;
         let mut separated =
@@ -2387,6 +2387,20 @@ impl CutBearState {
         })
     }
 
+    /// The layout the planners use: the placed layout plus the weeding aids, so
+    /// weeding lands on the artwork before its copies are repeated.
+    fn build_layout(&self) -> CutLayout {
+        let mut layout = self.layout;
+        layout.weeding = WeedingSettings {
+            box_enabled: self.production.weed_box,
+            margin_mm: self.production.weed_margin_mm,
+            horizontal_split: self.production.weed_split_horizontal,
+            vertical_split: self.production.weed_split_vertical,
+            section_splits: self.production.weed_sections,
+        };
+        layout
+    }
+
     fn refresh_preview(&mut self, doc: &CanvasDoc) {
         self.color_preview = None;
         if self.roll.remaining_mm <= 1.0e-4 {
@@ -2399,7 +2413,7 @@ impl CutBearState {
             self.refresh_preflight();
             return;
         }
-        let result = self.build_for_layout(doc, self.layout);
+        let result = self.build_for_layout(doc, self.build_layout());
         match result {
             Ok(mut plan) => {
                 self.apply_print_cut(&mut plan, self.layout);
@@ -2459,25 +2473,15 @@ impl CutBearState {
     }
 
     fn apply_production_to_plan(&self, plan: &mut CutPlan) {
-        let copies = self.layout.copies_x.max(1) * self.layout.copies_y.max(1);
-        let weeding_requested = self.production.weed_box
-            || self.production.weed_split_horizontal
-            || self.production.weed_split_vertical
-            || self.production.weed_sections;
-        // With copies on the sheet each copy gets its own weeding aids, added
-        // below; a single sheet-sized box would box them all in together.
+        // Weeding is already in the geometry: the planners add it to the artwork
+        // before its copies are repeated (see `build_layout`).
         let mut settings = self.production;
-        if copies > 1 && weeding_requested {
-            settings.weed_box = false;
-            settings.weed_split_horizontal = false;
-            settings.weed_split_vertical = false;
-            settings.weed_sections = false;
-        }
+        settings.weed_box = false;
+        settings.weed_split_horizontal = false;
+        settings.weed_split_vertical = false;
+        settings.weed_sections = false;
         let report = apply_production(&mut plan.job, settings);
         plan.warnings.extend(report.warnings);
-        if copies > 1 && weeding_requested {
-            self.weed_each_copy(plan);
-        }
         plan.path_count = plan.job.polylines.len();
         plan.cut_length_mm = plan.job.polylines.iter().map(polyline_length).sum();
         if let Some(bounds) = Bounds::from_polylines(&plan.job.polylines) {
@@ -2486,72 +2490,15 @@ impl CutBearState {
         }
     }
 
-    /// Adds the weeding box and weed splits around each repeated copy, using the
-    /// copy grid the layout already places them on. The margin is capped at half
-    /// the copy gap so neighbouring boxes cannot overlap.
-    fn weed_each_copy(&self, plan: &mut CutPlan) {
-        let copies_x = self.layout.copies_x.max(1);
-        let copies_y = self.layout.copies_y.max(1);
-        let gap = self.layout.gap_mm.max(0.0);
-        let art_width_mm = (plan.width_mm - gap * (copies_x - 1) as f32) / copies_x as f32;
-        let art_height_mm = (plan.height_mm - gap * (copies_y - 1) as f32) / copies_y as f32;
-        if !(art_width_mm > 0.0 && art_height_mm > 0.0) {
-            return;
-        }
-        let margin = if gap > 0.0 {
-            self.production.weed_margin_mm.min(gap / 2.0)
-        } else {
-            0.0
-        };
-        let settings = WeedingSettings {
-            box_enabled: self.production.weed_box,
-            margin_mm: margin,
-            horizontal_split: self.production.weed_split_horizontal,
-            vertical_split: self.production.weed_split_vertical,
-            section_splits: self.production.weed_sections,
-        };
-        let cell_width_mm = art_width_mm + gap;
-        let cell_height_mm = art_height_mm + gap;
-        let mut cells: Vec<Vec<Polyline>> = vec![Vec::new(); (copies_x * copies_y) as usize];
-        for polyline in std::mem::take(&mut plan.job.polylines) {
-            let (min_x, max_x, min_y, max_y) = polyline.points.iter().fold(
-                (
-                    f32::INFINITY,
-                    f32::NEG_INFINITY,
-                    f32::INFINITY,
-                    f32::NEG_INFINITY,
-                ),
-                |(min_x, max_x, min_y, max_y), point| {
-                    (
-                        min_x.min(point.x),
-                        max_x.max(point.x),
-                        min_y.min(point.y),
-                        max_y.max(point.y),
-                    )
-                },
-            );
-            if !min_x.is_finite() {
-                continue;
-            }
-            let center_x = (min_x + max_x) * 0.5 - self.layout.origin_x_mm;
-            let center_y = (min_y + max_y) * 0.5 - self.layout.origin_y_mm;
-            let copy_x = ((center_x / cell_width_mm).floor() as i64)
-                .clamp(0, i64::from(copies_x) - 1) as usize;
-            let copy_y = ((center_y / cell_height_mm).floor() as i64)
-                .clamp(0, i64::from(copies_y) - 1) as usize;
-            cells[copy_y * copies_x as usize + copy_x].push(polyline);
-        }
-        for mut cell in cells {
-            let report = add_weeding(&mut cell, settings);
-            plan.warnings.extend(report.warnings);
-            plan.job.polylines.extend(cell);
-        }
-    }
-
     fn apply_production_to_tiled(&self, tiled: &mut TiledCutPlan) {
         let mut warnings = Vec::new();
+        let mut settings = self.production;
+        settings.weed_box = false;
+        settings.weed_split_horizontal = false;
+        settings.weed_split_vertical = false;
+        settings.weed_sections = false;
         for sheet in &mut tiled.sheets {
-            let report = apply_production(&mut sheet.job, self.production);
+            let report = apply_production(&mut sheet.job, settings);
             warnings.extend(report.warnings);
             sheet.path_count = sheet.job.polylines.len();
             sheet.cut_length_mm = sheet.job.polylines.iter().map(polyline_length).sum();
@@ -2584,7 +2531,7 @@ impl CutBearState {
     }
 
     fn build_tiled_for_layout(&self, doc: &CanvasDoc) -> Result<TiledCutPlan, PlotterError> {
-        let mut probe = self.layout;
+        let mut probe = self.build_layout();
         probe.origin_x_mm = 0.0;
         probe.origin_y_mm = 0.0;
         probe.media_width_mm = 1_000_000.0;
@@ -2704,7 +2651,7 @@ impl CutBearState {
 
     /// Scales the cut up or down so it fills the configured media.
     pub fn fit_to_media(&mut self, doc: &CanvasDoc) {
-        let mut probe = self.layout;
+        let mut probe = self.build_layout();
         probe.origin_x_mm = 0.0;
         probe.origin_y_mm = 0.0;
         probe.media_width_mm = 1_000_000.0;
@@ -3394,6 +3341,8 @@ fn show_setup_stage(
     );
     if production_changed {
         state.preview_dirty = true;
+        // The weeding margin is part of the job, so the cut area follows it.
+        fit_cut_area_to_job(doc, state);
     }
 
     let mut print_changed = false;
@@ -5255,10 +5204,21 @@ fn fit_cut_area_to_native(state: &mut CutBearState, native_width_mm: f32, native
     let copies_x = state.layout.copies_x.max(1) as f32;
     let copies_y = state.layout.copies_y.max(1) as f32;
     let gap_mm = state.layout.gap_mm;
+    let weeding_margin_mm = if state.production.weed_box
+        || state.production.weed_split_horizontal
+        || state.production.weed_split_vertical
+        || state.production.weed_sections
+    {
+        state.production.weed_margin_mm
+    } else {
+        0.0
+    };
+    let cell_width_mm = art_width_mm + 2.0 * weeding_margin_mm;
+    let cell_height_mm = art_height_mm + 2.0 * weeding_margin_mm;
     let across_mm =
-        copies_x * art_width_mm + (copies_x - 1.0) * gap_mm + 2.0 * state.layout.origin_x_mm;
+        copies_x * cell_width_mm + (copies_x - 1.0) * gap_mm + 2.0 * state.layout.origin_x_mm;
     let along_mm =
-        copies_y * art_height_mm + (copies_y - 1.0) * gap_mm + 2.0 * state.layout.origin_y_mm;
+        copies_y * cell_height_mm + (copies_y - 1.0) * gap_mm + 2.0 * state.layout.origin_y_mm;
     state.layout.media_width_mm = across_mm.clamp(1.0, MAX_VINYL_WIDTH_MM);
     state.layout.media_height_mm = along_mm.max(1.0);
 }

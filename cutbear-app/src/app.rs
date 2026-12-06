@@ -4682,6 +4682,7 @@ mod tests {
             CutLayout {
                 scale_percent: 50.0,
                 scale_y_percent: 0.0,
+                weeding: cutbear_plotter::CutLayout::default().weeding,
                 ..CutLayout::default()
             },
         );
@@ -4693,6 +4694,7 @@ mod tests {
             CutLayout {
                 scale_percent: 50.0,
                 scale_y_percent: 0.0,
+                weeding: cutbear_plotter::CutLayout::default().weeding,
                 rotation_degrees: 90.0,
                 ..CutLayout::default()
             },
