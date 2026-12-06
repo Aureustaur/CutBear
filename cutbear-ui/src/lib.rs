@@ -6414,10 +6414,10 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
     if ui
         .checkbox(
             &mut state.fit_cut_area_to_job,
-            "Cut area fits the copies",
+            "Cut area follows the artwork",
         )
         .on_hover_text(
-            "Grow or shrink the cut area to hold every copy, its gap, and the origin margins. Sizing the cut area by hand turns this off.",
+            "Size the cut area to the artwork, every copy, the gaps and the origin margins, so a bigger artwork or another copy widens the sheet. Typing a cut area size turns this off.",
         )
         .changed()
     {
