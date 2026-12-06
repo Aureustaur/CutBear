@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The artwork's own size on the Layout & cut sheet.** The caption under the
+  sheet now reads "24.00 in vinyl · 4.00 in cut area · artwork 4.213 x 2.244 in",
+  following Scale and Rotation, and turns red when the artwork is larger than the
+  cut area, so a size can be checked without triggering an error.
 - **"Scale to fit cut area" in the does-not-fit banner.** One click scales the
   artwork down so the job fits inside the cut area after its origin, then rebuilds
   the preview in place, instead of sending the operator to Fit media and Origin.

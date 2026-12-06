@@ -2728,22 +2728,53 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
         }
     }
 
+    let (art_width_mm, art_height_mm) = artwork_size_mm(doc, cut.layout);
+    let artwork_fits = art_width_mm <= cut_width + 0.05 && art_height_mm <= sheet_height + 0.05;
     painter.text(
         pos2(sheet_rect.center().x, sheet_rect.bottom() + 6.0),
         Align2::CENTER_TOP,
         format!(
-            "{} vinyl · {} cut area",
+            "{} vinyl · {} cut area · artwork {}",
             layout_dimension(units, full_width),
-            layout_dimension(units, cut_width)
+            layout_dimension(units, cut_width),
+            units.format_pair(art_width_mm, art_height_mm)
         ),
         FontId::proportional(14.0),
-        look::text(ui),
+        if artwork_fits { look::text(ui) } else { ERROR },
     );
 }
 
 /// One measurement in the chosen units, e.g. `14.00 in`.
 fn layout_dimension(units: CutUnits, mm: f32) -> String {
     format!("{:.2} {}", units.from_mm(mm), units.suffix())
+}
+
+/// The artwork's own footprint in millimetres at the current scale and
+/// rotation, so the sheet can show whether a given size will fit.
+fn artwork_size_mm(doc: &CanvasDoc, layout: CutLayout) -> (f32, f32) {
+    let dpi = if doc.dpi.is_finite() && doc.dpi > 0.0 {
+        doc.dpi
+    } else {
+        96.0
+    };
+    let mm_per_px = 25.4 / dpi;
+    let scale = if layout.scale_percent.is_finite() {
+        (layout.scale_percent / 100.0).max(0.0)
+    } else {
+        1.0
+    };
+    let width = doc.width as f32 * mm_per_px * scale;
+    let height = doc.height as f32 * mm_per_px * scale;
+    let angle = if layout.rotation_degrees.is_finite() {
+        layout.rotation_degrees.to_radians()
+    } else {
+        0.0
+    };
+    let (sin, cos) = angle.sin_cos();
+    (
+        width * cos.abs() + height * sin.abs(),
+        width * sin.abs() + height * cos.abs(),
+    )
 }
 
 /// The cut area's share of the full vinyl width. A narrow cut area on a wide
@@ -4563,6 +4594,33 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.01
+    }
+
+    #[test]
+    fn the_artwork_size_follows_scale_and_rotation() {
+        let mut doc = CanvasDoc::new_blank("Art", 100, 50, None);
+        doc.dpi = 25.4;
+
+        let (width, height) = artwork_size_mm(
+            &doc,
+            CutLayout {
+                scale_percent: 50.0,
+                ..CutLayout::default()
+            },
+        );
+        assert!((width - 50.0).abs() < 0.01, "{width}");
+        assert!((height - 25.0).abs() < 0.01, "{height}");
+
+        let (width, height) = artwork_size_mm(
+            &doc,
+            CutLayout {
+                scale_percent: 50.0,
+                rotation_degrees: 90.0,
+                ..CutLayout::default()
+            },
+        );
+        assert!((width - 25.0).abs() < 0.01, "{width}");
+        assert!((height - 50.0).abs() < 0.01, "{height}");
     }
 
     #[test]
