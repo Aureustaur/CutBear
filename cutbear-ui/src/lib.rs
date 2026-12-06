@@ -3950,7 +3950,7 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         .color(muted(ui)),
     );
     show_dialect_tool_note(ui, &active);
-    show_motor_hold_note(ui, &active);
+    show_machine_setup_notes(ui, &active);
     changed
 }
 
@@ -3975,19 +3975,24 @@ fn show_dialect_tool_note(ui: &mut egui::Ui, profile: &CutterProfile) {
     );
 }
 
-/// Tells the operator that this machine's jobs hold their motors, so the
-/// carriage stays locked during the cut and frees up when the job ends.
-fn show_motor_hold_note(ui: &mut egui::Ui, profile: &CutterProfile) {
-    if profile.motor_hold_command().is_none() {
-        return;
-    }
-    ui.label(
-        RichText::new(
+/// Tells the operator what a job changes on the machine itself: the blade
+/// compensation it turns off, and the motors it holds until the job ends.
+fn show_machine_setup_notes(ui: &mut egui::Ui, profile: &CutterProfile) {
+    let notes = [
+        (
+            profile.blade_offset_command(),
+            "This job turns the machine's own blade-offset compensation off (!ZO 0); the path already carries the offset.",
+        ),
+        (
+            profile.motor_hold_command(),
             "This machine holds its motors for the job and releases them when it ends (!MC).",
-        )
-        .small()
-        .color(muted(ui)),
-    );
+        ),
+    ];
+    for (command, note) in notes {
+        if command.is_some() {
+            ui.label(RichText::new(note).small().color(muted(ui)));
+        }
+    }
 }
 
 fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
