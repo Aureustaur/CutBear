@@ -127,7 +127,11 @@ No release has been cut for these yet, so they are in `main` and covered by
 - The send queue is safe for more than one window on a shared machine. A
   parked batch records the autosave slot that confirmed it, every save merges
   with the queue already on disk instead of replacing it, and the ledger is
-  the union of both windows, bounded as before. A batch owned by another live
+  the union of both windows, bounded as before. The read, merge, and write is
+  serialised by the same operating-system file lock the autosave slots use,
+  so two windows saving at the same moment cannot both read the queue before
+  the other's write and then drop its batch, ledger entry, or roll; a save that
+  waits on a stuck holder reports the timeout instead of hanging. A batch owned by another live
   window is left alone: this window restores the ledger and roll but not the
   batch and says whose it is, which closes the case where two windows both
   resumed the same unfinished batch and cut the sheet twice. A batch with no

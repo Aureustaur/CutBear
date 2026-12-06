@@ -11,9 +11,13 @@ use std::path::{Path, PathBuf};
 
 use cutbear_ui::{SEND_QUEUE_VERSION, SavedQueue};
 
+use crate::autosave::SharedLock;
+
 const QUEUE_FILE: &str = "queue.json";
 const QUEUE_TEMP_FILE: &str = "queue.json.tmp";
 const QUEUE_CORRUPT_FILE: &str = "queue.json.corrupt";
+/// Serialises the read-merge-write between windows sharing one queue file.
+const QUEUE_LOCK_FILE: &str = "queue.lock";
 
 /// On-disk location for the send queue.
 #[derive(Clone, Debug)]
@@ -75,7 +79,15 @@ impl QueueStore {
     ///
     /// `own_slot` is this window's autosave slot, so a batch it finished leaves
     /// the file while another window's unfinished batch stays.
+    ///
+    /// The read, merge, and write happen under the same operating-system file
+    /// lock the autosave slots use, so two windows saving at the same moment
+    /// cannot each read the queue before the other's write and then drop that
+    /// batch, ledger entry, or roll.
     pub(crate) fn save(&self, saved: &SavedQueue, own_slot: Option<usize>) -> Result<(), String> {
+        fs::create_dir_all(&self.root)
+            .map_err(|error| format!("could not create the send queue directory: {error}"))?;
+        let _lock = SharedLock::acquire(&self.root.join(QUEUE_LOCK_FILE))?;
         let merged = match self.load()? {
             Some(disk) => saved.clone().merged_with(disk, own_slot),
             None => saved.clone(),
@@ -131,8 +143,12 @@ fn sync_parent(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cutbear_core::{CutJob, CutterSettings, Point, Polyline};
+    use cutbear_core::{CutJob, CutterSettings, Point, Polyline, RollStock};
     use cutbear_ui::{BatchSheetStatus, JobLedgerEntry, LedgerStatus, SavedBatch, SavedSheet};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    use crate::autosave::SharedLock;
 
     fn saved_queue() -> SavedQueue {
         let job = CutJob::new(
@@ -171,6 +187,17 @@ mod tests {
             )],
             roll: None,
         }
+    }
+
+    fn ledger_entry(label: &str) -> JobLedgerEntry {
+        JobLedgerEntry::new(
+            label,
+            "Roland CAMM-1 CM-24",
+            LedgerStatus::Finished,
+            2,
+            2,
+            None,
+        )
     }
 
     fn temp_root(label: &str) -> PathBuf {
@@ -260,6 +287,103 @@ mod tests {
 
         let loaded = store.load().expect("queue should load");
         assert!(loaded.is_some_and(|queue| queue.batch.is_none()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The lock is really taken: a save started while another window holds it
+    /// must wait, not race past it and write a stale queue.
+    #[test]
+    fn a_save_waits_for_another_window_holding_the_queue_lock() {
+        let root = temp_root("lock-wait");
+        fs::create_dir_all(&root).expect("queue directory");
+        let held = SharedLock::acquire(&root.join(QUEUE_LOCK_FILE)).expect("hold the queue lock");
+        let store = QueueStore::new(root.clone());
+
+        let handle = std::thread::spawn(move || store.save(&SavedQueue::default(), Some(0)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !root.join(QUEUE_FILE).exists(),
+            "the save is waiting instead of writing"
+        );
+
+        drop(held);
+        handle
+            .join()
+            .expect("the save thread finishes")
+            .expect("the save lands once the lock is free");
+        assert!(root.join(QUEUE_FILE).is_file());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Two windows writing at once under heavy interleaving. Every batch,
+    /// ledger entry, and roll one window saved must still be there afterwards.
+    #[test]
+    fn two_windows_saving_at_once_keep_every_batch_ledger_entry_and_roll() {
+        let root = temp_root("hammer");
+        let first = QueueStore::new(root.clone());
+        let second = QueueStore::new(root.clone());
+        let roll = RollStock::with_used(584.0, 750.0, 250.0).expect("a roll");
+        let first_snapshot = SavedQueue {
+            roll: Some(roll),
+            ..saved_queue()
+        };
+        let batch = first_snapshot.batch.clone();
+        let first_entries: Vec<_> = (0..10)
+            .map(|index| ledger_entry(&format!("First {index}")))
+            .collect();
+        let second_entries: Vec<_> = (0..10)
+            .map(|index| ledger_entry(&format!("Second {index}")))
+            .collect();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let first_handle = {
+            let barrier = Arc::clone(&barrier);
+            let entries = first_entries.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                for round in 0..100 {
+                    let mut queue = first_snapshot.clone();
+                    queue.ledger = entries[..=round % entries.len()].to_vec();
+                    first.save(&queue, Some(0)).expect("the first window saves");
+                }
+            })
+        };
+        let second_handle = {
+            let barrier = Arc::clone(&barrier);
+            let entries = second_entries.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                for round in 0..100 {
+                    let queue = SavedQueue {
+                        ledger: entries[..=round % entries.len()].to_vec(),
+                        ..SavedQueue::default()
+                    };
+                    second
+                        .save(&queue, Some(1))
+                        .expect("the second window saves");
+                }
+            })
+        };
+        first_handle.join().expect("the first window finishes");
+        second_handle.join().expect("the second window finishes");
+
+        let saved = QueueStore::new(root.clone())
+            .load()
+            .expect("the queue loads")
+            .expect("a saved queue");
+        assert_eq!(
+            saved.batch, batch,
+            "the parked batch survives every save from the other window"
+        );
+        assert_eq!(saved.roll, Some(roll), "the tracked roll survives");
+        for entry in first_entries.iter().chain(second_entries.iter()) {
+            assert!(
+                saved.ledger.contains(entry),
+                "the ledger lost {}",
+                entry.label
+            );
+        }
+        assert!(!root.join(QUEUE_TEMP_FILE).exists());
         let _ = fs::remove_dir_all(root);
     }
 

@@ -160,7 +160,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of cutting the same sheet twice. Saving merges with the queue on
   disk rather than replacing it: another window's batch, ledger entries, and
   roll survive this window's save, and only the window that owns a finished
-  batch clears it. A batch left by a crashed window still restores, and the
+  batch clears it. The read, merge, and write runs under the same
+  operating-system file lock the autosave slots use, so two windows saving at
+  the same instant cannot each read the queue before the other's write and
+  then drop it, and a save that cannot get the lock in five seconds reports
+  that instead of hanging the window. A batch left by a crashed window still restores, and the
   window that resumes it claims it.
 
 ### Changed

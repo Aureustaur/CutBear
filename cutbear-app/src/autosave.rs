@@ -133,6 +133,44 @@ impl SlotHandle {
     }
 }
 
+/// How often a waiting writer retries the shared-state lock.
+const LOCK_POLL: Duration = Duration::from_millis(5);
+/// How long a writer waits before reporting that another window holds it.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// An exclusive lock on one shared-state file, held until dropped.
+///
+/// The send queue uses it to serialise its read-merge-write across windows, so
+/// two windows saving at once cannot lose each other's batch, ledger entry, or
+/// roll. It is the same operating-system lock the autosave slots use, so the
+/// kernel releases it if the process dies in the middle of a save.
+pub(crate) struct SharedLock {
+    _handle: SlotHandle,
+}
+
+impl SharedLock {
+    /// Takes the lock, waiting for another window that holds it.
+    ///
+    /// A save holds it for one short file write, so the wait is bounded well
+    /// below anything an operator would notice; a stuck holder reports the
+    /// timeout instead of hanging the window forever.
+    pub(crate) fn acquire(path: &Path) -> Result<Self, String> {
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match SlotHandle::try_lock(path)? {
+                Some(handle) => return Ok(Self { _handle: handle }),
+                None if Instant::now() >= deadline => {
+                    return Err(format!(
+                        "timed out waiting for another CutBear window to finish writing {}",
+                        path.display()
+                    ));
+                }
+                None => std::thread::sleep(LOCK_POLL),
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn sharing_violation(error: &std::io::Error) -> bool {
     // ERROR_SHARING_VIOLATION and ERROR_ACCESS_DENIED are what Windows reports
