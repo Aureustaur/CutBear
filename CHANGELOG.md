@@ -100,18 +100,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marks remain the machine measurement: a scan's origin and rotation say
   nothing about the cutter bed, so a mounted, calibrated camera is still
   hardware-gated.
-- SVG clip paths. A clip that is a single convex shape, such as the artboard
-  rectangle many exports wrap around their artwork, now trims the cut
-  geometry to the visible area instead of cutting the unclipped shape. Filled
-  contours are closed along the clip, open stroke centrelines are kept only
-  inside it, nested groups inherit their parent's clip, and the clip's own
-  transform is applied. Clipped geometry is flattened at 0.1 user units,
-  because a cut follows straight segments anyway. A clip with several
-  contours, an open or non-convex shape, more than 1,024 points, or a nested
-  clip is left unapplied and still reported, and that warning now says
-  exactly what was skipped. A `<symbol>` instance no longer reports a clip it
-  already honours. `<use>`, `<style>` rules, pattern, and gradient fills
-  already resolved through the parser and now have tests.
+- SVG clip paths. A clip now trims the cut geometry to the visible area
+  instead of cutting the unclipped shape. Any number of contours, a concave
+  shape, and a hole all work: contours are combined by the nonzero winding
+  rule, so the artboard rectangle most exports wrap around their artwork, a
+  shaped frame, and a letter counter each cut correctly. A path that lies
+  wholly inside the clip keeps its Bezier curves; a path the clip cuts is
+  intersected as closed contours through the workspace Boolean, so it becomes
+  flattened but correctly topologised, and an open stroke centreline is split
+  at the clip's edges. Nested groups inherit their parent's clip and the
+  clip's own transform is applied. A nested clip, more than 1,024 clip
+  points, a clip with no closed contour, or one the Boolean has to refuse is
+  left unapplied, the unclipped geometry is cut, and the warning says exactly
+  what was skipped. A `<symbol>` instance no longer reports a clip it already
+  honours. `<use>`, `<style>` rules, pattern, and gradient fills already
+  resolved through the parser and now have tests.
 - SVG stroke outlines. A stroke-only path is now cut as the band the artwork
   shows: the stroke is expanded to its own width, caps, joins, and dashes, so
   a thick stroke cuts along both of its edges instead of a single line down

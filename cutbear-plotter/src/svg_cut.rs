@@ -4,11 +4,13 @@
 //! cut at their fill, while a stroke-only path is expanded into the band the
 //! artwork actually shows, so both edges of the stroke are cut rather than a
 //! single line down its middle. Text is outlined through the installed fonts,
-//! and zero-opacity groups and fills are skipped. A clip path that is a single
-//! convex shape trims the geometry under it, so the cut follows the visible
-//! artwork; anything more involved is reported instead of guessed at. Missing
-//! fonts and unsupported features are reported once each.
+//! and zero-opacity groups and fills are skipped. A clip path trims the
+//! geometry under it, so the cut follows the visible artwork: any number of
+//! contours, concave shapes, and holes are honoured, and only a clip the cut
+//! cannot intersect, such as a nested one, is reported instead of guessed at.
+//! Missing fonts and unsupported features are reported once each.
 
+use cutbear_core::{BooleanOp, boolean};
 use editor_core::{Affine2D, AnchorPoint, VectorPath, VectorSubpath};
 use resvg::{tiny_skia, usvg};
 
@@ -16,8 +18,9 @@ use crate::flatten::{Point, Polyline, flatten_path};
 
 /// Flattening error for clipped geometry, in SVG user units.
 const CLIP_TOLERANCE: f32 = 0.1;
-/// Most points a clip region may have before it is left unapplied. The clip is
-/// tested against every cut segment, so a pathological region is refused.
+/// Most points a clip region may have before it is left unapplied, because it
+/// is intersected with the cut geometry as closed contours and a pathological
+/// region would cost more than the cut is worth.
 const MAX_CLIP_POINTS: usize = 1_024;
 
 /// SVG features that direct cutting cannot apply.
@@ -27,7 +30,7 @@ pub enum SvgCutFeature {
     MissingTextFont,
     /// Group masks are ignored.
     Masks,
-    /// Group clip paths that are not a single convex shape are ignored.
+    /// Group clip paths that cannot be intersected with the cut are ignored.
     ClipPaths,
     /// A stroke could not be expanded, so its centre line is cut.
     Stroke,
@@ -46,7 +49,7 @@ impl SvgCutFeature {
             }
             Self::Masks => "masks are ignored; unclipped geometry is cut",
             Self::ClipPaths => {
-                "a clip path that is not a single convex shape is ignored; unclipped geometry is cut"
+                "a clip path that cannot be intersected with the cut is ignored; unclipped geometry is cut"
             }
             Self::Stroke => "a stroke could not be outlined; its centre line is cut instead",
             Self::Images => "embedded images are not cut",
@@ -61,7 +64,8 @@ pub struct SvgCutGeometry {
     /// Visible path contours in SVG user units with transforms baked in.
     /// Subpath order and direction are preserved, so filled holes stay holes.
     /// Filled paths keep their curves; a stroke-only path becomes its expanded
-    /// outline, which is straight segments.
+    /// outline, and geometry cut by a clip path becomes flattened contours,
+    /// both of which are straight segments.
     pub path: VectorPath,
     /// Number of SVG path elements that contributed geometry.
     pub path_count: usize,
@@ -384,7 +388,10 @@ fn collect_svg_group(group: &usvg::Group, out: &mut SvgCutGeometry, clips: &[Cli
                     })
                 };
                 if !clips.is_empty() {
-                    extracted = clip_vector_path(&extracted, &clips);
+                    match clip_vector_path(&extracted, &clips) {
+                        Some(clipped) => extracted = clipped,
+                        None => note_svg_feature(out, SvgCutFeature::ClipPaths),
+                    }
                 }
                 if extracted.subpaths.is_empty() {
                     continue;
@@ -404,11 +411,51 @@ fn collect_svg_group(group: &usvg::Group, out: &mut SvgCutGeometry, clips: &[Cli
     }
 }
 
-/// One clip region flattened to a single counter-clockwise convex polygon, in
-/// absolute SVG user units.
+/// A clip region flattened to closed contours, in absolute SVG user units.
+///
+/// Several contours make a union and a contour wound against its parent cuts a
+/// hole: a point is inside when the nonzero winding number of the contours is
+/// not zero, the rule SVG fills and clips use.
 #[derive(Clone, Debug, PartialEq)]
 struct ClipRegion {
-    points: Vec<Point>,
+    contours: Vec<Vec<Point>>,
+}
+
+impl ClipRegion {
+    fn inside(&self, point: Point) -> bool {
+        self.contours
+            .iter()
+            .map(|contour| winding_number(point, contour))
+            .sum::<i32>()
+            != 0
+    }
+
+    fn polylines(&self) -> Vec<Polyline> {
+        self.contours
+            .iter()
+            .map(|points| Polyline {
+                points: points.clone(),
+                closed: true,
+            })
+            .collect()
+    }
+}
+
+/// Nonzero winding number of one contour around a point.
+fn winding_number(point: Point, contour: &[Point]) -> i32 {
+    let mut winding = 0;
+    for index in 0..contour.len() {
+        let a = contour[index];
+        let b = contour[(index + 1) % contour.len()];
+        if a.y <= point.y {
+            if b.y > point.y && cross(a, b, point) > 0.0 {
+                winding += 1;
+            }
+        } else if b.y <= point.y && cross(a, b, point) < 0.0 {
+            winding -= 1;
+        }
+    }
+    winding
 }
 
 /// Expands a stroke into the band the artwork shows, so both of its edges are
@@ -431,29 +478,20 @@ fn stroke_outline(path: &usvg::Path, stroke: &usvg::Stroke) -> Option<VectorPath
     (!vector.subpaths.is_empty()).then_some(vector)
 }
 
-/// The clip as one convex region, or `None` when it needs more than the cut
-/// path can honour: several contours, an open contour, a non-convex shape, a
-/// nested clip, or more points than the clip test accepts.
+/// The clip as a region the cut can be trimmed onto, or `None` when it needs
+/// more than the intersection can honour: a nested clip, or more points than
+/// the region accepts. Several contours and concave shapes are fine.
 fn supported_clip_region(clip: &usvg::ClipPath) -> Option<ClipRegion> {
     if clip.clip_path().is_some() {
         return None;
     }
     let mut contours = Vec::new();
     collect_clip_contours(clip.root(), clip.transform(), &mut contours);
-    if contours.len() != 1 {
+    let points: usize = contours.iter().map(Vec::len).sum();
+    if contours.is_empty() || points > MAX_CLIP_POINTS {
         return None;
     }
-    let mut points = contours.remove(0);
-    if points.len() < 3 || points.len() > MAX_CLIP_POINTS {
-        return None;
-    }
-    if signed_area(&points) < 0.0 {
-        points.reverse();
-    }
-    if !is_convex(&points) {
-        return None;
-    }
-    Some(ClipRegion { points })
+    Some(ClipRegion { contours })
 }
 
 /// Collects every closed contour of a clip path, with the clip's own transform
@@ -487,28 +525,6 @@ fn collect_clip_contours(
     }
 }
 
-fn signed_area(points: &[Point]) -> f32 {
-    let mut area = 0.0;
-    for (index, current) in points.iter().enumerate() {
-        let next = points[(index + 1) % points.len()];
-        area += current.x * next.y - next.x * current.y;
-    }
-    area * 0.5
-}
-
-fn is_convex(points: &[Point]) -> bool {
-    let length = points.len();
-    for index in 0..length {
-        let a = points[index];
-        let b = points[(index + 1) % length];
-        let c = points[(index + 2) % length];
-        if cross(a, b, c) < -1.0e-4 {
-            return false;
-        }
-    }
-    true
-}
-
 /// Cross product of `b - a` and `c - b`; positive turns left.
 fn cross(a: Point, b: Point, c: Point) -> f32 {
     (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
@@ -516,31 +532,53 @@ fn cross(a: Point, b: Point, c: Point) -> f32 {
 
 /// Trims one path onto every clip region in turn, which is their intersection.
 ///
-/// Clipped geometry is flattened first, because a cut follows straight
-/// segments anyway and clipping a curve exactly would need a curve Boolean.
-fn clip_vector_path(path: &VectorPath, clips: &[ClipRegion]) -> VectorPath {
+/// A path that already lies inside a region keeps its Bezier curves. A path a
+/// region cuts is intersected as closed contours — the workspace Boolean,
+/// which works on polylines — because a cut follows straight segments anyway;
+/// open strokes are split at the region's edges instead. Returns `None` when a
+/// region cannot be intersected, so the caller reports it and cuts the
+/// untrimmed geometry rather than a guess.
+fn clip_vector_path(path: &VectorPath, clips: &[ClipRegion]) -> Option<VectorPath> {
     let mut polylines = flatten_path(path, Affine2D::IDENTITY, CLIP_TOLERANCE);
     let mut trimmed = false;
     for clip in clips {
         if polylines
             .iter()
             .flat_map(|polyline| &polyline.points)
-            .all(|point| inside(*point, &clip.points))
+            .all(|point| clip.inside(*point))
         {
             continue;
         }
         trimmed = true;
-        polylines = polylines
-            .iter()
-            .flat_map(|polyline| clip_polyline(polyline, &clip.points))
-            .collect();
+        let mut closed = Vec::new();
+        let mut open = Vec::new();
+        for polyline in polylines {
+            if polyline.closed {
+                closed.push(polyline);
+            } else {
+                open.push(polyline);
+            }
+        }
+        if !closed.is_empty() {
+            let intersected = boolean(BooleanOp::Intersect, &closed, &clip.polylines());
+            if !intersected.warnings.is_empty() {
+                return None;
+            }
+            closed = intersected.polylines;
+        }
+        polylines = closed.into_iter().chain(clip_open(&open, clip)).collect();
         if polylines.is_empty() {
             break;
         }
     }
-    if !trimmed {
-        return path.clone();
+    if trimmed {
+        Some(polylines_to_vector_path(polylines))
+    } else {
+        Some(path.clone())
     }
+}
+
+fn polylines_to_vector_path(polylines: Vec<Polyline>) -> VectorPath {
     VectorPath {
         subpaths: polylines
             .into_iter()
@@ -556,152 +594,90 @@ fn clip_vector_path(path: &VectorPath, clips: &[ClipRegion]) -> VectorPath {
     }
 }
 
-fn clip_polyline(polyline: &Polyline, region: &[Point]) -> Vec<Polyline> {
-    let edges = region_edges(region);
-    if polyline.closed {
-        let points = clip_closed(&polyline.points, &edges);
-        if points.len() >= 3 {
-            vec![Polyline {
-                points,
-                closed: true,
-            }]
-        } else {
-            Vec::new()
-        }
-    } else {
-        clip_open(&polyline.points, &edges)
-            .into_iter()
-            .filter(|points| points.len() >= 2)
-            .map(|points| Polyline {
-                points,
-                closed: false,
-            })
-            .collect()
-    }
-}
-
-/// Sutherland-Hodgman: keep the part of a filled contour inside a convex
-/// region, closing it along the region's edges.
-fn clip_closed(contour: &[Point], edges: &[(Point, Point)]) -> Vec<Point> {
-    let mut output = contour.to_vec();
-    for &edge in edges {
-        output = clip_half_plane(&output, edge);
-        if output.is_empty() {
-            break;
-        }
-    }
-    output
-}
-
-fn clip_half_plane(input: &[Point], edge: (Point, Point)) -> Vec<Point> {
-    let (from, to) = edge;
-    let side = |point: Point| -> f32 {
-        (to.x - from.x) * (point.y - from.y) - (to.y - from.y) * (point.x - from.x)
-    };
-    let mut output = Vec::with_capacity(input.len() + 2);
-    for (index, current) in input.iter().enumerate() {
-        let previous = input[(index + input.len() - 1) % input.len()];
-        let current_side = side(*current);
-        let previous_side = side(previous);
-        if (current_side >= 0.0) != (previous_side >= 0.0) {
-            let span = previous_side - current_side;
-            let t = if span.abs() > f32::EPSILON {
-                previous_side / span
-            } else {
-                0.0
-            };
-            output.push(Point::new(
-                previous.x + (current.x - previous.x) * t,
-                previous.y + (current.y - previous.y) * t,
-            ));
-        }
-        if current_side >= 0.0 {
-            output.push(*current);
-        }
-    }
-    output
-}
-
-/// Keeps the stretches of an open polyline that lie inside the region, which
-/// is how a stroke's centreline is cut.
-fn clip_open(points: &[Point], edges: &[(Point, Point)]) -> Vec<Vec<Point>> {
-    let mut runs: Vec<Vec<Point>> = Vec::new();
-    let mut run: Vec<Point> = Vec::new();
-    for pair in points.windows(2) {
-        match clip_segment(pair[0], pair[1], edges) {
-            Some((start, end)) => {
+/// Keeps the stretches of open polylines that lie inside the region, which is
+/// how a stroke's centre line is cut when its outline is unavailable.
+fn clip_open(polylines: &[Polyline], clip: &ClipRegion) -> Vec<Polyline> {
+    let mut runs = Vec::new();
+    for polyline in polylines {
+        let mut run: Vec<Point> = Vec::new();
+        for pair in polyline.points.windows(2) {
+            for (start, end) in clip_segment(pair[0], pair[1], clip) {
                 if run.last().is_some_and(|last: &Point| last.approx_eq(start)) {
                     run.push(end);
                 } else {
                     if run.len() >= 2 {
-                        runs.push(std::mem::take(&mut run));
+                        runs.push(Polyline {
+                            points: std::mem::take(&mut run),
+                            closed: false,
+                        });
                     } else {
                         run.clear();
                     }
                     run = vec![start, end];
                 }
             }
-            None => {
-                if run.len() >= 2 {
-                    runs.push(std::mem::take(&mut run));
-                } else {
-                    run.clear();
-                }
-            }
         }
-    }
-    if run.len() >= 2 {
-        runs.push(run);
+        if run.len() >= 2 {
+            runs.push(Polyline {
+                points: run,
+                closed: false,
+            });
+        }
     }
     runs
 }
 
-/// The part of one straight segment inside a counter-clockwise convex region.
-fn clip_segment(a: Point, b: Point, edges: &[(Point, Point)]) -> Option<(Point, Point)> {
+/// The parts of one straight segment inside the region, split at every crossing
+/// of the region's edges.
+fn clip_segment(a: Point, b: Point, clip: &ClipRegion) -> Vec<(Point, Point)> {
     let d = Point::new(b.x - a.x, b.y - a.y);
-    let (mut start, mut end) = (0.0f32, 1.0f32);
-    for &(from, to) in edges {
-        let (ex, ey) = (to.x - from.x, to.y - from.y);
-        let side = ex * (a.y - from.y) - ey * (a.x - from.x);
-        let slope = ex * d.y - ey * d.x;
-        if slope.abs() < f32::EPSILON {
-            if side < 0.0 {
-                return None;
+    let mut cuts = vec![0.0f32, 1.0];
+    for contour in &clip.contours {
+        for index in 0..contour.len() {
+            let from = contour[index];
+            let to = contour[(index + 1) % contour.len()];
+            if let Some(t) = segment_hit(a, b, from, to) {
+                cuts.push(t);
             }
+        }
+    }
+    cuts.sort_by(f32::total_cmp);
+    cuts.dedup_by(|first, second| (*first - *second).abs() < 1.0e-5);
+    let mut pieces = Vec::new();
+    for window in cuts.windows(2) {
+        let (start, end) = (window[0], window[1]);
+        if end - start <= 1.0e-5 {
             continue;
         }
-        let t = -side / slope;
-        if slope > 0.0 {
-            start = start.max(t);
-        } else {
-            end = end.min(t);
-        }
-        if start > end {
-            return None;
+        let middle = (start + end) * 0.5;
+        let point = Point::new(a.x + d.x * middle, a.y + d.y * middle);
+        if clip.inside(point) {
+            pieces.push((
+                Point::new(a.x + d.x * start, a.y + d.y * start),
+                Point::new(a.x + d.x * end, a.y + d.y * end),
+            ));
         }
     }
-    let start = Point::new(a.x + d.x * start, a.y + d.y * start);
-    let end = Point::new(a.x + d.x * end, a.y + d.y * end);
-    if start.approx_eq(end) {
-        None
+    pieces
+}
+
+/// Where segment `a`-`b` crosses segment `from`-`to`, as a fraction along
+/// `a`-`b`, when the crossing lies in both segments.
+fn segment_hit(a: Point, b: Point, from: Point, to: Point) -> Option<f32> {
+    let r = Point::new(b.x - a.x, b.y - a.y);
+    let s = Point::new(to.x - from.x, to.y - from.y);
+    let denominator = r.x * s.y - r.y * s.x;
+    if denominator.abs() < 1.0e-9 {
+        return None;
+    }
+    let offset = Point::new(from.x - a.x, from.y - a.y);
+    let t = (offset.x * s.y - offset.y * s.x) / denominator;
+    let u = (offset.x * r.y - offset.y * r.x) / denominator;
+    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+        Some(t.clamp(0.0, 1.0))
     } else {
-        Some((start, end))
+        None
     }
-}
-
-/// Whether a point lies inside a counter-clockwise convex region.
-fn inside(point: Point, region: &[Point]) -> bool {
-    (0..region.len()).all(|index| {
-        let from = region[index];
-        let to = region[(index + 1) % region.len()];
-        (to.x - from.x) * (point.y - from.y) - (to.y - from.y) * (point.x - from.x) >= 0.0
-    })
-}
-
-fn region_edges(region: &[Point]) -> Vec<(Point, Point)> {
-    (0..region.len())
-        .map(|index| (region[index], region[(index + 1) % region.len()]))
-        .collect()
 }
 
 fn note_svg_feature(out: &mut SvgCutGeometry, feature: SvgCutFeature) {
@@ -966,6 +942,28 @@ mod tests {
         bounds
     }
 
+    fn overall_bounds(path: &VectorPath) -> (f32, f32, f32, f32) {
+        let mut bounds = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for subpath in &path.subpaths {
+            let (min_x, min_y, max_x, max_y) = subpath_bounds(subpath);
+            bounds.0 = bounds.0.min(min_x);
+            bounds.1 = bounds.1.min(min_y);
+            bounds.2 = bounds.2.max(max_x);
+            bounds.3 = bounds.3.max(max_y);
+        }
+        bounds
+    }
+
+    fn subpath_area(subpath: &VectorSubpath) -> f32 {
+        let points: Vec<[f32; 2]> = subpath.points.iter().map(|point| point.pos).collect();
+        let mut area = 0.0;
+        for index in 0..points.len() {
+            let next = points[(index + 1) % points.len()];
+            area += points[index][0] * next[1] - next[0] * points[index][1];
+        }
+        area * 0.5
+    }
+
     fn clipped_svg(element: &str, clip: &str) -> String {
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="c">{clip}</clipPath></defs>{element}</svg>"##
@@ -1084,10 +1082,92 @@ mod tests {
     }
 
     #[test]
-    fn a_clip_that_is_not_one_convex_shape_is_reported() {
+    fn a_clip_with_several_contours_keeps_only_the_covered_parts() {
         let svg = clipped_svg(
             r##"<rect x="0" y="0" width="40" height="40" fill="#000" clip-path="url(#c)"/>"##,
             r##"<rect x="0" y="0" width="10" height="10"/><rect x="20" y="0" width="10" height="10"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the clipped path imports");
+
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+        assert_eq!(geometry.path.subpaths.len(), 2);
+        let area: f32 = geometry.path.subpaths.iter().map(subpath_area).sum();
+        assert!((area.abs() - 200.0).abs() < 1.0, "{area}");
+        let (min_x, _, max_x, max_y) = overall_bounds(&geometry.path);
+        assert!((min_x - 0.0).abs() < 0.01, "{min_x}");
+        assert!((max_x - 30.0).abs() < 0.01, "{max_x}");
+        assert!((max_y - 10.0).abs() < 0.01, "{max_y}");
+    }
+
+    #[test]
+    fn a_concave_clip_keeps_its_notch() {
+        let svg = clipped_svg(
+            r##"<rect x="0" y="0" width="40" height="40" fill="#000" clip-path="url(#c)"/>"##,
+            r##"<path d="M0 0 H30 V10 H10 V30 H0 Z"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the clipped path imports");
+
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+        let area: f32 = geometry.path.subpaths.iter().map(subpath_area).sum();
+        assert!(
+            (area.abs() - 500.0).abs() < 1.0,
+            "the notch is removed: {area}"
+        );
+        let (min_x, min_y, max_x, max_y) = overall_bounds(&geometry.path);
+        assert!((min_x - 0.0).abs() < 0.01, "{min_x}");
+        assert!((min_y - 0.0).abs() < 0.01, "{min_y}");
+        assert!((max_x - 30.0).abs() < 0.01, "{max_x}");
+        assert!((max_y - 30.0).abs() < 0.01, "{max_y}");
+    }
+
+    #[test]
+    fn a_clip_contour_wound_the_other_way_cuts_a_hole() {
+        let svg = clipped_svg(
+            r##"<rect x="0" y="0" width="40" height="40" fill="#000" clip-path="url(#c)"/>"##,
+            r##"<path d="M0 0 H40 V40 H0 Z"/><path d="M10 10 V30 H30 V10 Z"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the clipped path imports");
+
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+        assert_eq!(
+            geometry.path.subpaths.len(),
+            2,
+            "the hole is its own contour"
+        );
+        let area: f32 = geometry.path.subpaths.iter().map(subpath_area).sum();
+        assert!((area.abs() - 1_200.0).abs() < 1.0, "{area}");
+    }
+
+    #[test]
+    fn a_clip_that_misses_the_artwork_drops_it() {
+        let svg = clipped_svg(
+            r##"<rect x="50" y="50" width="10" height="10" fill="#000" clip-path="url(#c)"/>"##,
+            r##"<rect x="0" y="0" width="10" height="10"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the path imports");
+
+        assert_eq!(geometry.path_count, 0);
+        assert!(geometry.path.subpaths.is_empty());
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+    }
+
+    #[test]
+    fn a_clip_with_too_much_geometry_is_reported() {
+        let mut clip = String::new();
+        for index in 0..400 {
+            let x = (index % 20) * 5;
+            let y = (index / 20) * 5;
+            clip.push_str(&format!(
+                r##"<rect x="{x}" y="{y}" width="2" height="2"/>"##
+            ));
+        }
+        let svg = clipped_svg(
+            r##"<rect x="0" y="0" width="40" height="40" fill="#000" clip-path="url(#c)"/>"##,
+            &clip,
         );
 
         let geometry = svg_cut_geometry(&svg).expect("the path still imports");
@@ -1097,7 +1177,7 @@ mod tests {
             "{:?}",
             geometry.warnings
         );
-        let (_, _, max_x, max_y) = subpath_bounds(&geometry.path.subpaths[0]);
+        let (_, _, max_x, max_y) = overall_bounds(&geometry.path);
         assert!(
             (max_x - 40.0).abs() < 0.01,
             "geometry is left alone: {max_x}"

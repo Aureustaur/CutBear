@@ -254,10 +254,10 @@ Implemented in this repository:
 - Direct SVG cutting, raster tracing, selection cuts, grid copies,
   true-shape nested copies with quarter-turn rotations, mirroring, tiling,
   registration crosses, and the operator-confirmed batch queue. An SVG clip
-  path that is a single convex shape trims the cut to the visible artwork,
-  while other clips and masks are reported rather than silently unclipped. A
-  stroke-only SVG path cuts as both edges of its visible band, not as a line
-  down the middle. Visible
+  path trims the cut to the visible artwork, with any number of contours,
+  concave shapes, and holes, while a clip that cannot be intersected and
+  masks are reported rather than silently unclipped. A stroke-only SVG path
+  cuts as both edges of its visible band, not as a line down the middle. Visible
   through-cut layers can be grouped by fill or stroke colour into one
   operator-confirmed job per colour, with a vinyl swap between jobs, while
   oversized artwork stays with its tiled sheets instead. Each colour can
