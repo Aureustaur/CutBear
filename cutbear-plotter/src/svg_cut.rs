@@ -29,7 +29,7 @@ const MAX_CLIP_POINTS: usize = 1_024;
 pub enum SvgCutFeature {
     /// Text had no usable font, so its glyphs could not be outlined.
     MissingTextFont,
-    /// Group masks are ignored.
+    /// Group masks that blend or paint with partial alpha are ignored.
     Masks,
     /// Group clip paths that cannot be intersected with the cut are ignored.
     ClipPaths,
@@ -48,7 +48,9 @@ impl SvgCutFeature {
             Self::MissingTextFont => {
                 "text was skipped because its font is not available; install the font or outline the text"
             }
-            Self::Masks => "masks are ignored; unclipped geometry is cut",
+            Self::Masks => {
+                "a mask that is not made of fully opaque shapes is ignored; unmasked geometry is cut"
+            }
             Self::ClipPaths => {
                 "a clip path that cannot be intersected with the cut is ignored; unclipped geometry is cut"
             }
@@ -80,10 +82,11 @@ pub struct SvgCutGeometry {
 /// cut at its fill, which defines the piece even when it also carries a
 /// stroke. A stroke-only path is expanded to its visible band, because a
 /// vinyl cutter follows the silhouette rather than the line down its middle.
-/// Zero-opacity groups and fill or stroke styles are skipped. Masks, filters,
-/// text, and images cannot be represented as cutter geometry; the visible
-/// geometry is still returned and each unsupported feature is reported for the
-/// operator.
+/// Zero-opacity groups and fill or stroke styles are skipped. A mask made of
+/// fully opaque shapes trims the cut like a clip path, rectangle included; a
+/// mask that blends, changes opacity, or paints with a gradient cannot be
+/// represented as cutter geometry and is reported, as are filters, text, and
+/// images. The visible geometry is still returned for the operator.
 pub fn svg_cut_geometry(raw_svg: &str) -> Result<SvgCutGeometry, String> {
     svg_cut_geometry_with_fonts(raw_svg, true)
 }
@@ -358,8 +361,11 @@ fn collect_svg_group(group: &usvg::Group, out: &mut SvgCutGeometry, clips: &[Cli
             None => note_svg_feature(out, SvgCutFeature::ClipPaths),
         }
     }
-    if group.mask().is_some() {
-        note_svg_feature(out, SvgCutFeature::Masks);
+    if let Some(mask) = group.mask() {
+        match supported_mask_regions(mask, group.abs_transform()) {
+            Some(regions) => clips.extend(regions),
+            None => note_svg_feature(out, SvgCutFeature::Masks),
+        }
     }
     if !group.filters().is_empty() {
         note_svg_feature(out, SvgCutFeature::Filters);
@@ -499,6 +505,12 @@ fn supported_clip_region(clip: &usvg::ClipPath) -> Option<ClipRegion> {
     if !collect_clip_contours(clip.root(), clip.transform(), &mut contours) {
         return None;
     }
+    region_from_contours(contours)
+}
+
+/// Wraps collected contours as a clip region, or `None` when there are none or
+/// more points than the region accepts.
+fn region_from_contours(mut contours: Vec<Vec<Point>>) -> Option<ClipRegion> {
     let points: usize = contours.iter().map(Vec::len).sum();
     if contours.is_empty() || points > MAX_CLIP_POINTS {
         return None;
@@ -512,6 +524,81 @@ fn supported_clip_region(clip: &usvg::ClipPath) -> Option<ClipRegion> {
         false
     };
     Some(ClipRegion { contours, convex })
+}
+
+/// A mask of fully opaque shapes shows exactly the geometry under those shapes,
+/// so it trims the cut like a clip path. Returns the mask's shapes and its
+/// rectangle as clip regions, or `None` when the mask needs blending the cut
+/// cannot honour.
+fn supported_mask_regions(
+    mask: &usvg::Mask,
+    element_transform: tiny_skia::Transform,
+) -> Option<Vec<ClipRegion>> {
+    if mask.mask().is_some() || !mask_is_opaque(mask.root(), mask.kind()) {
+        return None;
+    }
+    let mut contours = Vec::new();
+    if !collect_clip_contours(mask.root(), element_transform, &mut contours) {
+        return None;
+    }
+    let shapes = region_from_contours(contours)?;
+    let rect = mask.rect();
+    let corners = [
+        Point::new(rect.left(), rect.top()),
+        Point::new(rect.right(), rect.top()),
+        Point::new(rect.right(), rect.bottom()),
+        Point::new(rect.left(), rect.bottom()),
+    ]
+    .map(|corner| transformed_point(element_transform, corner));
+    let rectangle = region_from_contours(vec![corners.to_vec()])?;
+    Some(vec![shapes, rectangle])
+}
+
+/// Whether a mask paints opaquely everywhere, so what it shows can be treated
+/// as a region rather than a blend. The mask's own transform is applied by the
+/// caller, because `usvg` leaves it off the content it builds.
+fn mask_is_opaque(group: &usvg::Group, kind: usvg::MaskType) -> bool {
+    group.opacity().get() >= 1.0
+        && group.filters().is_empty()
+        && group.clip_path().is_none()
+        && group.mask().is_none()
+        && group.blend_mode() == usvg::BlendMode::Normal
+        && group.children().iter().all(|node| match node {
+            usvg::Node::Group(child) => mask_is_opaque(child, kind),
+            usvg::Node::Path(path) => mask_path_is_opaque(path, kind),
+            _ => false,
+        })
+}
+
+fn mask_path_is_opaque(path: &usvg::Path, kind: usvg::MaskType) -> bool {
+    let stroked = path
+        .stroke()
+        .is_some_and(|stroke| stroke.opacity().get() > 0.0 && stroke.width().get() > 0.0);
+    if stroked {
+        return false;
+    }
+    let Some(fill) = path.fill() else {
+        return false;
+    };
+    if fill.opacity().get() < 1.0 {
+        return false;
+    }
+    match (kind, fill.paint()) {
+        // A luminance mask shows what is white; an alpha mask shows any opaque
+        // colour and only its alpha matters.
+        (usvg::MaskType::Luminance, usvg::Paint::Color(color)) => {
+            color.red == 255 && color.green == 255 && color.blue == 255
+        }
+        (usvg::MaskType::Alpha, usvg::Paint::Color(_)) => true,
+        _ => false,
+    }
+}
+
+fn transformed_point(transform: tiny_skia::Transform, point: Point) -> Point {
+    Point::new(
+        transform.sx * point.x + transform.kx * point.y + transform.tx,
+        transform.ky * point.x + transform.sy * point.y + transform.ty,
+    )
 }
 
 fn signed_area(points: &[Point]) -> f32 {
@@ -1530,6 +1617,143 @@ mod tests {
         assert!((max_x - 20.0).abs() < 0.01, "{max_x}");
         assert!((min_y + 1.0).abs() < 0.01, "{min_y}");
         assert!((max_y - 1.0).abs() < 0.01, "{max_y}");
+    }
+
+    fn masked_svg(mask: &str, element: &str) -> String {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs>{mask}</defs>{element}</svg>"##
+        )
+    }
+
+    #[test]
+    fn a_mask_of_opaque_white_shapes_trims_the_cut() {
+        let svg = masked_svg(
+            r##"<mask id="m"><rect x="10" y="10" width="20" height="20" fill="#fff"/></mask>"##,
+            r##"<rect x="0" y="0" width="40" height="40" fill="#000" mask="url(#m)"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the masked path imports");
+
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+        let (min_x, min_y, max_x, max_y) = overall_bounds(&geometry.path);
+        assert!((min_x - 10.0).abs() < 0.01, "{min_x}");
+        assert!((min_y - 10.0).abs() < 0.01, "{min_y}");
+        assert!((max_x - 30.0).abs() < 0.01, "{max_x}");
+        assert!((max_y - 30.0).abs() < 0.01, "{max_y}");
+    }
+
+    #[test]
+    fn a_mask_rectangle_limits_the_cut() {
+        // `maskUnits` defaults to the object bounding box, so half the 40 x 40
+        // element is 20 x 20 at its origin, however far the mask shapes reach.
+        let svg = masked_svg(
+            r##"<mask id="m" x="0" y="0" width="0.5" height="0.5"><rect x="0" y="0" width="40" height="40" fill="#fff"/></mask>"##,
+            r##"<rect x="0" y="0" width="40" height="40" fill="#000" mask="url(#m)"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the masked path imports");
+
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+        let (min_x, min_y, max_x, max_y) = overall_bounds(&geometry.path);
+        assert!((min_x - 0.0).abs() < 0.01, "{min_x}");
+        assert!((min_y - 0.0).abs() < 0.01, "{min_y}");
+        assert!((max_x - 20.0).abs() < 0.01, "{max_x}");
+        assert!((max_y - 20.0).abs() < 0.01, "{max_y}");
+    }
+
+    #[test]
+    fn a_mask_follows_the_masked_element_transform() {
+        let svg = masked_svg(
+            r##"<mask id="m"><rect x="0" y="0" width="20" height="20" fill="#fff"/></mask>"##,
+            r##"<g transform="translate(10 20)" mask="url(#m)"><rect x="0" y="0" width="40" height="40" fill="#000"/></g>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the masked path imports");
+
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+        let (min_x, min_y, max_x, max_y) = overall_bounds(&geometry.path);
+        assert!((min_x - 10.0).abs() < 0.01, "{min_x}");
+        assert!((min_y - 20.0).abs() < 0.01, "{min_y}");
+        assert!((max_x - 30.0).abs() < 0.01, "{max_x}");
+        assert!((max_y - 40.0).abs() < 0.01, "{max_y}");
+    }
+
+    #[test]
+    fn an_alpha_mask_keeps_any_opaque_colour() {
+        let svg = masked_svg(
+            r##"<mask id="m" mask-type="alpha"><rect x="10" y="10" width="20" height="20" fill="#202020"/></mask>"##,
+            r##"<rect x="0" y="0" width="40" height="40" fill="#000" mask="url(#m)"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the masked path imports");
+
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+        let (min_x, _, max_x, _) = overall_bounds(&geometry.path);
+        assert!((min_x - 10.0).abs() < 0.01, "{min_x}");
+        assert!((max_x - 30.0).abs() < 0.01, "{max_x}");
+    }
+
+    #[test]
+    fn a_luminance_mask_of_a_dark_shape_is_reported() {
+        let svg = masked_svg(
+            r##"<mask id="m"><rect x="10" y="10" width="20" height="20" fill="#202020"/></mask>"##,
+            r##"<rect x="0" y="0" width="40" height="40" fill="#000" mask="url(#m)"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the path still imports");
+
+        assert!(
+            geometry.warnings.contains(&SvgCutFeature::Masks),
+            "{:?}",
+            geometry.warnings
+        );
+        let (_, _, max_x, _) = overall_bounds(&geometry.path);
+        assert!(
+            (max_x - 40.0).abs() < 0.01,
+            "geometry is left alone: {max_x}"
+        );
+    }
+
+    #[test]
+    fn a_mask_with_partial_alpha_is_reported() {
+        let svg = masked_svg(
+            r##"<mask id="m"><rect x="10" y="10" width="20" height="20" fill="#fff" fill-opacity="0.5"/></mask>"##,
+            r##"<rect x="0" y="0" width="40" height="40" fill="#000" mask="url(#m)"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the path still imports");
+
+        assert!(
+            geometry.warnings.contains(&SvgCutFeature::Masks),
+            "{:?}",
+            geometry.warnings
+        );
+        let (_, _, max_x, _) = overall_bounds(&geometry.path);
+        assert!(
+            (max_x - 40.0).abs() < 0.01,
+            "geometry is left alone: {max_x}"
+        );
+    }
+
+    #[test]
+    fn a_mask_painted_with_a_gradient_is_reported() {
+        let svg = masked_svg(
+            r##"<linearGradient id="g"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#000"/></linearGradient><mask id="m"><rect x="10" y="10" width="20" height="20" fill="url(#g)"/></mask>"##,
+            r##"<rect x="0" y="0" width="40" height="40" fill="#000" mask="url(#m)"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the path still imports");
+
+        assert!(
+            geometry.warnings.contains(&SvgCutFeature::Masks),
+            "{:?}",
+            geometry.warnings
+        );
+        let (_, _, max_x, _) = overall_bounds(&geometry.path);
+        assert!(
+            (max_x - 40.0).abs() < 0.01,
+            "geometry is left alone: {max_x}"
+        );
     }
 
     #[test]

@@ -255,8 +255,10 @@ Implemented in this repository:
   true-shape nested copies with quarter-turn rotations, mirroring, tiling,
   registration crosses, and the operator-confirmed batch queue. An SVG clip
   path trims the cut to the visible artwork, with any number of contours,
-  concave shapes, holes, and even-odd clip rules, while a clip that cannot be
-  intersected and masks are reported rather than silently unclipped. A stroke-only SVG path
+  concave shapes, holes, and even-odd clip rules, and a mask of fully opaque
+  shapes trims it the same way, mask rectangle included; a clip that cannot be
+  intersected and a mask that blends or paints with partial alpha are reported
+  rather than silently unclipped. A stroke-only SVG path
   cuts as both edges of its visible band, not as a line down the middle. Visible
   through-cut layers can be grouped by fill or stroke colour into one
   operator-confirmed job per colour, with a vinyl swap between jobs, while

@@ -122,6 +122,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   what was skipped. A `<symbol>` instance no longer reports a clip it already
   honours. `<use>`, `<style>` rules, pattern, and gradient fills already
   resolved through the parser and now have tests.
+- SVG masks. A mask made of fully opaque shapes — the white-on-transparent
+  mask most exports use to hide part of a design — now trims the cut the way a
+  clip path does, and the mask rectangle is applied with it, so a mask that
+  covers only part of the artwork cuts only that part. A luminance mask keeps
+  its white shapes and an alpha mask keeps any opaque colour. A mask that
+  blends, changes opacity, paints with a gradient or pattern, carries a
+  stroke, or is itself masked is reported and cut unmasked, and that warning
+  now says so.
 - SVG stroke outlines. A stroke-only path is now cut as the band the artwork
   shows: the stroke is expanded to its own width, caps, joins, and dashes, so
   a thick stroke cuts along both of its edges instead of a single line down
