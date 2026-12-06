@@ -291,6 +291,19 @@ impl CutSheet {
     }
 }
 
+/// Why a repeated copy grid needed more than one sheet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CopyPaging {
+    /// Copies placed across one sheet.
+    pub copies_across: u32,
+    /// Width the copies need on the media, origin included, in millimetres.
+    pub needed_width_mm: f32,
+    /// Width the cutter can cut on one sheet, in millimetres.
+    pub available_width_mm: f32,
+    /// Largest weed margin that would fit every copy on one sheet, if any.
+    pub margin_to_fit_mm: Option<f32>,
+}
+
 /// A full artwork split into overlapping, numbered media sheets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TiledCutPlan {
@@ -312,6 +325,8 @@ pub struct TiledCutPlan {
     pub preview_polylines: Vec<Polyline>,
     /// Imported SVG features that direct cutting could not apply.
     pub warnings: Vec<String>,
+    /// Why a repeated copy grid paged instead of fitting one sheet.
+    pub paging: Option<CopyPaging>,
 }
 
 impl CutPlan {
@@ -953,6 +968,7 @@ pub fn tile_cut_plan(
         sheets,
         preview_polylines,
         warnings: Vec::new(),
+        paging: None,
     })
 }
 

@@ -18,8 +18,8 @@ use cutbear_core::{
     discover_usb_serial_ports, inspect, material, polyline_length,
 };
 use cutbear_plotter::{
-    CutFlow, CutLayerInfo, CutLayout, CutPlan, CutSheet, JobEvent, JobHandle, JobProgress,
-    LayerRole, RasterTraceMode, RasterTraceSettings, TiledCutPlan, available_ports,
+    CopyPaging, CutFlow, CutLayerInfo, CutLayout, CutPlan, CutSheet, JobEvent, JobHandle,
+    JobProgress, LayerRole, RasterTraceMode, RasterTraceSettings, TiledCutPlan, available_ports,
     build_color_cut_plan, build_cut_flow, build_cut_plan, build_raster_cut_plan,
     build_selection_cut_plan, color_groups, cut_layers, tile_cut_plan,
 };
@@ -2610,6 +2610,24 @@ impl CutBearState {
         }
         let columns = across.div_ceil(across_per_sheet);
         let rows = along.div_ceil(along_per_sheet);
+        let paging = (across_per_sheet < across).then(|| {
+            let needed_width_mm = origin_x_mm + full.width_mm;
+            let lost_mm = full.width_mm
+                - (across - 1) as f32 * gap_mm
+                - across as f32 * (self.production.weed_margin_mm * 2.0);
+            let margin_to_fit_mm =
+                ((media_width_mm - origin_x_mm - lost_mm - (across - 1) as f32 * gap_mm)
+                    / (2.0 * across as f32))
+                    .max(0.0);
+            CopyPaging {
+                copies_across: across,
+                needed_width_mm,
+                available_width_mm: media_width_mm,
+                margin_to_fit_mm: (margin_to_fit_mm > 1.0e-4
+                    && margin_to_fit_mm + 1.0e-4 < self.production.weed_margin_mm)
+                    .then_some(margin_to_fit_mm),
+            }
+        });
         let copy_index = |value: f32, pitch: f32, count: u32| -> u32 {
             if count <= 1 {
                 0
@@ -2674,7 +2692,30 @@ impl CutBearState {
             sheets,
             preview_polylines: full.preview_polylines.clone(),
             warnings: full.warnings.clone(),
+            paging,
         })
+    }
+
+    /// Explains why a repeated copy grid needed another sheet, in the job's
+    /// units: the width it needs, the cutter's width, and the weed margin that
+    /// would bring it back onto one sheet.
+    pub fn paging_note(&self) -> Option<String> {
+        let paging = self.tiling.as_ref()?.paging?;
+        let units = self.units;
+        let mut note = format!(
+            "{} copies need {} across; this cutter cuts {}. ",
+            paging.copies_across,
+            units.format_length(paging.needed_width_mm),
+            units.format_length(paging.available_width_mm)
+        );
+        match paging.margin_to_fit_mm {
+            Some(margin) => note.push_str(&format!(
+                "A weed margin of {} or less fits them on one sheet.",
+                units.format_length(margin)
+            )),
+            None => note.push_str("Even a zero weed margin does not fit them on one sheet."),
+        }
+        Some(note)
     }
 
     /// Total cutting distance of the selected job, in millimetres.
@@ -6445,6 +6486,13 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
                 selected = (selected + 1).min(sheet_count - 1);
             }
         });
+        if let Some(note) = state.paging_note() {
+            ui.label(
+                RichText::new(note)
+                    .small()
+                    .color(Color32::from_rgb(225, 160, 80)),
+            );
+        }
     }
     if selected != state.sheet_index {
         state.reset_simulation();
@@ -7430,6 +7478,7 @@ mod tests {
                 artwork_width_mm: 18.0,
                 artwork_height_mm: 10.0,
                 layer_count: 1,
+                paging: None,
                 sheets: vec![
                     CutSheet {
                         index: 1,
@@ -8321,15 +8370,15 @@ mod tests {
         state.layout.origin_y_mm = 1.0;
         state.production.weed_box = true;
         state.production.weed_margin_mm = 2.0;
-        // Five copies plus their gaps per sheet, so the sixth has to page.
+        // Six copies at a 2 mm weed margin need origin + 6 * art + 34 mm; this
+        // sheet is 12 mm narrower, so the sixth copy has to page.
         let (art_width_mm, art_height_mm) = document_size_mm(&doc);
-        let pitch_mm = art_width_mm + 2.0 * 2.0 + 2.0;
-        state.layout.media_width_mm = 5.0 * pitch_mm;
+        state.layout.media_width_mm = 6.0 * art_width_mm + 22.0;
         state.layout.media_height_mm = art_height_mm + 2.0 * 2.0 + 2.0;
 
         state.refresh_preview(&doc);
 
-        let tiled = state.tiling.expect("the copy grid should page");
+        let tiled = state.tiling.as_ref().expect("the copy grid should page");
         assert_eq!(tiled.sheets.len(), 2);
         assert_eq!(tiled.overlap_mm, 0.0, "pages do not share a band");
         // Two closed paths per copy: the artwork outline and its weed box.
@@ -8339,6 +8388,14 @@ mod tests {
             .map(|sheet| sheet.job.polylines.iter().filter(|p| p.closed).count())
             .collect();
         assert_eq!(closed, vec![10, 2], "five whole copies, then the sixth");
+        let paging = tiled.paging.expect("paging should explain itself");
+        assert_eq!(paging.copies_across, 6);
+        assert!((paging.needed_width_mm - (6.0 * art_width_mm + 35.0)).abs() < 0.01);
+        assert!((paging.available_width_mm - state.layout.media_width_mm).abs() < 0.01);
+        let margin = paging.margin_to_fit_mm.expect("a margin suggestion");
+        assert!((margin - 11.0 / 12.0).abs() < 0.01, "margin {margin}");
+        let note = state.paging_note().expect("a note");
+        assert!(note.contains("6 copies"), "{note}");
         for sheet in &tiled.sheets {
             for polyline in &sheet.job.polylines {
                 for point in &polyline.points {
