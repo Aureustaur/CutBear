@@ -161,7 +161,7 @@ compare_url="https://github.com/${repo}/compare/${compare_base}...${tag}"
   else
     printf -- '- Release packaging completed for the assets below.\n\n'
   fi
-  if [ "$version" = "0.1.4" ] || [ "$version" = "0.1.5" ] || [ "$version" = "0.1.6" ] || [ "$version" = "0.1.7" ]; then
+  if [ "$version" = "0.1.4" ] || [ "$version" = "0.1.5" ] || [ "$version" = "0.1.6" ] || [ "$version" = "1.0.0" ]; then
     printf '## Release process\n\n'
     printf 'This release is published by the tag-triggered Release workflow. v0.1.3 was uploaded manually because its existing protected tag had to be retargeted after the CI fix; release tags remain protected for normal releases.\n\n'
   fi

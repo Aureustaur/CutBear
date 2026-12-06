@@ -6,8 +6,12 @@
   **Completely local sign-vinyl cutting in Rust. No account, no AI, no nonsense.**
 </div>
 
-CutBear is version 0.1.7 and lives in its own repository at
+CutBear is version 1.0.0 and lives in its own repository at
 [github.com/morganlowe/CutBear](https://github.com/morganlowe/CutBear).
+
+CutBear 1.0.0 is the first stable release: the local-only cutting workflow,
+the Layout & cut screen, saved layouts and the colour queue are now the 1.0
+baseline.
 
 CutBear is the completely local sign-vinyl cutting companion to
 [ImageBear](https://github.com/morganlowe/ImageBear) (formerly PhotoBear), for signs, decals,
@@ -67,7 +71,7 @@ Download the latest CutBear build from the
 
 | Platform | Asset | Run |
 | :--- | :--- | :--- |
-| Linux x86_64 | `cutbear_0.1.7_amd64.deb` | `sudo apt install ./cutbear_0.1.7_amd64.deb` |
+| Linux x86_64 | `cutbear_1.0.0_amd64.deb` | `sudo apt install ./cutbear_1.0.0_amd64.deb` |
 | Linux x86_64 | `cutbear-linux-x86_64.tar.gz` | Extract, then run `./cutbear/cutbear` |
 | Windows x86_64 | `cutbear-windows-x86_64-setup.exe` | Run the installer |
 | Windows x86_64 | `cutbear-windows-x86_64.zip` | Extract, then run `cutbear.exe` |

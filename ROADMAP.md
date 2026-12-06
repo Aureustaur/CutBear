@@ -1,6 +1,6 @@
 # CutBear Roadmap
 
-Last updated: 2026-12-06 (0.1.7)
+Last updated: 2026-12-06 (1.0.0)
 
 This document covers CutBear and the cutter-facing plotter surface. It is a
 planning document, not a release commitment. "Shipped" means the feature is in
@@ -16,7 +16,11 @@ verified on a physical cutter.
 - **Candidate:** recently discussed, not yet ranked.
 - **Later:** useful after the foundations above.
 
-## Shipped in 0.1.7
+## Shipped in 1.0.0
+
+CutBear 1.0.0 is the first stable release. It covers the whole local-only
+cutting workflow, the Layout & cut screen, saved layouts and the colour queue.
+
 
 - The app has separate **Design** and **Layout & cut** screens. The sheet draws
   the vinyl, pin strips, cut-area border and every repeated copy at true size,
@@ -190,7 +194,7 @@ verified on a physical cutter.
 - Reproducible Linux packages, post-publish asset verification, release-note
   platform detection, and Windows/macOS workspace checks in CI.
 
-## Remaining After 0.1.7
+## Remaining After 1.0.0
 
 - Physical cutter acceptance on CM-24/GP-GL/DMPL hardware, including force,
   speed, multi-pass, score/through, and stop-on-disconnect behavior. This is
@@ -211,7 +215,7 @@ verified on a physical cutter.
 - Multi-instance autosave locking and Windows/macOS recovery testing.
 - Keyboard-first and accessibility checks for send, pause, cancel, and preview.
 
-## Ranked Post-0.1.5 Backlog
+## Ranked Post-1.0.0 Backlog
 
 This is a product-priority view, not a new release commitment. Ranks are by
 user risk and value, not effort. **Existing** means the item is already tracked

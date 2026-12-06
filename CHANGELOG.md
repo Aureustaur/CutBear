@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.7] - 2026-12-06
+## [1.0.0] - 2026-12-06
+
+CutBear 1.0.0 is the first stable release: the local-only cutter workflow, the
+Layout & cut screen, saved layouts and the colour queue are now the 1.0
+baseline. The changes since 0.1.6 are below.
 
 ### Added
 
@@ -830,7 +834,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CutBear now consumes PhotoBear's `editor-core` document engine at the tagged `v1.1.0` release instead of sharing a workspace with the PhotoBear application.
 - CutBear releases no longer depend on PhotoBear's release workflow or archive names.
 
-[0.1.7]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.7
+[1.0.0]: https://github.com/morganlowe/CutBear/releases/tag/v1.0.0
 [0.1.6]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.6
 [0.1.5]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.5
 [0.1.4]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.4
