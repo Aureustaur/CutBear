@@ -2587,14 +2587,16 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
         Color32::from_rgb(232, 231, 226),
     );
 
-    let strip = if margin > 0.0 {
-        sheet_rect.width() * (margin / full_width)
-    } else {
-        0.0
-    };
-    let cut_rect = egui::Rect::from_min_max(
+    let strip = sheet_rect.width() * (margin / full_width);
+    // The cut area is the job's own media width, which can be narrower than the
+    // loaded stock. Projecting millimetres across the whole stock would stretch
+    // the job, so the cut area keeps its share of the sheet and the spare vinyl
+    // stays visible beside it.
+    let cut_fraction = cut_area_fraction(cut_width, full_width);
+    let spare = (sheet_rect.width() - 2.0 * strip - sheet_rect.width() * cut_fraction).max(0.0);
+    let cut_rect = egui::Rect::from_min_size(
         pos2(sheet_rect.left() + strip, sheet_rect.top()),
-        pos2(sheet_rect.right() - strip, sheet_rect.bottom()),
+        vec2(sheet_rect.width() * cut_fraction, sheet_rect.height()),
     );
     if strip > 0.0 {
         for strip_rect in [
@@ -2628,11 +2630,35 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
             Color32::from_rgb(96, 94, 88),
         );
     }
+    if spare > 1.0 {
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                pos2(cut_rect.right(), sheet_rect.top()),
+                pos2(cut_rect.right() + spare, sheet_rect.bottom()),
+            ),
+            CornerRadius::ZERO,
+            Color32::from_rgb(222, 220, 214),
+        );
+        painter.text(
+            pos2(cut_rect.right() + spare * 0.5, sheet_rect.top() + 8.0),
+            Align2::CENTER_TOP,
+            "spare",
+            FontId::proportional(10.0),
+            Color32::from_rgb(120, 118, 112),
+        );
+    }
     painter.rect_stroke(
         cut_rect,
         CornerRadius::ZERO,
         Stroke::new(1.0, look::accent(ui)),
         egui::StrokeKind::Inside,
+    );
+    painter.text(
+        pos2(cut_rect.center().x, sheet_rect.bottom() - 6.0),
+        Align2::CENTER_BOTTOM,
+        format!("cut area {}", layout_dimension(units, cut_width)),
+        FontId::proportional(10.0),
+        look::muted(ui),
     );
 
     let project = |x: f32, y: f32| {
@@ -2673,6 +2699,15 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
 /// One measurement in the chosen units, e.g. `14.00 in`.
 fn layout_dimension(units: CutUnits, mm: f32) -> String {
     format!("{:.2} {}", units.from_mm(mm), units.suffix())
+}
+
+/// The cut area's share of the full vinyl width. A narrow cut area on a wide
+/// roll must not be stretched across the stock.
+fn cut_area_fraction(media_width_mm: f32, full_width_mm: f32) -> f32 {
+    if !full_width_mm.is_finite() || full_width_mm <= 0.0 {
+        return 1.0;
+    }
+    (media_width_mm / full_width_mm).clamp(0.0, 1.0)
 }
 
 /// Draws the document heading and a large vinyl preview of the selected cut.
@@ -4488,6 +4523,20 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.01
+    }
+
+    #[test]
+    fn the_cut_area_keeps_its_share_of_a_wider_vinyl() {
+        // A 17 in cut area on a 24 in roll must occupy 17/24 of the sheet, never
+        // the whole roll.
+        let fraction = cut_area_fraction(434.0, 609.6);
+        assert!((fraction - 0.7119).abs() < 0.001, "{fraction}");
+
+        // Pin-feed stock: the usable middle is the cut area.
+        let fraction = cut_area_fraction(355.6, 381.0);
+        assert!((fraction - 0.9333).abs() < 0.001, "{fraction}");
+
+        assert_eq!(cut_area_fraction(100.0, 0.0), 1.0);
     }
 
     #[test]

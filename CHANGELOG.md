@@ -467,6 +467,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Layout & cut stretched any job on wider stock.** The sheet drew the cut area
+  across the full vinyl width while the job's millimetres were projected across
+  its own narrower cut width, so a 17 in cut area on a 24 in roll was drawn 1.4x
+  too wide. The cut area now keeps its real share of the stock, the spare vinyl is
+  shown beside it, and its width is labelled.
 - The chosen units were reset to millimetres when a new project reset the cutter
   panel, so an inch setting looked like it had not been saved. A document reset now
   keeps the units, and a regression test covers it.
