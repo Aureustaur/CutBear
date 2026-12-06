@@ -5428,11 +5428,63 @@ pub fn paging_note_widget(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBea
 
 /// Grows or shrinks the cut area to hold every copy, its gap, and the origin
 /// margins, so adding a copy widens the sheet instead of pushing it into tiles.
+///
+/// The size comes from the cut geometry's real bounds, not the document canvas:
+/// an imported drawing often has transparent padding, and sizing from the
+/// canvas left a strip of empty cut area beside every copy.
 pub fn fit_cut_area_to_job(doc: &CanvasDoc, state: &mut CutBearState) {
-    let (native_width_mm, native_height_mm) = document_size_mm(doc);
-    fit_cut_area_to_native(state, native_width_mm, native_height_mm);
+    if !state.fit_cut_area_to_job {
+        return;
+    }
+    let (cell_width_mm, cell_height_mm) =
+        artwork_cell_size_mm(state, doc).unwrap_or_else(|| canvas_cell_size_mm(state, doc));
+    fit_cut_area_to_cell(state, cell_width_mm, cell_height_mm);
 }
 
+/// One copy's cut bounds, weed margin included, measured by building the job at
+/// the current scale and rotation. `None` when nothing would cut.
+fn artwork_cell_size_mm(state: &CutBearState, doc: &CanvasDoc) -> Option<(f32, f32)> {
+    let mut probe = state.build_layout();
+    probe.copies_x = 1;
+    probe.copies_y = 1;
+    probe.origin_x_mm = 0.0;
+    probe.origin_y_mm = 0.0;
+    probe.media_width_mm = 1_000_000.0;
+    probe.media_height_mm = 1_000_000.0;
+    let plan = state.build_for_layout(doc, probe).ok()?;
+    (plan.width_mm > 0.0 && plan.height_mm > 0.0).then_some((plan.width_mm, plan.height_mm))
+}
+
+/// The weed margin only widens a copy when a weeding aid is in the cut.
+fn weed_margin_mm(state: &CutBearState) -> f32 {
+    if state.production.weed_box
+        || state.production.weed_split_horizontal
+        || state.production.weed_split_vertical
+        || state.production.weed_sections
+    {
+        state.production.weed_margin_mm.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Fallback for a document with no buildable cut: the canvas size plus margin.
+fn canvas_cell_size_mm(state: &CutBearState, doc: &CanvasDoc) -> (f32, f32) {
+    let (native_width_mm, native_height_mm) = document_size_mm(doc);
+    let (art_width_mm, art_height_mm) = rotated_artwork_size(
+        state,
+        native_width_mm * state.layout.scale_x(),
+        native_height_mm * state.layout.scale_y(),
+    );
+    let margin_mm = weed_margin_mm(state);
+    (
+        art_width_mm + 2.0 * margin_mm,
+        art_height_mm + 2.0 * margin_mm,
+    )
+}
+
+/// Canvas-sized fit used while the artwork's own size is being typed; the
+/// caller refits from the built cut once the document can be measured.
 fn fit_cut_area_to_native(state: &mut CutBearState, native_width_mm: f32, native_height_mm: f32) {
     if !state.fit_cut_area_to_job {
         return;
@@ -5442,20 +5494,18 @@ fn fit_cut_area_to_native(state: &mut CutBearState, native_width_mm: f32, native
         native_width_mm * state.layout.scale_x(),
         native_height_mm * state.layout.scale_y(),
     );
+    let margin_mm = weed_margin_mm(state);
+    fit_cut_area_to_cell(
+        state,
+        art_width_mm + 2.0 * margin_mm,
+        art_height_mm + 2.0 * margin_mm,
+    );
+}
+
+fn fit_cut_area_to_cell(state: &mut CutBearState, cell_width_mm: f32, cell_height_mm: f32) {
     let copies_x = state.layout.copies_x.max(1) as f32;
     let copies_y = state.layout.copies_y.max(1) as f32;
     let gap_mm = state.layout.gap_mm;
-    let weeding_margin_mm = if state.production.weed_box
-        || state.production.weed_split_horizontal
-        || state.production.weed_split_vertical
-        || state.production.weed_sections
-    {
-        state.production.weed_margin_mm
-    } else {
-        0.0
-    };
-    let cell_width_mm = art_width_mm + 2.0 * weeding_margin_mm;
-    let cell_height_mm = art_height_mm + 2.0 * weeding_margin_mm;
     let across_mm =
         copies_x * cell_width_mm + (copies_x - 1.0) * gap_mm + 2.0 * state.layout.origin_x_mm;
     let along_mm =
@@ -6507,7 +6557,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
         );
     }
     if changed && state.fit_cut_area_to_job {
-        fit_cut_area_to_native(state, native_width_mm, native_height_mm);
+        fit_cut_area_to_job(doc, state);
     }
     changed
 }
@@ -8584,6 +8634,48 @@ mod tests {
         );
         assert!(state.preview.is_some());
         assert!(state.copy_paging().is_none());
+    }
+
+    #[test]
+    fn the_cut_area_follows_the_ink_bounds_not_the_canvas() {
+        let mut doc = CanvasDoc::new_blank("Ink bounds", 96, 48, None);
+        doc.dpi = 96.0;
+        doc.add_vector_layer(
+            "Outline",
+            VectorContent::Path {
+                // Three quarters of the 4 x 2 in canvas is ink.
+                path: VectorPath::rectangle(0.0, 0.0, 72.0, 36.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState {
+            fit_cut_area_to_job: true,
+            ..CutBearState::default()
+        };
+        state.layout.copies_x = 2;
+        state.layout.copies_y = 1;
+        state.layout.gap_mm = 2.0;
+        state.layout.origin_x_mm = 1.0;
+        state.layout.origin_y_mm = 1.0;
+        state.production.weed_box = false;
+        state.production.weed_sections = false;
+
+        fit_cut_area_to_job(&doc, &mut state);
+
+        let ink_width_mm = 72.0 * 25.4 / 96.0;
+        let ink_height_mm = 36.0 * 25.4 / 96.0;
+        assert!(
+            (state.layout.media_width_mm - (2.0 * ink_width_mm + 2.0 + 2.0)).abs() < 0.01,
+            "width {}",
+            state.layout.media_width_mm
+        );
+        assert!(
+            (state.layout.media_height_mm - (ink_height_mm + 2.0)).abs() < 0.01,
+            "height {}",
+            state.layout.media_height_mm
+        );
     }
 
     #[test]

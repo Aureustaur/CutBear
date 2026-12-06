@@ -518,6 +518,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The cut area left a blank strip beside the copies.** It was sized from the
+  document canvas, so an imported drawing with transparent padding produced a
+  22.12 in cut area around 19.4 in of copies. The fit now measures one copy's
+  built cut bounds (ink plus any weed margin) and lays the copies out from that,
+  so the cut area hugs the artwork while every copy still fits.
 - **The Vinyl Layout preview showed only the first row of a busy sheet.** Its
   drawing stopped after 6,000 points, which a 25-copy design reached partway
   through. It now samples each path down to a few dozen points, so every copy is
