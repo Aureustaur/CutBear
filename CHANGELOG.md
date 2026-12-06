@@ -112,6 +112,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exactly what was skipped. A `<symbol>` instance no longer reports a clip it
   already honours. `<use>`, `<style>` rules, pattern, and gradient fills
   already resolved through the parser and now have tests.
+- SVG stroke outlines. A stroke-only path is now cut as the band the artwork
+  shows: the stroke is expanded to its own width, caps, joins, and dashes, so
+  a thick stroke cuts along both of its edges instead of a single line down
+  the middle, and the result is a closed contour rather than an open one. A
+  filled path is still cut at its fill, because the fill defines the piece
+  even when it also carries a stroke. A stroke that cannot be expanded falls
+  back to its centre line and reports that it did.
 
 ### Changed
 

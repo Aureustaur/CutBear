@@ -1,12 +1,13 @@
 //! Cutter-specific direct-cut extraction from imported SVG artwork.
 //!
 //! Element and group transforms are baked into every point. Filled paths are
-//! closed to match how the fill is drawn, while stroke-only paths stay open.
-//! Text is outlined through the installed fonts, and zero-opacity groups and
-//! fills are skipped. A clip path that is a single convex shape trims the
-//! geometry under it, so the cut follows the visible artwork; anything more
-//! involved is reported instead of guessed at. Missing fonts and unsupported
-//! features are reported once each.
+//! cut at their fill, while a stroke-only path is expanded into the band the
+//! artwork actually shows, so both edges of the stroke are cut rather than a
+//! single line down its middle. Text is outlined through the installed fonts,
+//! and zero-opacity groups and fills are skipped. A clip path that is a single
+//! convex shape trims the geometry under it, so the cut follows the visible
+//! artwork; anything more involved is reported instead of guessed at. Missing
+//! fonts and unsupported features are reported once each.
 
 use editor_core::{Affine2D, AnchorPoint, VectorPath, VectorSubpath};
 use resvg::{tiny_skia, usvg};
@@ -26,8 +27,10 @@ pub enum SvgCutFeature {
     MissingTextFont,
     /// Group masks are ignored.
     Masks,
-    /// Group clip paths are ignored.
+    /// Group clip paths that are not a single convex shape are ignored.
     ClipPaths,
+    /// A stroke could not be expanded, so its centre line is cut.
+    Stroke,
     /// Embedded images have no cutter geometry.
     Images,
     /// Filter effects are ignored.
@@ -45,6 +48,7 @@ impl SvgCutFeature {
             Self::ClipPaths => {
                 "a clip path that is not a single convex shape is ignored; unclipped geometry is cut"
             }
+            Self::Stroke => "a stroke could not be outlined; its centre line is cut instead",
             Self::Images => "embedded images are not cut",
             Self::Filters => "filters are ignored",
         }
@@ -56,6 +60,8 @@ impl SvgCutFeature {
 pub struct SvgCutGeometry {
     /// Visible path contours in SVG user units with transforms baked in.
     /// Subpath order and direction are preserved, so filled holes stay holes.
+    /// Filled paths keep their curves; a stroke-only path becomes its expanded
+    /// outline, which is straight segments.
     pub path: VectorPath,
     /// Number of SVG path elements that contributed geometry.
     pub path_count: usize,
@@ -65,12 +71,14 @@ pub struct SvgCutGeometry {
 
 /// Extracts direct-cut Bezier geometry from an imported SVG document.
 ///
-/// Element and group transforms are baked into every point. Filled paths have
-/// their open subpaths closed to match how the fill is drawn, while
-/// stroke-only paths stay open. Zero-opacity groups and fill or stroke styles
-/// are skipped. Masks, clips, filters, text, and images cannot be represented
-/// as cutter geometry; the visible path geometry is still returned and each
-/// unsupported feature is reported for the operator.
+/// Element and group transforms are baked into every point. A filled path is
+/// cut at its fill, which defines the piece even when it also carries a
+/// stroke. A stroke-only path is expanded to its visible band, because a
+/// vinyl cutter follows the silhouette rather than the line down its middle.
+/// Zero-opacity groups and fill or stroke styles are skipped. Masks, filters,
+/// text, and images cannot be represented as cutter geometry; the visible
+/// geometry is still returned and each unsupported feature is reported for the
+/// operator.
 pub fn svg_cut_geometry(raw_svg: &str) -> Result<SvgCutGeometry, String> {
     svg_cut_geometry_with_fonts(raw_svg, true)
 }
@@ -356,14 +364,25 @@ fn collect_svg_group(group: &usvg::Group, out: &mut SvgCutGeometry, clips: &[Cli
             usvg::Node::Group(child) => collect_svg_group(child, out, &clips),
             usvg::Node::Path(path) => {
                 let fill_visible = path.fill().is_some_and(|fill| fill.opacity().get() > 0.0);
-                let stroke_visible = path
+                let stroke = path
                     .stroke()
-                    .is_some_and(|stroke| stroke.opacity().get() > 0.0);
-                if !path.is_visible() || (!fill_visible && !stroke_visible) {
+                    .filter(|stroke| stroke.opacity().get() > 0.0 && stroke.width().get() > 0.0);
+                if !path.is_visible() || (!fill_visible && stroke.is_none()) {
                     continue;
                 }
-                let mut extracted =
-                    svg_path_to_vector_path(path.data(), path.abs_transform(), fill_visible);
+                let mut extracted = if fill_visible {
+                    // A filled path is cut at its fill; a stroke on the same
+                    // path only thickens the drawn edge, it is not the piece.
+                    svg_path_to_vector_path(path.data(), path.abs_transform(), true)
+                } else {
+                    let Some(stroke) = stroke else {
+                        continue;
+                    };
+                    stroke_outline(path, stroke).unwrap_or_else(|| {
+                        note_svg_feature(out, SvgCutFeature::Stroke);
+                        svg_path_to_vector_path(path.data(), path.abs_transform(), false)
+                    })
+                };
                 if !clips.is_empty() {
                     extracted = clip_vector_path(&extracted, &clips);
                 }
@@ -390,6 +409,26 @@ fn collect_svg_group(group: &usvg::Group, out: &mut SvgCutGeometry, clips: &[Cli
 #[derive(Clone, Debug, PartialEq)]
 struct ClipRegion {
     points: Vec<Point>,
+}
+
+/// Expands a stroke into the band the artwork shows, so both of its edges are
+/// cut. The width, caps, joins, and dashes are the file's own, and the element
+/// transform is applied afterwards, the way the stroke is drawn.
+fn stroke_outline(path: &usvg::Path, stroke: &usvg::Stroke) -> Option<VectorPath> {
+    let mut tiny_stroke = stroke.to_tiny_skia();
+    // The stroker used here does not dash on its own, so the dashes are cut
+    // into the path first and the stroke is expanded afterwards.
+    let dashes = stroke
+        .dasharray()
+        .and_then(|array| tiny_skia::StrokeDash::new(array.to_vec(), stroke.dashoffset()));
+    tiny_stroke.dash = None;
+    let data = match dashes {
+        Some(dash) => path.data().dash(&dash, 1.0)?,
+        None => path.data().clone(),
+    };
+    let outline = tiny_skia::PathStroker::new().stroke(&data, &tiny_stroke, 1.0)?;
+    let vector = svg_path_to_vector_path(&outline, path.abs_transform(), true);
+    (!vector.subpaths.is_empty()).then_some(vector)
 }
 
 /// The clip as one convex region, or `None` when it needs more than the cut
@@ -978,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn an_open_stroke_is_cut_only_inside_its_clip() {
+    fn a_stroke_on_an_open_path_is_clipped() {
         let svg = clipped_svg(
             r##"<line x1="0" y1="20" x2="40" y2="20" stroke="#000" stroke-width="1" fill="none" clip-path="url(#c)"/>"##,
             r##"<rect x="10" y="10" width="20" height="20"/>"##,
@@ -989,10 +1028,11 @@ mod tests {
         assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
         assert_eq!(geometry.path.subpaths.len(), 1);
         let subpath = &geometry.path.subpaths[0];
-        assert!(!subpath.closed, "a stroke stays open");
-        let (min_x, _, max_x, _) = subpath_bounds(subpath);
+        let (min_x, min_y, max_x, max_y) = subpath_bounds(subpath);
         assert!((min_x - 10.0).abs() < 0.01, "{min_x}");
         assert!((max_x - 30.0).abs() < 0.01, "{max_x}");
+        assert!((min_y - 19.5).abs() < 0.01, "{min_y}");
+        assert!((max_y - 20.5).abs() < 0.01, "{max_y}");
     }
 
     #[test]
@@ -1063,6 +1103,105 @@ mod tests {
             "geometry is left alone: {max_x}"
         );
         assert!((max_y - 40.0).abs() < 0.01, "{max_y}");
+    }
+
+    fn stroke_svg(element: &str) -> String {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">{element}</svg>"##
+        )
+    }
+
+    #[test]
+    fn a_stroke_only_line_cuts_the_band_the_artwork_shows() {
+        let svg = stroke_svg(
+            r##"<line x1="10" y1="50" x2="90" y2="50" stroke="#000" stroke-width="4" fill="none"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the stroke imports");
+
+        assert_eq!(geometry.path_count, 1);
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+        let subpath = &geometry.path.subpaths[0];
+        assert!(subpath.closed, "a stroke becomes a closed band");
+        let (min_x, min_y, max_x, max_y) = subpath_bounds(subpath);
+        assert!((min_x - 10.0).abs() < 0.01, "{min_x}");
+        assert!((max_x - 90.0).abs() < 0.01, "{max_x}");
+        assert!((min_y - 48.0).abs() < 0.01, "{min_y}");
+        assert!((max_y - 52.0).abs() < 0.01, "{max_y}");
+    }
+
+    #[test]
+    fn a_round_cap_extends_the_stroke_past_its_end() {
+        let svg = stroke_svg(
+            r##"<line x1="10" y1="50" x2="90" y2="50" stroke="#000" stroke-width="4" stroke-linecap="round" fill="none"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the stroke imports");
+
+        let (min_x, _, max_x, _) = subpath_bounds(&geometry.path.subpaths[0]);
+        assert!((min_x - 8.0).abs() < 0.05, "{min_x}");
+        assert!((max_x - 92.0).abs() < 0.05, "{max_x}");
+    }
+
+    #[test]
+    fn a_filled_path_is_cut_at_its_fill_even_with_a_wide_stroke() {
+        let svg = stroke_svg(
+            r##"<rect x="10" y="10" width="20" height="20" fill="#000" stroke="#000" stroke-width="10"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the filled path imports");
+
+        let (min_x, min_y, max_x, max_y) = subpath_bounds(&geometry.path.subpaths[0]);
+        assert!((min_x - 10.0).abs() < 0.01, "{min_x}");
+        assert!((min_y - 10.0).abs() < 0.01, "{min_y}");
+        assert!((max_x - 30.0).abs() < 0.01, "{max_x}");
+        assert!((max_y - 30.0).abs() < 0.01, "{max_y}");
+    }
+
+    #[test]
+    fn a_zero_width_stroke_is_not_cut() {
+        let svg = stroke_svg(
+            r##"<line x1="10" y1="50" x2="90" y2="50" stroke="#000" stroke-width="0" fill="none"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the file still imports");
+
+        assert_eq!(geometry.path_count, 0);
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+    }
+
+    #[test]
+    fn a_dashed_stroke_is_cut_in_pieces() {
+        let svg = stroke_svg(
+            r##"<line x1="0" y1="10" x2="40" y2="10" stroke="#000" stroke-width="2" stroke-dasharray="4 4" fill="none"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the dashed stroke imports");
+
+        assert!(
+            geometry.path.subpaths.len() > 2,
+            "dashes cut as separate pieces, got {}",
+            geometry.path.subpaths.len()
+        );
+        assert!(
+            geometry.path.subpaths.iter().all(|subpath| subpath.closed),
+            "every dash is a closed band"
+        );
+    }
+
+    #[test]
+    fn a_transformed_stroke_scales_with_its_element() {
+        let svg = stroke_svg(
+            r##"<line x1="0" y1="0" x2="10" y2="0" stroke="#000" stroke-width="1" transform="scale(2)" fill="none"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the stroke imports");
+
+        let (min_x, min_y, max_x, max_y) = subpath_bounds(&geometry.path.subpaths[0]);
+        assert!((min_x - 0.0).abs() < 0.01, "{min_x}");
+        assert!((max_x - 20.0).abs() < 0.01, "{max_x}");
+        assert!((min_y + 1.0).abs() < 0.01, "{min_y}");
+        assert!((max_y - 1.0).abs() < 0.01, "{max_y}");
     }
 
     #[test]
