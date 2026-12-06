@@ -2534,6 +2534,9 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
             )
             .changed();
     });
+    if changed && cut.fit_cut_area_to_job {
+        cutbear_ui::fit_cut_area_to_job(doc, cut);
+    }
     if changed {
         cut.layout_changed();
     }

@@ -146,6 +146,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The cut area grows with the copies.** "Cut area fits the copies" (on by
+  default) sizes the cut area to every copy, its gaps and the origin margins, so
+  adding instances widens or lengthens the sheet instead of shoving them into
+  tiles. Sizing the cut area by hand, or unticking it, leaves the size alone. The
+  proportional sizing toggle is now "Lock cut area ratio" and only applies when
+  the cut area is sized by hand.
 - **Sizing the artwork sizes its cut area.** Typing a width or height now sets
   the cut area to the artwork plus its origin margin, so the sheet no longer stays
   the size of the previous artwork. The Layout & cut toolbar's Artwork size shows

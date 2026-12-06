@@ -55,6 +55,11 @@ fn lock_cut_ratio_default() -> bool {
     true
 }
 
+/// The cut area follows the job until the operator sizes it by hand.
+fn fit_cut_area_default() -> bool {
+    true
+}
+
 /// A named CutBear setup saved for repeat cuts. It stores placement, the
 /// physical vinyl size, the machine, and the force/speed pair, but no
 /// document-specific layer selection or geometry.
@@ -75,6 +80,10 @@ pub struct CutJobPreset {
     /// Whether width and length were locked together when the job was saved.
     #[serde(default = "lock_cut_ratio_default")]
     pub lock_cut_ratio: bool,
+    /// Whether the cut area is grown and shrunk to hold every copy. Sizing the
+    /// cut area by hand turns this off.
+    #[serde(default = "fit_cut_area_default")]
+    pub fit_cut_area_to_job: bool,
     /// Blade, pass, cleanup, and weeding settings for the job.
     #[serde(default)]
     pub production: ProductionSettings,
@@ -612,6 +621,9 @@ pub struct CutBearState {
     selected_saved_job: Option<usize>,
     /// Keep the cut width and length proportional when either one changes.
     pub lock_cut_ratio: bool,
+    /// Whether the cut area is grown and shrunk to hold every copy. Sizing the
+    /// cut area by hand turns this off.
+    pub fit_cut_area_to_job: bool,
     /// Which document content becomes cutter geometry.
     pub source: CutSourceMode,
     /// Threshold used when `source` is `RasterTrace`.
@@ -731,6 +743,7 @@ impl Default for CutBearState {
             job_name: String::new(),
             selected_saved_job: None,
             lock_cut_ratio: true,
+            fit_cut_area_to_job: true,
             source: CutSourceMode::SelectedArtwork,
             trace: RasterTraceSettings::default(),
             trace_inside_selection: true,
@@ -1149,6 +1162,7 @@ impl CutBearState {
             vinyl_width_mm: self.roll.width_mm,
             vinyl_length_mm: self.roll.total_mm(),
             lock_cut_ratio: self.lock_cut_ratio,
+            fit_cut_area_to_job: self.fit_cut_area_to_job,
             production: self.production,
             material_id: self.material_id.clone(),
         };
@@ -1211,6 +1225,7 @@ impl CutBearState {
         let _ = roll.set_length_mm(preset.vinyl_length_mm);
         self.roll = roll;
         self.lock_cut_ratio = preset.lock_cut_ratio;
+        self.fit_cut_area_to_job = preset.fit_cut_area_to_job;
         self.production = preset.production;
         self.production.sanitize();
         self.material_id = preset.material_id;
@@ -5114,6 +5129,41 @@ pub fn apply_artwork_height(
     )
 }
 
+/// The artwork's size after rotation, in millimetres.
+fn rotated_artwork_size(state: &CutBearState, width_mm: f32, height_mm: f32) -> (f32, f32) {
+    let quarter_turn = (state.layout.rotation_degrees.rem_euclid(180.0) - 90.0).abs() < 0.01;
+    if quarter_turn {
+        (height_mm, width_mm)
+    } else {
+        (width_mm, height_mm)
+    }
+}
+
+/// Grows or shrinks the cut area to hold every copy, its gap, and the origin
+/// margins, so adding a copy widens the sheet instead of pushing it into tiles.
+pub fn fit_cut_area_to_job(doc: &CanvasDoc, state: &mut CutBearState) {
+    let (native_width_mm, native_height_mm) = document_size_mm(doc);
+    fit_cut_area_to_native(state, native_width_mm, native_height_mm);
+}
+
+fn fit_cut_area_to_native(state: &mut CutBearState, native_width_mm: f32, native_height_mm: f32) {
+    if !state.fit_cut_area_to_job {
+        return;
+    }
+    let scale = state.layout.scale_percent / 100.0;
+    let (art_width_mm, art_height_mm) =
+        rotated_artwork_size(state, native_width_mm * scale, native_height_mm * scale);
+    let copies_x = state.layout.copies_x.max(1) as f32;
+    let copies_y = state.layout.copies_y.max(1) as f32;
+    let gap_mm = state.layout.gap_mm;
+    let across_mm =
+        copies_x * art_width_mm + (copies_x - 1.0) * gap_mm + 2.0 * state.layout.origin_x_mm;
+    let along_mm =
+        copies_y * art_height_mm + (copies_y - 1.0) * gap_mm + 2.0 * state.layout.origin_y_mm;
+    state.layout.media_width_mm = across_mm.clamp(1.0, MAX_VINYL_WIDTH_MM);
+    state.layout.media_height_mm = along_mm.max(1.0);
+}
+
 /// Sets the artwork's scale and then the cut area to the artwork plus the origin
 /// margin, so the sheet never stays larger than the artwork it holds.
 fn set_artwork_scale(
@@ -5124,18 +5174,7 @@ fn set_artwork_scale(
 ) -> bool {
     let scale_percent = scale_percent.clamp(1.0, 1_000.0);
     state.layout.scale_percent = scale_percent;
-    let width_mm = native_width_mm * scale_percent / 100.0;
-    let height_mm = native_height_mm * scale_percent / 100.0;
-    // A quarter turn puts the artwork's width down the sheet.
-    let quarter_turn = (state.layout.rotation_degrees.rem_euclid(180.0) - 90.0).abs() < 0.01;
-    let (across_mm, along_mm) = if quarter_turn {
-        (height_mm, width_mm)
-    } else {
-        (width_mm, height_mm)
-    };
-    state.layout.media_width_mm =
-        (across_mm + 2.0 * state.layout.origin_x_mm).clamp(1.0, MAX_VINYL_WIDTH_MM);
-    state.layout.media_height_mm = (along_mm + 2.0 * state.layout.origin_y_mm).max(1.0);
+    fit_cut_area_to_native(state, native_width_mm, native_height_mm);
     true
 }
 
@@ -5901,6 +5940,9 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
             )
             .changed();
             changed |= width_changed;
+            if width_changed {
+                state.fit_cut_area_to_job = false;
+            }
             ui.end_row();
 
             ui.label("Cut area length");
@@ -5914,6 +5956,9 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
             )
             .changed();
             changed |= length_changed;
+            if length_changed {
+                state.fit_cut_area_to_job = false;
+            }
             ui.end_row();
 
             ui.label("Origin X");
@@ -6050,9 +6095,21 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
             state.layout.media_height_mm = length;
         }
     }
-    ui.checkbox(&mut state.lock_cut_ratio, "Lock ratio")
+    if ui
+        .checkbox(
+            &mut state.fit_cut_area_to_job,
+            "Cut area fits the copies",
+        )
         .on_hover_text(
-            "Keep the cut length proportional when the cut width changes, and the reverse",
+            "Grow or shrink the cut area to hold every copy, its gap, and the origin margins. Sizing the cut area by hand turns this off.",
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    ui.checkbox(&mut state.lock_cut_ratio, "Lock cut area ratio")
+        .on_hover_text(
+            "Keep the cut area's length proportional when its width is sized by hand, and the reverse",
         );
     if ui
         .checkbox(
@@ -6127,6 +6184,9 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
             .small()
             .color(Color32::from_rgb(225, 160, 80)),
         );
+    }
+    if changed && state.fit_cut_area_to_job {
+        fit_cut_area_to_native(state, native_width_mm, native_height_mm);
     }
     changed
 }
@@ -8519,6 +8579,29 @@ mod tests {
 
         assert!(state.preview.is_none());
         assert!(state.preview_error.is_some());
+    }
+
+    #[test]
+    fn adding_copies_grows_the_cut_area_to_hold_them() {
+        let mut state = CutBearState::default();
+        state.layout.origin_x_mm = 1.0;
+        state.layout.origin_y_mm = 1.0;
+        state.layout.gap_mm = 2.0;
+        state.layout.copies_x = 4;
+        state.layout.copies_y = 2;
+        assert!(state.fit_cut_area_to_job);
+
+        assert!(apply_artwork_width(&mut state, 40.0, 20.0, 40.0));
+        assert!((state.layout.scale_percent - 100.0).abs() < 0.001);
+        // Four 40 mm copies, three 2 mm gaps, and a 1 mm origin either side.
+        assert!((state.layout.media_width_mm - 168.0).abs() < 0.01);
+        assert!((state.layout.media_height_mm - 44.0).abs() < 0.01);
+
+        // Sizing the cut area by hand stops the automatic fit.
+        state.fit_cut_area_to_job = false;
+        state.layout.media_width_mm = 10.0;
+        assert!(apply_artwork_width(&mut state, 40.0, 20.0, 20.0));
+        assert!((state.layout.media_width_mm - 10.0).abs() < 0.01);
     }
 
     #[test]
