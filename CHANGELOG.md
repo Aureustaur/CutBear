@@ -88,14 +88,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dialect, force and speed, passes, serial settings, and exact stream to a text
   capture, and `replay` sends those bytes unchanged. Control bytes are
   escaped so GP-GL's ETX survives the round trip.
-- Scan-assisted print-and-cut marks. A scan of the printed sheet (PNG, JPEG,
-  or TIFF) is decoded, its four registration crosses are detected from
-  the greyscale pixels, and the two lower marks fill the Print & Cut fields,
-  so the existing rotation, scale, and media checks apply without typing two
-  measurements. Filled artwork, glyphs, and other non-cross shapes are
-  ignored, and a scan with missing, out-of-square, or unusable marks is
-  refused with an operator-facing reason. A cutter-mounted camera and its bed
-  calibration remain hardware-gated; the manual two-mark flow is unchanged.
+- A printed-sheet check from a scan. A scan of the printed sheet (PNG, JPEG,
+  or TIFF) is decoded, its four registration crosses are detected from the
+  greyscale pixels, and the print's own size and shape are compared with the
+  artwork by their six mark-to-mark distances, so the reading is blind to
+  where the sheet sat in the scanner. A stretched print is called out by its
+  worst deviation, and a typed mark gap that disagrees with the print is
+  flagged, which catches a mis-jogged mark or a wrong scan resolution.
+  Filled artwork, glyphs, and other non-cross shapes are ignored, and a scan
+  with missing, out-of-square, or unusable marks is refused. The two typed
+  marks remain the machine measurement: a scan's origin and rotation say
+  nothing about the cutter bed, so a mounted, calibrated camera is still
+  hardware-gated.
 
 ### Changed
 

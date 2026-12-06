@@ -1916,14 +1916,6 @@ impl CutBearState {
         self.set_layer_role(id, LayerRole::Ignore);
     }
 
-    /// Takes the two lower marks from a scanned sheet, so the next preview
-    /// aligns the cut without typing both measurements.
-    pub fn align_to_scan(&mut self, marks: [[f32; 2]; 2]) {
-        self.measured_marks = marks;
-        self.print_cut_enabled = true;
-        self.preview_dirty = true;
-    }
-
     /// Builds the outline and score jobs for the current roles. Print-and-cut
     /// alignment moves both jobs onto the printed sheet, then production
     /// applies to the outline only: blade compensation, overcut, and the
@@ -2712,7 +2704,7 @@ fn show_print_cut(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         });
     ui.label(
         RichText::new(
-            "Jog the blade to each cross and type the cutter's position, or read a scan of the sheet from Design > Scanned sheet.",
+            "Jog the blade to each cross and type the cutter's position; a scan in Design > Printed sheet check tests the print but cannot place it on the cutter.",
         )
         .small()
         .color(CS6_TEXT_MUTED),

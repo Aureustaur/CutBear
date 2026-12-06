@@ -137,7 +137,7 @@ item with a newly proposed extension.
 | 5 | Virtual cutter or print-to-CutBear endpoint | **New; shipped** | The desktop app watches a local spool folder and opens stable RPSD, SVG, PDF, AI, DXF, EPS, PS, and PSD files when the current project is clean, moving handled files to `processed` or `failed`. A loopback IPP endpoint also accepts PDF, PostScript, and SVG print jobs and writes them atomically into that spool; `CUTBEAR_SPOOL` and `CUTBEAR_IPP_ADDR` override the defaults. Automatic CUPS queue registration, discovery, and raster handoffs remain. |
 | 6 | Native USB discovery, cutter status, and reconnect | **Existing + new; software half shipped** | Linux USB-serial identity, a two-second port rescan, missing-port status, and three bounded reopen attempts on a connection worker are in place. A batch sheet that loses its port after a flushed path automatically reopens and resumes from the saved queue checkpoint, up to two times. The CAMM-1 profiles query `ESC.O` and `ESC.E` for ready, cutting, or fault state, and unsupported profiles say so. Serial, TCP, CUPS, IPP, and the watched spool still carry jobs. A direct USB bulk transport remains hardware-gated, and the status query needs a real cutter run. |
 | 7 | Color-separated and multi-tool production flows | **Existing + new; shipped** | Visible through-cut layers are grouped by fill or stroke colour into one operator-confirmed job per colour, and a mixed score/cut job uses its own force and speed. An HP-GL profile with two or more tool stations changes tools inline, sending the score on station 1 and the outline on station 2; a one-station profile keeps the confirmed tool change. Colour queues are rejected while oversized artwork is tiled. Each colour can request 1–50 copies and preview that colour with its copies before queueing. Real media and color validation remains part of the physical cutter acceptance work. |
-| 8 | Camera or scan-assisted print-and-cut | **Existing + new; software half shipped** | A scan of the printed sheet is decoded and its four registration crosses are detected from the greyscale pixels; the two lower marks fill the Print & Cut fields, so the existing rotation, scale, and media checks run without typing two measurements. The manual two-mark flow is unchanged. A cutter-mounted camera, its bed calibration, and scanned-image testing on real prints remain hardware-gated. |
+| 8 | Camera or scan-assisted print-and-cut | **Existing + new; software half shipped** | A scan of the printed sheet is decoded and its four registration crosses are detected from the greyscale pixels. A scan cannot supply machine coordinates — its origin and rotation are unrelated to the cutter bed — so the typed two-mark measurement stays, and the scan reports what it can know: the print's size and shape from its six mark-to-mark distances, a flag when the print is stretched, and a flag when the typed gap disagrees with the print. A cutter-mounted camera, its bed calibration, and scanned-image testing on real prints remain hardware-gated. |
 | 9 | SVG fidelity beyond path extraction | **Existing + new** | CSS and external fonts are known gaps; `<use>`, patterns, paint servers, and clip-path flattening are additional real-world failures not yet listed. |
 | 10 | Code signing and macOS notarization | **New** | The macOS build is explicitly unsigned and the release workflow has no OS signing/notarization step. Signing improves trust and install completion. SBOM and signed release artifacts are tracked separately. |
 | 11 | Operator accessibility and recovery hardening | **Existing** | Keyboard-first operation matters in a shop, while multi-instance locking and Windows/macOS crash recovery protect against data loss. |
@@ -543,11 +543,13 @@ the cut lands within the chosen tolerance.
 **Shipped as:** Registration crosses at the four artwork corners, with arm and
 inset from the Print & Cut panel, and a two-point correction for origin,
 scale, and rotation that refuses marks that are too close or a length that is
-implausible. A scan of the printed sheet now supplies the same correction: the
-image is decoded, the four crosses are found from the greyscale pixels by
-their shape, and the two lower marks fill the measurement fields. A printable
-calibration sheet, a cutter-mounted camera, an optical sensor, and bed
-calibration remain.
+implausible. A scan of the printed sheet is decoded and its four crosses are
+found by shape, then the print's own size and shape are compared with the
+artwork from the six mark-to-mark distances; a stretched print, or a typed
+gap that disagrees with the print, is flagged. The typed marks remain the
+machine measurement, because a scan's origin and rotation are unrelated to
+the cutter bed. A printable calibration sheet, a cutter-mounted camera, an
+optical sensor, and bed calibration remain.
 
 ## Build Order While the Cutter Is Unavailable
 

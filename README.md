@@ -330,9 +330,10 @@ Not yet implemented from the product proposal:
 
 - True-shape nesting with part-in-part placement.
 - Native USB bulk transfer and live carriage/roll controls.
-- Print-and-cut alignment from a cutter-mounted camera; a scan of the printed
-  sheet already supplies the registration marks. Barcode recall, job costing,
-  inventory, mockups, variable data, and watch folders remain.
+- Print-and-cut alignment from a cutter-mounted camera and its bed
+  calibration; a scan of the printed sheet already checks the print's size and
+  shape. Barcode recall, job costing, inventory, mockups, variable data, and
+  watch folders remain.
 
 Those gaps are tracked in the [roadmap](ROADMAP.md) and the
 [product proposal](Product%20Proposal_%20CutBear%20%E2%80%94%20Sign%20Vinyl%20Cutting%20Companion%20to%20ImageBear.md).

@@ -10,10 +10,13 @@
 //! placed as far apart as the artwork allows and the correction is limited
 //! to a plausible misalignment.
 //!
-//! A scan of the printed sheet can stand in for the two typed measurements:
-//! [`detect_marks`] finds the four crosses in a greyscale scan and
-//! [`lower_marks`] picks the pair the correction uses. No camera or cutter
-//! sensor is involved; the scan is an ordinary image file.
+//! A scan of the printed sheet cannot replace those measurements. A flatbed
+//! scan's origin and rotation have nothing to do with the cutter bed, so where
+//! the sheet sits in the cutter is still the operator's two typed marks.
+//! [`detect_marks`] reads the four printed crosses from a greyscale scan and
+//! [`check_print`] compares the print's own size and shape with the artwork,
+//! which is what a scan can honestly report. No camera or cutter sensor is
+//! involved; the scan is an ordinary image file.
 
 use crate::geometry::{Bounds, distance};
 use crate::model::{Point, Polyline};
@@ -291,6 +294,89 @@ pub fn lower_marks(marks: [Point; 4]) -> (Point, Point) {
     } else {
         (second, first)
     }
+}
+
+/// Largest printed-shape deviation before two-point alignment is called
+/// unreliable, in millimetres.
+pub const MAX_PRINT_DEVIATION_MM: f32 = 1.0;
+
+/// What a scan measures about the print itself.
+///
+/// Only the printed sheet's size and shape are reported. The scan's origin,
+/// rotation, and paper placement are unknown, so nothing here is expressed in
+/// machine coordinates and nothing here can replace the operator's two typed
+/// marks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrintCheck {
+    /// Printed distance as a fraction of the artwork's, at the stated scan
+    /// resolution.
+    pub scale: f32,
+    /// Worst disagreement between one printed mark distance and the artwork's,
+    /// in millimetres, after the print's overall size is removed.
+    pub deviation_mm: f32,
+}
+
+impl PrintCheck {
+    /// Whether the print is square enough for two-point alignment.
+    pub fn is_within_tolerance(&self) -> bool {
+        self.deviation_mm <= MAX_PRINT_DEVIATION_MM
+    }
+}
+
+/// Compares the four printed marks with the artwork's four marks.
+///
+/// The six mark-to-mark distances are compared after one overall size is
+/// removed, so the reading is blind to where the sheet sat in the scanner and
+/// how it was turned; only the print's own size and shape come back. A sheet
+/// whose printed marks are farther apart or closer together than the artwork's
+/// without changing shape reports as a size difference, which is what a wrong
+/// scan resolution looks like.
+pub fn check_print(artwork: [Point; 4], scanned: [Point; 4]) -> Result<PrintCheck, PrintCutError> {
+    for point in artwork.into_iter().chain(scanned) {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return Err(PrintCutError::NotFinite);
+        }
+    }
+    let artwork_gaps = mark_gaps(artwork);
+    let printed_gaps = mark_gaps(scanned);
+    let artwork_span = artwork_gaps.iter().copied().fold(0.0, f32::max);
+    let printed_span = printed_gaps.iter().copied().fold(0.0, f32::max);
+    if artwork_span < MIN_MARK_SPACING_MM || printed_span < MIN_MARK_SPACING_MM {
+        return Err(PrintCutError::MarksTooClose {
+            spacing_mm: artwork_span.min(printed_span),
+        });
+    }
+    let square: f32 = artwork_gaps.iter().map(|gap| gap * gap).sum();
+    let cross: f32 = artwork_gaps
+        .iter()
+        .zip(&printed_gaps)
+        .map(|(artwork, printed)| artwork * printed)
+        .sum();
+    let scale = cross / square;
+    if !scale.is_finite() || (scale - 1.0).abs() > MAX_MARK_SCALE {
+        return Err(PrintCutError::ScaleOutOfRange { scale });
+    }
+    let deviation_mm = artwork_gaps
+        .iter()
+        .zip(&printed_gaps)
+        .map(|(artwork, printed)| (artwork * scale - printed).abs())
+        .fold(0.0, f32::max);
+    Ok(PrintCheck {
+        scale,
+        deviation_mm,
+    })
+}
+
+/// The six distances between four marks, always in the same order.
+fn mark_gaps(marks: [Point; 4]) -> [f32; 6] {
+    [
+        distance(marks[0], marks[1]),
+        distance(marks[0], marks[2]),
+        distance(marks[0], marks[3]),
+        distance(marks[1], marks[2]),
+        distance(marks[1], marks[3]),
+        distance(marks[2], marks[3]),
+    ]
 }
 
 /// Threshold between paper and ink, or `None` for an image of one tone.
@@ -979,5 +1065,91 @@ mod tests {
         assert!(close(left.y, 10.0));
         assert!(close(right.x, 110.0));
         assert!(close(right.y, 10.0));
+    }
+
+    fn artwork_marks() -> [Point; 4] {
+        [
+            Point::new(0.0, 0.0),
+            Point::new(200.0, 0.0),
+            Point::new(200.0, 150.0),
+            Point::new(0.0, 150.0),
+        ]
+    }
+
+    #[test]
+    fn a_matching_print_has_no_deviation() {
+        let artwork = artwork_marks();
+
+        let check = check_print(artwork, artwork).expect("the print matches");
+
+        assert!(close(check.scale, 1.0));
+        assert!(close(check.deviation_mm, 0.0));
+        assert!(check.is_within_tolerance());
+    }
+
+    #[test]
+    fn the_scan_frame_does_not_change_the_reading() {
+        let artwork = artwork_marks();
+        // The same print, turned and shifted in the scanner. Where the sheet
+        // sat has nothing to do with the cutter, so the reading is unchanged.
+        let (sin, cos) = 0.7f32.sin_cos();
+        let scanned = artwork.map(|point| {
+            Point::new(
+                40.0 + point.x * cos - point.y * sin,
+                25.0 + point.x * sin + point.y * cos,
+            )
+        });
+
+        let check = check_print(artwork, scanned).expect("the print matches");
+
+        assert!(close(check.scale, 1.0));
+        assert!(check.deviation_mm < 0.01);
+        assert!(check.is_within_tolerance());
+    }
+
+    #[test]
+    fn a_uniformly_larger_print_reads_as_size_not_shape() {
+        let artwork = artwork_marks();
+        let scanned = artwork.map(|point| Point::new(point.x * 1.02, point.y * 1.02));
+
+        let check = check_print(artwork, scanned).expect("the print matches");
+
+        assert!((check.scale - 1.02).abs() < 1.0e-3, "scale {}", check.scale);
+        assert!(
+            check.deviation_mm < 0.05,
+            "deviation {}",
+            check.deviation_mm
+        );
+    }
+
+    #[test]
+    fn a_stretched_print_is_out_of_shape() {
+        let artwork = artwork_marks();
+        // The paper grew 4% across only, so the far corner drifts.
+        let scanned = artwork.map(|point| Point::new(point.x * 1.04, point.y));
+
+        let check = check_print(artwork, scanned).expect("the print matches");
+
+        assert!(
+            check.deviation_mm > MAX_PRINT_DEVIATION_MM,
+            "deviation {}",
+            check.deviation_mm
+        );
+        assert!(!check.is_within_tolerance());
+    }
+
+    #[test]
+    fn marks_too_close_together_cannot_be_checked() {
+        let tiny = [
+            Point::new(0.0, 0.0),
+            Point::new(2.0, 0.0),
+            Point::new(2.0, 2.0),
+            Point::new(0.0, 2.0),
+        ];
+
+        assert!(matches!(
+            check_print(tiny, tiny),
+            Err(PrintCutError::MarksTooClose { .. })
+        ));
     }
 }

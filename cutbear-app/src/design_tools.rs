@@ -14,8 +14,8 @@
 use std::path::Path;
 
 use cutbear_core::{
-    BooleanOp, Bounds, Point, ScanImage, boolean, detect_marks, lower_marks, offset_polylines,
-    registration_marks,
+    BooleanOp, Bounds, MIN_MARK_SPACING_MM, Point, ScanImage, boolean, check_print, detect_marks,
+    lower_marks, offset_polylines, registration_marks,
 };
 use cutbear_plotter::flatten_path;
 use cutbear_plotter::text_outline::outline_paths;
@@ -39,6 +39,9 @@ const MAX_NAME_CHARS: usize = 24;
 const MAX_FONT_OPTIONS: usize = 60;
 /// Corner limit for offset corners, as a multiple of the distance.
 const OFFSET_MITER_LIMIT: f32 = 4.0;
+/// Largest difference between the typed mark gap and the printed gap before
+/// the two are called inconsistent, in millimetres.
+const MAX_MARK_MISMATCH_MM: f32 = 1.0;
 
 /// Type and offset state for the Design panel.
 pub(crate) struct DesignTools {
@@ -71,6 +74,7 @@ pub(crate) struct DesignTools {
     mark_message: Option<String>,
     mark_error: Option<String>,
     scan_message: Option<String>,
+    scan_warning: Option<String>,
     scan_error: Option<String>,
 }
 
@@ -96,6 +100,7 @@ impl Default for DesignTools {
             mark_message: None,
             mark_error: None,
             scan_message: None,
+            scan_warning: None,
             scan_error: None,
         }
     }
@@ -313,9 +318,12 @@ impl DesignTools {
         );
 
         ui.add_space(6.0);
-        section(ui, "Scanned sheet");
+        section(ui, "Printed sheet check");
         if let Some(error) = &self.scan_error {
             ui.label(RichText::new(error).small().color(ERROR));
+        }
+        if let Some(warning) = &self.scan_warning {
+            ui.label(RichText::new(warning).small().color(ERROR));
         }
         if let Some(message) = &self.scan_message {
             ui.label(RichText::new(message).small().color(TEXT_MUTED));
@@ -330,25 +338,27 @@ impl DesignTools {
                     .suffix(" dpi"),
             );
         });
-        if ui.button("Read scan").clicked()
+        if ui.button("Check print").clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("Scans", &["png", "jpg", "jpeg", "tif", "tiff"])
                 .pick_file()
         {
-            match read_scan_marks(cut, &path) {
-                Ok(message) => {
+            match read_scan(doc, cut, &path) {
+                Ok(report) => {
                     self.scan_error = None;
-                    self.scan_message = Some(message);
+                    self.scan_message = Some(report.message);
+                    self.scan_warning = report.warning;
                 }
                 Err(error) => {
                     self.scan_message = None;
+                    self.scan_warning = None;
                     self.scan_error = Some(error);
                 }
             }
         }
         ui.label(
             RichText::new(
-                "Scan the printed sheet flat at the resolution above and read its four crosses into the two marks in Print & Cut, so the cut follows the print without typing both measurements.",
+                "Scan the printed sheet at the resolution above. The check compares the print's own size and shape with the artwork; it cannot tell where the sheet sits on the cutter, so the two typed marks in Print & Cut stay the machine measurement.",
             )
             .small()
             .color(TEXT_MUTED),
@@ -575,17 +585,104 @@ fn section(ui: &mut egui::Ui, label: &str) {
     ui.separator();
 }
 
-/// Reads the four registration crosses from a scan of the printed sheet and
-/// fills the two lower marks, which are the ones the correction measures.
-fn read_scan_marks(cut: &mut CutBearState, path: &Path) -> Result<String, String> {
-    let marks = scanned_marks(path, cut.scan_dpi)?;
-    let (left, right) = lower_marks(marks);
-    let spacing = ((right.x - left.x).powi(2) + (right.y - left.y).powi(2)).sqrt();
-    cut.align_to_scan([[left.x, left.y], [right.x, right.y]]);
-    Ok(format!(
-        "Read the four marks at {:.0} dpi; the lower marks are {spacing:.1} mm apart",
-        cut.scan_dpi
-    ))
+/// What checking a scanned print produced.
+struct ScanReport {
+    /// What the scan measured, in the operator's terms.
+    message: String,
+    /// Why the print is worth a second look, if it is.
+    warning: Option<String>,
+}
+
+/// Decodes a scan of the printed sheet and checks the print against the
+/// artwork.
+fn read_scan(doc: &CanvasDoc, cut: &CutBearState, path: &Path) -> Result<ScanReport, String> {
+    let scanned = scanned_marks(path, cut.scan_dpi)?;
+    check_scan(doc, cut, scanned)
+}
+
+/// Compares the printed marks with the artwork's own marks.
+///
+/// A scan knows where the marks sit on the sheet, not where the sheet sits in
+/// the cutter, so this reports the print's size and shape and never machine
+/// coordinates. The typed marks stay the machine measurement.
+fn check_scan(
+    doc: &CanvasDoc,
+    cut: &CutBearState,
+    scanned: [Point; 4],
+) -> Result<ScanReport, String> {
+    let artwork = printed_marks(doc, cut)?;
+    let check = check_print(artwork, scanned).map_err(|error| error.to_string())?;
+    let mut message = format!(
+        "Read four marks at {:.0} dpi; the print is {:.1}% of the artwork",
+        cut.scan_dpi,
+        check.scale * 100.0
+    );
+    let mut warning = None;
+    if check.is_within_tolerance() {
+        message.push_str(&format!(
+            ", within {:.1} mm of its shape",
+            check.deviation_mm
+        ));
+    } else {
+        warning = Some(format!(
+            "The printed marks are {:.1} mm out of shape; two-point alignment can drift at the far corners",
+            check.deviation_mm
+        ));
+    }
+    let (left, right) = lower_marks(scanned);
+    let printed_gap = ((right.x - left.x).powi(2) + (right.y - left.y).powi(2)).sqrt();
+    let typed_gap = {
+        let [first, second] = cut.measured_marks;
+        ((second[0] - first[0]).powi(2) + (second[1] - first[1]).powi(2)).sqrt()
+    };
+    if typed_gap >= MIN_MARK_SPACING_MM {
+        let mismatch = (typed_gap - printed_gap).abs();
+        if mismatch > MAX_MARK_MISMATCH_MM {
+            let mismatch_note = format!(
+                "the typed marks are {typed_gap:.1} mm apart but the print measures {printed_gap:.1} mm; check the jog or the scan resolution"
+            );
+            warning = Some(match warning {
+                Some(existing) => format!("{existing}; {mismatch_note}"),
+                None => format!("The {mismatch_note}"),
+            });
+        } else {
+            message.push_str(&format!(
+                "; the typed {typed_gap:.1} mm gap matches the print"
+            ));
+        }
+    } else {
+        message.push_str("; the two typed marks stay the machine measurement");
+    }
+    Ok(ScanReport { message, warning })
+}
+
+/// The four mark centres the printed sheet carries, in millimetres, measured
+/// from the artwork's own corner.
+fn printed_marks(doc: &CanvasDoc, cut: &CutBearState) -> Result<[Point; 4], String> {
+    let selected: Vec<LayerId> = cut_layers(doc)
+        .into_iter()
+        .filter(|layer| layer.visible && layer.cuttable)
+        .map(|layer| layer.id)
+        .collect();
+    if selected.is_empty() {
+        return Err(
+            "The project has no visible vector, type, or traced artwork to check".to_string(),
+        );
+    }
+    let plan = build_cut_plan(doc, &selected, cut.layout, cut.settings)
+        .map_err(|error| format!("The print check needs a cut preview: {error}"))?;
+    let bounds = Bounds::from_polylines(&plan.preview_polylines)
+        .ok_or_else(|| "The artwork has no drawable geometry to check".to_string())?;
+    let mm = mm_per_px(doc);
+    let width = px_to_mm(bounds.max_x - bounds.min_x, mm).max(1.0);
+    let height = px_to_mm(bounds.max_y - bounds.min_y, mm).max(1.0);
+    let inset = cut.mark_inset_mm.clamp(0.0, 0.25 * width.min(height));
+    Ok([
+        Point::new(inset, inset),
+        Point::new(width - inset, inset),
+        Point::new(width - inset, height - inset),
+        Point::new(inset, height - inset),
+    ])
 }
 
 /// Decodes a scan and finds its registration marks, in millimetres.
@@ -1097,7 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scanned_sheet_gives_the_two_lower_marks() {
+    fn a_scan_yields_the_lower_marks() {
         let path = std::env::temp_dir().join(format!("cutbear-scan-{}.png", std::process::id()));
         scan_mark_raster(600, 800)
             .save(&path)
@@ -1114,5 +1211,51 @@ mod tests {
             "the marks are 400 px apart at 300 dpi, got {}",
             right.x - left.x
         );
+    }
+
+    #[test]
+    fn a_scanned_print_reports_its_size_and_shape() {
+        let mut doc = doc();
+        add_square(&mut doc, "Art", 0.0, 0.0, 60.0);
+        let cut = CutBearState::default();
+        let artwork = printed_marks(&doc, &cut).expect("the artwork has marks");
+
+        let report = check_scan(&doc, &cut, artwork).expect("the print matches");
+
+        assert!(report.warning.is_none(), "{:?}", report.warning);
+        assert!(report.message.contains("100.0%"), "{}", report.message);
+        assert!(
+            report.message.contains("machine measurement"),
+            "{}",
+            report.message
+        );
+    }
+
+    #[test]
+    fn a_stretched_print_is_flagged() {
+        let mut doc = doc();
+        add_square(&mut doc, "Art", 0.0, 0.0, 60.0);
+        let cut = CutBearState::default();
+        let artwork = printed_marks(&doc, &cut).expect("the artwork has marks");
+        let scanned = artwork.map(|point| Point::new(point.x * 1.06, point.y));
+
+        let report = check_scan(&doc, &cut, scanned).expect("the marks are measured");
+
+        let warning = report.warning.expect("a stretched print is flagged");
+        assert!(warning.contains("out of shape"), "{warning}");
+    }
+
+    #[test]
+    fn typed_marks_that_disagree_with_the_print_are_flagged() {
+        let mut doc = doc();
+        add_square(&mut doc, "Art", 0.0, 0.0, 60.0);
+        let mut cut = CutBearState::default();
+        let artwork = printed_marks(&doc, &cut).expect("the artwork has marks");
+        cut.measured_marks = [[0.0, 0.0], [artwork[1].x + 6.0, 0.0]];
+
+        let report = check_scan(&doc, &cut, artwork).expect("the marks are measured");
+
+        let warning = report.warning.expect("the gap is flagged");
+        assert!(warning.contains("typed marks"), "{warning}");
     }
 }
