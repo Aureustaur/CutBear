@@ -24,6 +24,7 @@ change document behavior.
 | 0.1.3 | `editor-core-v1.2.2` | 1.2.2 | Boolean controls, Illustrator import, cut-order preview |
 | 0.1.4 | `editor-core-v1.2.2` | 1.2.2 | SVG branding, ImageBear rename, fail-closed sending, release hardening |
 | 0.1.5 | `editor-core-v1.2.2` | 1.2.2 | Completed branding docs and both SVG assets in every archive |
+| 0.1.6 | `editor-core-v1.2.2` | 1.2.2 | Artwork fill preview with open counters, Recent files, build identity in About, declared cutter dialects |
 | `main` | `editor-core-v2.0.0` | 2.0.x | Next compatibility target; cutter geometry lives in CutBear |
 
 `editor-core-v1.2.1` was published as an engine contract, but no ImageBear 1.2.1

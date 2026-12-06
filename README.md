@@ -6,7 +6,7 @@
   **Completely local sign-vinyl cutting in Rust. No account, no AI, no nonsense.**
 </div>
 
-CutBear is version 0.1.5 and lives in its own repository at
+CutBear is version 0.1.6 and lives in its own repository at
 [github.com/morganlowe/CutBear](https://github.com/morganlowe/CutBear).
 
 CutBear is the completely local sign-vinyl cutting companion to
@@ -67,7 +67,7 @@ Download the latest CutBear build from the
 
 | Platform | Asset | Run |
 | :--- | :--- | :--- |
-| Linux x86_64 | `cutbear_0.1.5_amd64.deb` | `sudo apt install ./cutbear_0.1.5_amd64.deb` |
+| Linux x86_64 | `cutbear_0.1.6_amd64.deb` | `sudo apt install ./cutbear_0.1.6_amd64.deb` |
 | Linux x86_64 | `cutbear-linux-x86_64.tar.gz` | Extract, then run `./cutbear/cutbear` |
 | Windows x86_64 | `cutbear-windows-x86_64-setup.exe` | Run the installer |
 | Windows x86_64 | `cutbear-windows-x86_64.zip` | Extract, then run `cutbear.exe` |

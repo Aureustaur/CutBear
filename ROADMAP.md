@@ -1,6 +1,6 @@
 # CutBear Roadmap
 
-Last updated: 2026-12-05 (0.1.5)
+Last updated: 2026-12-06 (0.1.6)
 
 This document covers CutBear and the cutter-facing plotter surface. It is a
 planning document, not a release commitment. "Shipped" means the feature is in
@@ -16,10 +16,7 @@ verified on a physical cutter.
 - **Candidate:** recently discussed, not yet ranked.
 - **Later:** useful after the foundations above.
 
-## Shipped After 0.1.5
-
-No release has been cut for these yet, so they are in `main` and covered by
-`make gate` only.
+## Shipped in 0.1.6
 
 - Every cutter profile now declares its command dialect. The three built-in
   Roland profiles and the custom cutter default to HP-GL / CAMM-GL, a profile
@@ -164,7 +161,7 @@ No release has been cut for these yet, so they are in `main` and covered by
 - Reproducible Linux packages, post-publish asset verification, release-note
   platform detection, and Windows/macOS workspace checks in CI.
 
-## Remaining After 0.1.5
+## Remaining After 0.1.6
 
 - Physical cutter acceptance on CM-24/GP-GL/DMPL hardware, including force,
   speed, multi-pass, score/through, and stop-on-disconnect behavior. This is

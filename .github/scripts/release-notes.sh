@@ -53,8 +53,14 @@ lead="$(awk '
   /^### / { in_section = 1; next }
   in_section && /^- / { sub(/^- /, ""); print; exit }
 ' "$changes")"
-lead="$(printf '%s' "$lead" | sed -E 's/\[([^]]+)\]\([^)]*\)/\1/g')"
-lead="${lead%%.*}"
+lead="$(printf '%s' "$lead" | sed -E 's/\[([^]]+)\]\([^)]*\)/\1/g; s/\*\*//g; s/`//g')"
+# End the highlight at the first sentence. Cutting at the first period would
+# stop inside an ellipsis, so the sentence break is the period and its space.
+lead="$(printf '%s' "$lead" | sed -E 's/\. .*//')"
+if [ "${#lead}" -gt 120 ]; then
+  lead="$(printf '%s' "$lead" | cut -c1-120)"
+  lead="${lead% *}…"
+fi
 summary="This release contains ${total} categorized changes."
 if [ -n "$lead" ]; then
   summary="${summary} Release highlight: ${lead}."
@@ -155,7 +161,7 @@ compare_url="https://github.com/${repo}/compare/${compare_base}...${tag}"
   else
     printf -- '- Release packaging completed for the assets below.\n\n'
   fi
-  if [ "$version" = "0.1.4" ] || [ "$version" = "0.1.5" ]; then
+  if [ "$version" = "0.1.4" ] || [ "$version" = "0.1.5" ] || [ "$version" = "0.1.6" ]; then
     printf '## Release process\n\n'
     printf 'This release is published by the tag-triggered Release workflow. v0.1.3 was uploaded manually because its existing protected tag had to be retargeted after the CI fix; release tags remain protected for normal releases.\n\n'
   fi

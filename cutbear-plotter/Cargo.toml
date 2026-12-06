@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-cutbear-core = { path = "../cutbear-core", version = "=0.1.5" }
+cutbear-core = { path = "../cutbear-core", version = "=0.1.6" }
 editor-core.workspace = true
 serde.workspace = true
 serial2.workspace = true

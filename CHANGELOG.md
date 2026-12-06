@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-06
+
 ### Added
 
 - A **Load Image...** button on the standalone welcome screen. It opens a PNG,
@@ -223,6 +225,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- README installation names, the compatibility matrix, the roadmap, and the
+  generated release notes now target 0.1.6 and
+  `cutbear_0.1.6_amd64.deb`.
 - Fail-closed parking is dialect-aware. HP-GL still sends `PU;`, DMPL sends
   its own park sequence, and GP-GL only lifts and flushes, so a stopped GP-GL
   job no longer writes a foreign HP-GL command.
@@ -533,6 +538,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CutBear now consumes PhotoBear's `editor-core` document engine at the tagged `v1.1.0` release instead of sharing a workspace with the PhotoBear application.
 - CutBear releases no longer depend on PhotoBear's release workflow or archive names.
 
+[0.1.6]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.6
 [0.1.5]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.5
 [0.1.4]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.4
 [0.1.0]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.0
