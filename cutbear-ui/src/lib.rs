@@ -1047,7 +1047,43 @@ impl CutBearState {
 
     /// Sets the display units used by the linear controls.
     pub fn set_units(&mut self, units: CutUnits) {
-        self.units = units;
+        if self.units != units {
+            self.units = units;
+            // Placement errors carry sizes, so rebuild them in the new units.
+            self.preview_dirty = true;
+        }
+    }
+
+    /// A plotter error written in the operator's display units, so a message
+    /// never mixes inches with millimetres.
+    fn describe_error(&self, error: &PlotterError) -> String {
+        match error {
+            PlotterError::DoesNotFitMedia {
+                width_mm,
+                height_mm,
+                media_width_mm,
+                media_height_mm,
+            } => {
+                let placed = format!(
+                    "The cut is {} and does not fit the {} cut area",
+                    self.units.format_pair(*width_mm as f32, *height_mm as f32),
+                    self.units
+                        .format_pair(*media_width_mm as f32, *media_height_mm as f32)
+                );
+                // The placed size already includes the origin, so name it when
+                // it is the reason the job runs past the cut area.
+                if self.layout.origin_x_mm > 0.05 || self.layout.origin_y_mm > 0.05 {
+                    format!(
+                        "{placed}; it starts at origin {} across and {} down",
+                        self.units.format_length(self.layout.origin_x_mm),
+                        self.units.format_length(self.layout.origin_y_mm)
+                    )
+                } else {
+                    placed
+                }
+            }
+            other => other.to_string(),
+        }
     }
 
     /// Sets the loaded vinyl and keeps the roll and cut area inside its usable
@@ -2204,7 +2240,7 @@ impl CutBearState {
                 Err(error) => {
                     self.preview = None;
                     self.color_preview = None;
-                    self.preview_error = Some(error.to_string());
+                    self.preview_error = Some(self.describe_error(&error));
                     self.preview_dirty = false;
                     self.reset_simulation();
                     self.refresh_preflight();
@@ -2384,19 +2420,19 @@ impl CutBearState {
                     Ok(_) => {
                         self.preview = None;
                         self.tiling = None;
-                        self.preview_error = Some(error.to_string());
+                        self.preview_error = Some(self.describe_error(&error));
                     }
                     Err(tile_error) => {
                         self.preview = None;
                         self.tiling = None;
-                        self.preview_error = Some(tile_error.to_string());
+                        self.preview_error = Some(self.describe_error(&tile_error));
                     }
                 }
             }
             Err(error) => {
                 self.preview = None;
                 self.tiling = None;
-                self.preview_error = Some(error.to_string());
+                self.preview_error = Some(self.describe_error(&error));
             }
         }
         self.preview_dirty = false;
@@ -2891,7 +2927,7 @@ fn start_colour_batch(doc: &CanvasDoc, state: &mut CutBearState) -> Option<CutBe
         }),
         Ok(None) => None,
         Err(error) => {
-            state.preview_error = Some(error.to_string());
+            state.preview_error = Some(state.describe_error(&error));
             None
         }
     }
@@ -2909,7 +2945,7 @@ fn start_score_cut(doc: &CanvasDoc, state: &mut CutBearState) -> Option<CutBearA
         }),
         Ok(None) => None,
         Err(error) => {
-            state.preview_error = Some(error.to_string());
+            state.preview_error = Some(state.describe_error(&error));
             None
         }
     }
@@ -2938,7 +2974,7 @@ fn capture_stream(doc: &CanvasDoc, state: &mut CutBearState) -> Option<CutBearAc
             })
         }
         Err(error) => {
-            state.preview_error = Some(error.to_string());
+            state.preview_error = Some(state.describe_error(&error));
             None
         }
     }
@@ -4805,7 +4841,7 @@ fn show_color_split(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState
                     .clicked()
                     && let Err(error) = state.preview_color(doc, color)
                 {
-                    state.preview_error = Some(error.to_string());
+                    state.preview_error = Some(state.describe_error(&error));
                 }
             }
         });
@@ -4888,7 +4924,7 @@ fn show_colors(
                 .clicked()
                 && let Err(error) = state.preview_color(doc, color)
             {
-                state.preview_error = Some(error.to_string());
+                state.preview_error = Some(state.describe_error(&error));
             }
         });
     }
@@ -6377,7 +6413,7 @@ fn send_request(
             }),
             Ok(None) => None,
             Err(error) => {
-                state.preview_error = Some(error.to_string());
+                state.preview_error = Some(state.describe_error(&error));
                 None
             }
         };
@@ -6397,7 +6433,7 @@ fn send_request(
             }
         }
         Err(error) => {
-            state.preview_error = Some(error.to_string());
+            state.preview_error = Some(state.describe_error(&error));
             None
         }
     }
@@ -7490,6 +7526,40 @@ mod tests {
         assert!((width - 101.6).abs() < 0.001, "{width}");
 
         assert_eq!(parse_scale_entry("-1in", CutUnits::Inches, 100.0), None);
+    }
+
+    #[test]
+    fn a_placement_error_is_written_in_the_display_units() {
+        let error = PlotterError::DoesNotFitMedia {
+            width_mm: 107,
+            height_mm: 57,
+            media_width_mm: 101,
+            media_height_mm: 52,
+        };
+        let mut state = CutBearState::default();
+
+        let metric = state.describe_error(&error);
+        assert!(metric.contains("107"), "{metric}");
+        assert!(metric.contains("mm"), "{metric}");
+
+        state.set_units(CutUnits::Inches);
+        let imperial = state.describe_error(&error);
+        assert!(
+            imperial.contains(&CutUnits::Inches.format_pair(107.0, 57.0)),
+            "{imperial}"
+        );
+        assert!(
+            imperial.contains(&CutUnits::Inches.format_pair(101.0, 52.0)),
+            "{imperial}"
+        );
+        assert!(!imperial.contains(" mm"), "{imperial}");
+
+        // The origin is named when it is what pushes the job off the sheet.
+        state.layout.origin_x_mm = 5.0;
+        state.layout.origin_y_mm = 5.0;
+        let with_origin = state.describe_error(&error);
+        assert!(with_origin.contains("origin"), "{with_origin}");
+        assert!(with_origin.contains("0.197 in"), "{with_origin}");
     }
 
     #[test]

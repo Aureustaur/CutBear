@@ -2589,8 +2589,8 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
                 ui.label(RichText::new(error).color(ERROR));
                 ui.label(
                     RichText::new(
-                        "Use Fit media to scale the artwork down, widen the cut area in \
-                             Placement, or tick Tile oversized.",
+                        "Use Fit media to scale the artwork down, set Origin to 0, widen \
+                             the cut area in Placement, or tick Tile oversized.",
                     )
                     .small()
                     .color(look::muted(ui)),

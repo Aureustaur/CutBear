@@ -478,6 +478,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Placement errors were written in millimetres and hid the origin.** A job
+  4.02 in wide refused to fit a 4 in cut area with "cut is 107 x 57 mm", even
+  though the view was in inches: the error is now written in the display units,
+  and when a non-zero origin is what pushes the job off the sheet it says so
+  ("it starts at origin 0.197 in across and 0.197 in down"). Changing units
+  rebuilds the preview so the message follows the setting, and the hint beside
+  the error now includes setting Origin to 0.
 - **The sheet's size labels were tiny and clipped.** The vinyl and cut-area
   caption under the sheet was 11 pt and cut off at the sheet's 12 pt painting
   margin, so only part of "24.00 in" showed. The caption is now 14 pt, drawn in
