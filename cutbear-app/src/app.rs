@@ -191,6 +191,18 @@ pub struct CutBearApp {
     panel_epoch: u32,
     /// Whether the window has already been fitted to the screen it opened on.
     sized_to_screen: bool,
+    /// Which screen the main canvas shows.
+    view: AppView,
+}
+
+/// The main canvas: the design workspace, or the vinyl sheet being laid out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AppView {
+    /// The artwork on its own canvas.
+    #[default]
+    Design,
+    /// The whole vinyl sheet with the repeated job on it, at true proportions.
+    Layout,
 }
 
 enum ConnectEvent {
@@ -347,6 +359,7 @@ impl CutBearApp {
             settings_open: false,
             panel_epoch: 0,
             sized_to_screen: false,
+            view: AppView::Design,
         };
         if let Some(error) = app.spool.take_error() {
             app.status = Some(error);
@@ -2069,8 +2082,20 @@ impl eframe::App for CutBearApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(look::canvas_bg(ui)))
             .show(ui, |ui| {
-                if let Some(doc) = self.doc.as_ref() {
-                    paint_document(ui, doc, &self.cut);
+                if self.doc.is_some() {
+                    let doc = self.doc.as_ref();
+                    let cut = &mut self.cut;
+                    let view = &mut self.view;
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(view, AppView::Design, "Design");
+                        ui.selectable_value(view, AppView::Layout, "Layout & cut");
+                    });
+                    if let Some(doc) = doc {
+                        match *view {
+                            AppView::Design => paint_document(ui, doc, cut),
+                            AppView::Layout => paint_layout(ui, doc, cut),
+                        }
+                    }
                 } else {
                     welcome = self.show_welcome(ui);
                 }
@@ -2364,6 +2389,228 @@ fn compose_affine(first: Affine2D, second: Affine2D) -> Affine2D {
         tx: second.sx * first.tx + second.kx * first.ty + second.tx,
         ty: second.ky * first.tx + second.sy * first.ty + second.ty,
     }
+}
+
+/// The Layout & cut screen: the vinyl sheet at true proportions, the job repeated
+/// across it, and the instance count and spacing that control the repeat.
+fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
+    ui.add_space(6.0);
+    let units = cut.units;
+    let vinyl = cut.vinyl;
+    let feed = if vinyl.pin_feed { "pin feed" } else { "roll" };
+    ui.horizontal_wrapped(|ui| {
+        ui.heading(RichText::new("Layout & cut").color(look::text(ui)));
+        ui.label(
+            RichText::new(format!(
+                "{feed} · full {} · usable {}",
+                layout_dimension(units, vinyl.full_width_mm),
+                layout_dimension(units, vinyl.usable_width_mm())
+            ))
+            .small()
+            .color(look::muted(ui)),
+        );
+    });
+    ui.label(
+        RichText::new("The sheet is drawn to scale, so a 10 cm shape measures 10 cm on the vinyl.")
+            .small()
+            .color(look::muted(ui)),
+    );
+    ui.add_space(2.0);
+
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Instances");
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut cut.layout.copies_x)
+                    .range(1..=20)
+                    .speed(1.0)
+                    .update_while_editing(false),
+            )
+            .on_hover_text("Copies across the sheet")
+            .changed();
+        ui.label("across");
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut cut.layout.copies_y)
+                    .range(1..=20)
+                    .speed(1.0)
+                    .update_while_editing(false),
+            )
+            .on_hover_text("Copies along the length")
+            .changed();
+        ui.label("along");
+        ui.separator();
+        ui.label("Gap");
+        let mut gap = units.from_mm(cut.layout.gap_mm);
+        let max_gap = units.from_mm(100.0);
+        if ui
+            .add(
+                egui::DragValue::new(&mut gap)
+                    .range(0.0..=max_gap)
+                    .speed(0.5)
+                    .suffix(format!(" {}", units.suffix())),
+            )
+            .on_hover_text("Distance between neighbouring copies")
+            .changed()
+        {
+            cut.layout.gap_mm = units.to_mm(gap);
+            changed = true;
+        }
+        ui.label(
+            RichText::new(format!(
+                "{} instance(s)",
+                cut.layout.copies_x * cut.layout.copies_y
+            ))
+            .small()
+            .color(look::muted(ui)),
+        );
+        if ui
+            .button("Fit media")
+            .on_hover_text("Scale the cut so it fills the sheet")
+            .clicked()
+        {
+            cut.fit_to_media(doc);
+            changed = true;
+        }
+        if (cut.layout.copies_x > 1 || cut.layout.copies_y > 1)
+            && ui.small_button("Single copy").clicked()
+        {
+            cut.layout.copies_x = 1;
+            cut.layout.copies_y = 1;
+            changed = true;
+        }
+    });
+    if changed {
+        cut.layout_changed();
+    }
+
+    let margin = if vinyl.pin_feed {
+        vinyl.edge_margin_mm
+    } else {
+        0.0
+    };
+    let full_width = vinyl.full_width_mm.max(1.0);
+    let sheet_height = cut.layout.media_height_mm.max(1.0);
+    let cut_width = cut.layout.media_width_mm.max(1.0);
+
+    let available = ui.available_size();
+    let (outer, _) = ui.allocate_exact_size(available, Sense::hover());
+    let sheet_rect = fit_rect(outer.shrink2(vec2(36.0, 24.0)), full_width, sheet_height);
+    let painter = ui.painter_at(sheet_rect.expand(12.0));
+    painter.rect_filled(
+        sheet_rect.expand(2.0),
+        CornerRadius::same(2),
+        Color32::from_rgb(198, 197, 191),
+    );
+    painter.rect_filled(
+        sheet_rect,
+        CornerRadius::same(2),
+        Color32::from_rgb(232, 231, 226),
+    );
+
+    let strip = if margin > 0.0 {
+        sheet_rect.width() * (margin / full_width)
+    } else {
+        0.0
+    };
+    let cut_rect = egui::Rect::from_min_max(
+        pos2(sheet_rect.left() + strip, sheet_rect.top()),
+        pos2(sheet_rect.right() - strip, sheet_rect.bottom()),
+    );
+    if strip > 0.0 {
+        for strip_rect in [
+            egui::Rect::from_min_max(
+                sheet_rect.left_top(),
+                pos2(cut_rect.left(), sheet_rect.bottom()),
+            ),
+            egui::Rect::from_min_max(
+                pos2(cut_rect.right(), sheet_rect.top()),
+                sheet_rect.right_bottom(),
+            ),
+        ] {
+            painter.rect_filled(
+                strip_rect,
+                CornerRadius::same(2),
+                Color32::from_rgb(203, 201, 194),
+            );
+        }
+        painter.text(
+            pos2(sheet_rect.left() + strip * 0.5, sheet_rect.center().y),
+            Align2::CENTER_CENTER,
+            "pins",
+            FontId::proportional(10.0),
+            Color32::from_rgb(96, 94, 88),
+        );
+        painter.text(
+            pos2(sheet_rect.right() - strip * 0.5, sheet_rect.center().y),
+            Align2::CENTER_CENTER,
+            "pins",
+            FontId::proportional(10.0),
+            Color32::from_rgb(96, 94, 88),
+        );
+    }
+    painter.rect_stroke(
+        cut_rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0, look::accent(ui)),
+        egui::StrokeKind::Inside,
+    );
+
+    let project = |x: f32, y: f32| {
+        pos2(
+            cut_rect.min.x + cut_rect.width() * (x / cut_width),
+            cut_rect.max.y - cut_rect.height() * (y / sheet_height),
+        )
+    };
+
+    for fill in preview_fills(doc, cut) {
+        let color = Color32::from_rgba_unmultiplied(fill.color.r, fill.color.g, fill.color.b, 150);
+        for polygon in &fill.polygons {
+            let points: Vec<[f32; 2]> = polygon
+                .iter()
+                .map(|[x, y]| {
+                    let point = project(*x, *y);
+                    [point.x, point.y]
+                })
+                .collect();
+            if let Some(mesh) = fill_mesh(&points, color) {
+                painter.add(egui::Shape::mesh(mesh));
+            }
+        }
+    }
+
+    if let Some(plan) = cut.preview.as_ref() {
+        for path in &plan.job.polylines {
+            let mut points: Vec<egui::Pos2> =
+                path.points.iter().map(|p| project(p.x, p.y)).collect();
+            if points.len() < 2 {
+                continue;
+            }
+            if path.closed {
+                points.push(points[0]);
+            }
+            painter.add(egui::Shape::line(
+                points,
+                Stroke::new(1.2, Color32::from_rgb(32, 32, 30)),
+            ));
+        }
+    } else if let Some(error) = &cut.preview_error {
+        ui.label(RichText::new(error).color(ERROR));
+    }
+
+    painter.text(
+        pos2(sheet_rect.center().x, sheet_rect.bottom() + 4.0),
+        Align2::CENTER_TOP,
+        layout_dimension(units, full_width),
+        FontId::proportional(11.0),
+        look::muted(ui),
+    );
+}
+
+/// One measurement in the chosen units, e.g. `14.00 in`.
+fn layout_dimension(units: CutUnits, mm: f32) -> String {
+    format!("{:.2} {}", units.from_mm(mm), units.suffix())
 }
 
 /// Draws the document heading and a large vinyl preview of the selected cut.
@@ -3102,6 +3349,7 @@ mod tests {
             settings_open: false,
             panel_epoch: 0,
             sized_to_screen: true,
+            view: AppView::Design,
         }
     }
 

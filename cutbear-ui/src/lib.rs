@@ -777,6 +777,7 @@ impl CutBearState {
         let roll = self.roll;
         let vinyl = self.vinyl;
         let saved_vinyl = self.saved_vinyl.clone();
+        let units = self.units;
         *self = Self::default();
         if let Some(mut batch) = batch {
             if let Some(position) = batch.current.take()
@@ -792,6 +793,7 @@ impl CutBearState {
         self.roll = roll;
         self.vinyl = vinyl;
         self.saved_vinyl = saved_vinyl;
+        self.units = units;
         self.roll.width_mm = self.vinyl.usable_width_mm();
         self.resume_attempts.clear();
         self.auto_resume = None;
@@ -1066,6 +1068,13 @@ impl CutBearState {
             self.saved_vinyl.insert(0, saved);
         }
         true
+    }
+
+    /// Marks the layout as edited outside the panel: the next frame rebuilds
+    /// the preview, and the layout stays inside the machine and the vinyl.
+    pub fn layout_changed(&mut self) {
+        self.clamp_layout_to_profile();
+        self.preview_dirty = true;
     }
 
     /// Drops the saved vinyl size at `index` from the picker.
@@ -2538,7 +2547,8 @@ impl CutBearState {
         }
     }
 
-    fn fit_to_media(&mut self, doc: &CanvasDoc) {
+    /// Scales the cut up or down so it fills the configured media.
+    pub fn fit_to_media(&mut self, doc: &CanvasDoc) {
         let mut probe = self.layout;
         probe.origin_x_mm = 0.0;
         probe.origin_y_mm = 0.0;
@@ -5221,6 +5231,12 @@ fn show_production(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
             "Vertical weed split",
         )
         .changed();
+    changed |= ui
+        .checkbox(&mut state.production.weed_sections, "Easy-weed sections")
+        .on_hover_text(
+            "Cut a split line through every empty band, so a large waste web lifts in smaller pieces instead of one sheet-sized piece; lines never cross the artwork",
+        )
+        .changed();
     if state.production.weed_box
         || state.production.weed_split_horizontal
         || state.production.weed_split_vertical
@@ -7343,6 +7359,16 @@ mod tests {
             point_along(std::slice::from_ref(&path), 11.0).expect("head on the closing edge");
         assert!((head.x - 0.8).abs() < 1e-4, "{head:?}");
         assert!((head.y - 0.6).abs() < 1e-4, "{head:?}");
+    }
+
+    #[test]
+    fn a_new_document_keeps_the_chosen_units() {
+        let mut state = CutBearState::default();
+        state.set_units(CutUnits::Inches);
+
+        state.reset_for_document();
+
+        assert_eq!(state.units, CutUnits::Inches);
     }
 
     #[test]

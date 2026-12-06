@@ -17,6 +17,9 @@ pub struct WeedingSettings {
     pub horizontal_split: bool,
     /// Add a vertical split line through the largest empty vertical band.
     pub vertical_split: bool,
+    /// Cut a split line through every empty band, so a large waste web comes up
+    /// in liftable sections instead of one sheet-sized piece.
+    pub section_splits: bool,
 }
 
 impl Default for WeedingSettings {
@@ -26,6 +29,7 @@ impl Default for WeedingSettings {
             margin_mm: 5.0,
             horizontal_split: false,
             vertical_split: false,
+            section_splits: false,
         }
     }
 }
@@ -50,6 +54,8 @@ pub struct WeedingReport {
     pub added_horizontal_split: bool,
     /// Whether a vertical split line was added.
     pub added_vertical_split: bool,
+    /// How many easy-weed section lines were added.
+    pub added_section_splits: usize,
     /// Reasons a requested aid could not be placed.
     pub warnings: Vec<String>,
 }
@@ -123,6 +129,43 @@ pub fn add_weeding(polylines: &mut Vec<Polyline>, settings: WeedingSettings) -> 
         }
     }
 
+    if settings.section_splits {
+        for y in empty_bands(
+            polylines.iter().filter_map(|path| {
+                let bounds = Bounds::from_points(path.points.iter().copied())?;
+                Some((bounds.min_y, bounds.max_y))
+            }),
+            content_bounds.min_y,
+            content_bounds.max_y,
+        ) {
+            polylines.push(Polyline {
+                points: vec![Point::new(extent.min_x, y), Point::new(extent.max_x, y)],
+                closed: false,
+            });
+            report.added_section_splits += 1;
+        }
+        for x in empty_bands(
+            polylines.iter().filter_map(|path| {
+                let bounds = Bounds::from_points(path.points.iter().copied())?;
+                Some((bounds.min_x, bounds.max_x))
+            }),
+            content_bounds.min_x,
+            content_bounds.max_x,
+        ) {
+            polylines.push(Polyline {
+                points: vec![Point::new(x, extent.min_y), Point::new(x, extent.max_y)],
+                closed: false,
+            });
+            report.added_section_splits += 1;
+        }
+        if report.added_section_splits == 0 {
+            report.warnings.push(
+                "No empty band is wide enough for an easy-weed section line; nothing was added"
+                    .to_string(),
+            );
+        }
+    }
+
     if settings.box_enabled {
         polylines.push(Polyline {
             points: vec![
@@ -138,6 +181,36 @@ pub fn add_weeding(polylines: &mut Vec<Polyline>, settings: WeedingSettings) -> 
 
     report
 }
+
+/// Every empty band between the path bounds along one axis, middle point of
+/// each, so a split line can be placed without crossing a path. Narrower bands
+/// than the easy-weed minimum are ignored: a cut there would not help.
+fn empty_bands(intervals: impl Iterator<Item = (f32, f32)>, min: f32, max: f32) -> Vec<f32> {
+    let mut intervals: Vec<(f32, f32)> = intervals
+        .filter(|(start, end)| start.is_finite() && end.is_finite() && end >= start)
+        .collect();
+    if intervals.is_empty() || max - min <= MIN_SECTION_GAP_MM {
+        return Vec::new();
+    }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut gaps = Vec::new();
+    let mut covered_end = min;
+    for (start, end) in intervals {
+        let start = start.max(min);
+        let end = end.min(max);
+        if start - covered_end > MIN_SECTION_GAP_MM {
+            gaps.push((covered_end + start) * 0.5);
+        }
+        covered_end = covered_end.max(end);
+    }
+    if max - covered_end > MIN_SECTION_GAP_MM {
+        gaps.push((covered_end + max) * 0.5);
+    }
+    gaps
+}
+
+/// Narrowest empty band an easy-weed section line is placed in.
+const MIN_SECTION_GAP_MM: f32 = 2.0;
 
 fn largest_gap(mut intervals: Vec<(f32, f32)>, min: f32, max: f32) -> Option<f32> {
     if intervals.is_empty() || max - min <= EPSILON_MM {
@@ -219,6 +292,47 @@ mod tests {
         let split = paths.last().unwrap();
         assert!(!split.closed);
         assert!(split.points[0].y > 10.0 && split.points[0].y < 20.0);
+    }
+
+    #[test]
+    fn easy_weed_sections_split_every_empty_band() {
+        let mut paths = vec![
+            square(0.0, 0.0, 10.0),
+            square(20.0, 0.0, 10.0),
+            square(40.0, 0.0, 10.0),
+        ];
+        let report = add_weeding(
+            &mut paths,
+            WeedingSettings {
+                section_splits: true,
+                margin_mm: 1.0,
+                ..WeedingSettings::default()
+            },
+        );
+        assert_eq!(report.added_section_splits, 2);
+        let verticals: Vec<f32> = paths
+            .iter()
+            .filter(|path| !path.closed && path.points[0].x == path.points[1].x)
+            .map(|path| path.points[0].x)
+            .collect();
+        assert!(verticals.iter().any(|x| *x > 10.0 && *x < 20.0));
+        assert!(verticals.iter().any(|x| *x > 30.0 && *x < 40.0));
+    }
+
+    #[test]
+    fn easy_weed_sections_skip_a_solid_weeding_area() {
+        let mut paths = vec![square(0.0, 0.0, 20.0)];
+        let report = add_weeding(
+            &mut paths,
+            WeedingSettings {
+                section_splits: true,
+                margin_mm: 1.0,
+                ..WeedingSettings::default()
+            },
+        );
+        assert_eq!(report.added_section_splits, 0);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(report.warnings.len(), 1);
     }
 
     #[test]

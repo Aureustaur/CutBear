@@ -101,6 +101,8 @@ pub struct ProductionSettings {
     pub weed_split_horizontal: bool,
     /// Add a vertical split line through an empty band.
     pub weed_split_vertical: bool,
+    /// Split the waste into liftable sections wherever an empty band allows.
+    pub weed_sections: bool,
     /// Reorder paths inside-out and reduce travel.
     pub optimize_order: bool,
     /// Weld overlapping closed paths into single contours after blade
@@ -121,6 +123,7 @@ impl Default for ProductionSettings {
             weed_margin_mm: 5.0,
             weed_split_horizontal: false,
             weed_split_vertical: false,
+            weed_sections: false,
             optimize_order: true,
             weld_paths: false,
         }
@@ -202,6 +205,7 @@ pub fn apply_production(job: &mut CutJob, settings: ProductionSettings) -> Produ
             margin_mm: settings.weed_margin_mm,
             horizontal_split: settings.weed_split_horizontal,
             vertical_split: settings.weed_split_vertical,
+            section_splits: settings.weed_sections,
         },
     );
     warnings.extend(weeding.warnings.iter().cloned());
