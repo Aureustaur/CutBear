@@ -9,6 +9,11 @@
 //! A two-point correction cannot remove paper stretch, so the marks are
 //! placed as far apart as the artwork allows and the correction is limited
 //! to a plausible misalignment.
+//!
+//! A scan of the printed sheet can stand in for the two typed measurements:
+//! [`detect_marks`] finds the four crosses in a greyscale scan and
+//! [`lower_marks`] picks the pair the correction uses. No camera or cutter
+//! sensor is involved; the scan is an ordinary image file.
 
 use crate::geometry::{Bounds, distance};
 use crate::model::{Point, Polyline};
@@ -193,6 +198,413 @@ impl std::fmt::Display for PrintCutError {
 
 impl std::error::Error for PrintCutError {}
 
+/// Largest scan the detector accepts, in pixels.
+pub const MAX_SCAN_PIXELS: usize = 80_000_000;
+/// Resolution assumed when a caller has no better number, in dots per inch.
+pub const DEFAULT_SCAN_DPI: f32 = 300.0;
+
+const SCAN_MM_PER_INCH: f32 = 25.4;
+const MIN_SCAN_DPI: f32 = 30.0;
+const MAX_SCAN_DPI: f32 = 2400.0;
+/// Shortest side of a cross bounding box, in pixels.
+const MIN_MARK_PX: usize = 5;
+/// Fraction of a cross bounding box that is inked. A thin printed cross fills
+/// very little of it; a filled square, glyph, or blob fills most of it.
+const MIN_CROSS_FILL: f32 = 0.015;
+const MAX_CROSS_FILL: f32 = 0.75;
+/// Widest accepted bounding-box aspect of a cross.
+const MAX_CROSS_ASPECT: f32 = 1.8;
+/// Most pixels one connected component may hold before it is dismissed as
+/// artwork instead of a mark.
+const MAX_MARK_AREA: usize = 250_000;
+/// Most marks kept as candidates, so a noisy scan cannot grow without bound.
+const MAX_CANDIDATES: usize = 64;
+/// Share of a cross bounding box the centre row and column must span.
+const MIN_CROSS_ARM_RATIO: f32 = 0.6;
+/// Largest out-of-square difference between opposite sides of the four marks,
+/// as a fraction of the longer side.
+const MAX_QUAD_SKEW: f32 = 0.15;
+
+/// A greyscale scan of a printed sheet.
+///
+/// Pixels are one byte per pixel and run row by row from the top of the
+/// image, the way a flatbed scanner or a phone camera hands them over.
+pub struct ScanImage<'a> {
+    /// Scan width, in pixels.
+    pub width: usize,
+    /// Scan height, in pixels.
+    pub height: usize,
+    /// Luminance, `width * height` bytes, rows from the top.
+    pub pixels: &'a [u8],
+    /// Scanner resolution, in dots per inch.
+    pub dpi: f32,
+}
+
+/// Finds the four registration crosses in a scan of the printed sheet.
+///
+/// Dark connected shapes that look like a cross with empty corners are kept
+/// and the outermost four become the sheet corners. The marks come back in
+/// cutter order — lower left, lower right, upper right, upper left — in
+/// millimetres from the scan's lower-left corner with y pointing up, so a
+/// sheet scanned in the cutter's frame reads in cutter coordinates.
+///
+/// The marks must be the outermost cross shapes on the sheet, and the sheet
+/// must be scanned flat: a shape that is part of the artwork is only taken
+/// for a mark when nothing else sits further out.
+pub fn detect_marks(scan: &ScanImage<'_>) -> Result<[Point; 4], ScanError> {
+    if scan.width == 0 || scan.height == 0 {
+        return Err(ScanError::Empty);
+    }
+    let pixels = scan
+        .width
+        .checked_mul(scan.height)
+        .ok_or(ScanError::TooLarge { pixels: usize::MAX })?;
+    if pixels > MAX_SCAN_PIXELS {
+        return Err(ScanError::TooLarge { pixels });
+    }
+    if scan.pixels.len() != pixels {
+        return Err(ScanError::SizeMismatch {
+            expected: pixels,
+            found: scan.pixels.len(),
+        });
+    }
+    if !scan.dpi.is_finite() || !(MIN_SCAN_DPI..=MAX_SCAN_DPI).contains(&scan.dpi) {
+        return Err(ScanError::BadDpi { dpi: scan.dpi });
+    }
+    let Some(threshold) = otsu_threshold(scan.pixels) else {
+        return Err(ScanError::NoMarks);
+    };
+    let candidates = find_crosses(scan, threshold);
+    pick_corners(&candidates)
+}
+
+/// The two lower marks, left then right, that the two-point correction uses.
+///
+/// [`detect_marks`] already returns the marks in this order, so this is for a
+/// caller holding a mark array from another source.
+pub fn lower_marks(marks: [Point; 4]) -> (Point, Point) {
+    let mut sorted = marks;
+    sorted.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let (first, second) = (sorted[0], sorted[1]);
+    if first.x <= second.x {
+        (first, second)
+    } else {
+        (second, first)
+    }
+}
+
+/// Threshold between paper and ink, or `None` for an image of one tone.
+fn otsu_threshold(pixels: &[u8]) -> Option<u8> {
+    let mut histogram = [0u64; 256];
+    for &pixel in pixels {
+        histogram[usize::from(pixel)] += 1;
+    }
+    let total = pixels.len() as f64;
+    let sum: f64 = histogram
+        .iter()
+        .enumerate()
+        .map(|(value, &count)| value as f64 * count as f64)
+        .sum();
+    let (mut weight_dark, mut sum_dark) = (0.0f64, 0.0f64);
+    let (mut best_variance, mut best) = (0.0f64, 0u8);
+    for (value, &count) in histogram.iter().enumerate() {
+        weight_dark += count as f64;
+        if weight_dark <= 0.0 {
+            continue;
+        }
+        let weight_light = total - weight_dark;
+        if weight_light <= 0.0 {
+            break;
+        }
+        sum_dark += value as f64 * count as f64;
+        let mean_dark = sum_dark / weight_dark;
+        let mean_light = (sum - sum_dark) / weight_light;
+        let variance = weight_dark * weight_light * (mean_dark - mean_light).powi(2);
+        if variance > best_variance {
+            best_variance = variance;
+            best = value as u8;
+        }
+    }
+    if best_variance <= 0.0 {
+        None
+    } else {
+        Some(best.saturating_add(1))
+    }
+}
+
+/// Every cross-shaped dark component, in millimetres from the lower left.
+fn find_crosses(scan: &ScanImage<'_>, threshold: u8) -> Vec<Point> {
+    let (width, height) = (scan.width, scan.height);
+    let mut seen = vec![false; width * height];
+    let mut marks = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut body: Vec<(usize, usize)> = Vec::new();
+    for start in 0..width * height {
+        if seen[start] || scan.pixels[start] >= threshold {
+            continue;
+        }
+        seen[start] = true;
+        stack.clear();
+        body.clear();
+        stack.push(start);
+        let mut area = Bounds2::empty();
+        let mut oversized = false;
+        while let Some(index) = stack.pop() {
+            let (x, y) = (index % width, index / width);
+            area.include(x, y);
+            if body.len() < MAX_MARK_AREA {
+                body.push((x, y));
+            } else {
+                oversized = true;
+            }
+            for (nx, ny) in [
+                (x.wrapping_sub(1), y),
+                (x + 1, y),
+                (x, y.wrapping_sub(1)),
+                (x, y + 1),
+            ] {
+                if nx >= width || ny >= height {
+                    continue;
+                }
+                let neighbour = ny * width + nx;
+                if seen[neighbour] || scan.pixels[neighbour] >= threshold {
+                    continue;
+                }
+                seen[neighbour] = true;
+                stack.push(neighbour);
+            }
+        }
+        if oversized {
+            continue;
+        }
+        if let Some(mark) = cross_centre(scan, threshold, &body, area) {
+            marks.push(mark);
+            if marks.len() >= MAX_CANDIDATES {
+                break;
+            }
+        }
+    }
+    marks
+}
+
+/// Bounding box of one connected component.
+#[derive(Clone, Copy)]
+struct Bounds2 {
+    min_x: usize,
+    max_x: usize,
+    min_y: usize,
+    max_y: usize,
+    empty: bool,
+}
+
+impl Bounds2 {
+    fn empty() -> Self {
+        Self {
+            min_x: usize::MAX,
+            max_x: 0,
+            min_y: usize::MAX,
+            max_y: 0,
+            empty: true,
+        }
+    }
+
+    fn include(&mut self, x: usize, y: usize) {
+        self.min_x = self.min_x.min(x);
+        self.max_x = self.max_x.max(x);
+        self.min_y = self.min_y.min(y);
+        self.max_y = self.max_y.max(y);
+        self.empty = false;
+    }
+
+    fn width(self) -> usize {
+        self.max_x - self.min_x + 1
+    }
+
+    fn height(self) -> usize {
+        self.max_y - self.min_y + 1
+    }
+}
+
+/// Centre of one component in millimetres, when it looks like a cross.
+fn cross_centre(
+    scan: &ScanImage<'_>,
+    threshold: u8,
+    body: &[(usize, usize)],
+    area: Bounds2,
+) -> Option<Point> {
+    if area.empty {
+        return None;
+    }
+    let (width, height) = (area.width(), area.height());
+    if width < MIN_MARK_PX || height < MIN_MARK_PX {
+        return None;
+    }
+    let aspect = width as f32 / height as f32;
+    if !(1.0 / MAX_CROSS_ASPECT..=MAX_CROSS_ASPECT).contains(&aspect) {
+        return None;
+    }
+    let fill = body.len() as f32 / (width * height) as f32;
+    if !(MIN_CROSS_FILL..=MAX_CROSS_FILL).contains(&fill) {
+        return None;
+    }
+    // Empty corners separate a cross from a square, a glyph, or a blob.
+    for (x, y) in [
+        (area.min_x, area.min_y),
+        (area.max_x, area.min_y),
+        (area.min_x, area.max_y),
+        (area.max_x, area.max_y),
+    ] {
+        if scan.pixels[y * scan.width + x] < threshold {
+            return None;
+        }
+    }
+    let centre = ((area.min_x + area.max_x) / 2, (area.min_y + area.max_y) / 2);
+    if scan.pixels[centre.1 * scan.width + centre.0] >= threshold {
+        return None;
+    }
+    let across = body
+        .iter()
+        .filter(|(x, y)| *y == centre.1 && (area.min_x..=area.max_x).contains(x))
+        .count();
+    let down = body
+        .iter()
+        .filter(|(x, y)| *x == centre.0 && (area.min_y..=area.max_y).contains(y))
+        .count();
+    let across_ratio = across as f32 / (width as f32);
+    let down_ratio = down as f32 / (height as f32);
+    if across_ratio < MIN_CROSS_ARM_RATIO || down_ratio < MIN_CROSS_ARM_RATIO {
+        return None;
+    }
+    let mm = SCAN_MM_PER_INCH / scan.dpi;
+    Some(Point::new(
+        (centre.0 as f32 + 0.5) * mm,
+        (scan.height as f32 - (centre.1 as f32 + 0.5)) * mm,
+    ))
+}
+
+/// The four corner marks of a candidate set, in cutter order.
+fn pick_corners(candidates: &[Point]) -> Result<[Point; 4], ScanError> {
+    if candidates.len() < 4 {
+        return Err(ScanError::NeedFourMarks {
+            found: candidates.len(),
+        });
+    }
+    let corners = [
+        candidates[arg_best(candidates, |point| point.x + point.y, true)],
+        candidates[arg_best(candidates, |point| point.x - point.y, false)],
+        candidates[arg_best(candidates, |point| point.x + point.y, false)],
+        candidates[arg_best(candidates, |point| point.x - point.y, true)],
+    ];
+    for (index, mark) in corners.iter().enumerate() {
+        if corners[index + 1..]
+            .iter()
+            .any(|other| other.approx_eq(*mark))
+        {
+            return Err(ScanError::NeedFourMarks {
+                found: candidates.len(),
+            });
+        }
+    }
+    let [lower_left, lower_right, upper_right, upper_left] = corners;
+    let bottom = distance(lower_left, lower_right);
+    let top = distance(upper_left, upper_right);
+    let left = distance(lower_left, upper_left);
+    let right = distance(lower_right, upper_right);
+    let horizontal = (bottom - top).abs() / bottom.max(top).max(1.0e-4);
+    let vertical = (left - right).abs() / left.max(right).max(1.0e-4);
+    let skew = horizontal.max(vertical);
+    if skew > MAX_QUAD_SKEW {
+        return Err(ScanError::NotRectangular { skew });
+    }
+    Ok(corners)
+}
+
+fn arg_best(points: &[Point], key: impl Fn(Point) -> f32, lowest: bool) -> usize {
+    let mut best = 0;
+    let mut best_value = key(points[0]);
+    for (index, point) in points.iter().enumerate().skip(1) {
+        let value = key(*point);
+        let better = if lowest {
+            value < best_value
+        } else {
+            value > best_value
+        };
+        if better {
+            best = index;
+            best_value = value;
+        }
+    }
+    best
+}
+
+/// Why a scan could not supply the registration marks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScanError {
+    /// The scan has no pixels.
+    Empty,
+    /// The scan is larger than the detector accepts.
+    TooLarge {
+        /// Pixel count of the scan.
+        pixels: usize,
+    },
+    /// The pixel buffer does not match the stated size.
+    SizeMismatch {
+        /// Bytes the stated size needs.
+        expected: usize,
+        /// Bytes handed over.
+        found: usize,
+    },
+    /// The scan resolution is missing or outside the accepted range.
+    BadDpi {
+        /// Stated resolution, in dots per inch.
+        dpi: f32,
+    },
+    /// The scan has no dark shape to measure.
+    NoMarks,
+    /// Fewer than four cross-shaped marks were found.
+    NeedFourMarks {
+        /// Marks that looked usable.
+        found: usize,
+    },
+    /// The four marks are out of square by more than is plausible.
+    NotRectangular {
+        /// Longer side minus shorter side, as a fraction of the longer one.
+        skew: f32,
+    },
+}
+
+impl std::fmt::Display for ScanError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(out, "The scan is empty"),
+            Self::TooLarge { pixels } => write!(
+                out,
+                "The scan is {pixels} pixels; the limit is {MAX_SCAN_PIXELS}"
+            ),
+            Self::SizeMismatch { expected, found } => write!(
+                out,
+                "The scan says {expected} bytes but carries {found}; the image is damaged"
+            ),
+            Self::BadDpi { dpi } => write!(
+                out,
+                "Enter the scan resolution in dots per inch; {dpi:.0} is outside {MIN_SCAN_DPI:.0} to {MAX_SCAN_DPI:.0}"
+            ),
+            Self::NoMarks => write!(out, "No dark registration marks were found in the scan"),
+            Self::NeedFourMarks { found } => write!(
+                out,
+                "Found {found} registration mark(s) instead of four; scan the whole printed sheet"
+            ),
+            Self::NotRectangular { skew } => write!(
+                out,
+                "The four marks are {:.0}% out of square; scan the sheet flat and try again",
+                skew * 100.0
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ScanError {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,5 +760,224 @@ mod tests {
         assert!(description.contains("0.00°"));
         assert!(description.contains("100.00%"));
         assert!(description.contains("1.0, 2.0 mm"));
+    }
+
+    const SCAN_DPI: f32 = 300.0;
+    const SCAN_MM: f32 = 25.4 / SCAN_DPI;
+
+    fn blank(width: usize, height: usize) -> Vec<u8> {
+        vec![255; width * height]
+    }
+
+    fn ink(pixels: &mut [u8], width: usize, height: usize, x: isize, y: isize) {
+        if x < 0 || y < 0 || x >= width as isize || y >= height as isize {
+            return;
+        }
+        pixels[y as usize * width + x as usize] = 0;
+    }
+
+    fn cross(
+        pixels: &mut [u8],
+        width: usize,
+        height: usize,
+        x: isize,
+        y: isize,
+        arm: isize,
+        thickness: isize,
+    ) {
+        for offset in -arm..=arm {
+            for line in 0..thickness {
+                let shift = line - thickness / 2;
+                ink(pixels, width, height, x + offset, y + shift);
+                ink(pixels, width, height, x + shift, y + offset);
+            }
+        }
+    }
+
+    fn sheet_with_corners(width: usize, height: usize) -> Vec<u8> {
+        let mut pixels = blank(width, height);
+        for (x, y) in [(100, 100), (500, 100), (100, 700), (500, 700)] {
+            cross(&mut pixels, width, height, x, y, 35, 3);
+        }
+        pixels
+    }
+
+    #[test]
+    fn a_scan_returns_the_four_crosses_in_cutter_order() {
+        let (width, height) = (600, 800);
+        let pixels = sheet_with_corners(width, height);
+        let scan = ScanImage {
+            width,
+            height,
+            pixels: &pixels,
+            dpi: SCAN_DPI,
+        };
+
+        let marks = detect_marks(&scan).expect("four crosses");
+
+        assert!(close(marks[0].x, 100.5 * SCAN_MM));
+        assert!(close(marks[0].y, (height as f32 - 700.5) * SCAN_MM));
+        assert!(close(marks[1].x, 500.5 * SCAN_MM));
+        assert!(close(marks[1].y, (height as f32 - 700.5) * SCAN_MM));
+        assert!(close(marks[2].x, 500.5 * SCAN_MM));
+        assert!(close(marks[2].y, (height as f32 - 100.5) * SCAN_MM));
+        assert!(close(marks[3].x, 100.5 * SCAN_MM));
+        assert!(close(marks[3].y, (height as f32 - 100.5) * SCAN_MM));
+    }
+
+    #[test]
+    fn a_hairline_cross_is_still_a_mark() {
+        let (width, height) = (600, 800);
+        let mut pixels = blank(width, height);
+        for (x, y) in [(100, 100), (500, 100), (100, 700), (500, 700)] {
+            cross(&mut pixels, width, height, x, y, 35, 1);
+        }
+        let scan = ScanImage {
+            width,
+            height,
+            pixels: &pixels,
+            dpi: SCAN_DPI,
+        };
+
+        assert_eq!(detect_marks(&scan).map(|marks| marks.len()), Ok(4));
+    }
+
+    #[test]
+    fn artwork_shapes_do_not_pass_for_marks() {
+        let (width, height) = (600, 800);
+        let mut pixels = sheet_with_corners(width, height);
+        // A filled square and a T are both darker, larger, and closer to the
+        // middle than the crosses, and neither may be measured.
+        for y in 400..440 {
+            for x in 280..320 {
+                ink(&mut pixels, width, height, x, y);
+            }
+        }
+        for x in 250..350 {
+            for y in 250..255 {
+                ink(&mut pixels, width, height, x, y);
+            }
+        }
+        for y in 250..310 {
+            for x in 297..303 {
+                ink(&mut pixels, width, height, x, y);
+            }
+        }
+        let scan = ScanImage {
+            width,
+            height,
+            pixels: &pixels,
+            dpi: SCAN_DPI,
+        };
+
+        let marks = detect_marks(&scan).expect("the crosses are the outermost marks");
+
+        assert!(close(marks[0].x, 100.5 * SCAN_MM));
+        assert!(close(marks[2].x, 500.5 * SCAN_MM));
+    }
+
+    #[test]
+    fn a_blank_scan_has_no_marks() {
+        let pixels = blank(600, 800);
+        let scan = ScanImage {
+            width: 600,
+            height: 800,
+            pixels: &pixels,
+            dpi: SCAN_DPI,
+        };
+
+        assert_eq!(detect_marks(&scan), Err(ScanError::NoMarks));
+    }
+
+    #[test]
+    fn a_missing_corner_is_reported() {
+        let (width, height) = (600, 800);
+        let mut pixels = blank(width, height);
+        for (x, y) in [(100, 100), (500, 100), (100, 700)] {
+            cross(&mut pixels, width, height, x, y, 35, 3);
+        }
+        let scan = ScanImage {
+            width,
+            height,
+            pixels: &pixels,
+            dpi: SCAN_DPI,
+        };
+
+        assert_eq!(
+            detect_marks(&scan),
+            Err(ScanError::NeedFourMarks { found: 3 })
+        );
+    }
+
+    #[test]
+    fn a_sheet_that_is_not_square_is_refused() {
+        let (width, height) = (600, 800);
+        let mut pixels = blank(width, height);
+        for (x, y) in [(100, 100), (500, 100), (500, 700), (200, 700)] {
+            cross(&mut pixels, width, height, x, y, 35, 3);
+        }
+        let scan = ScanImage {
+            width,
+            height,
+            pixels: &pixels,
+            dpi: SCAN_DPI,
+        };
+
+        assert!(matches!(
+            detect_marks(&scan),
+            Err(ScanError::NotRectangular { .. })
+        ));
+    }
+
+    #[test]
+    fn unusable_scans_are_refused() {
+        let pixels = blank(10, 10);
+        assert_eq!(
+            detect_marks(&ScanImage {
+                width: 0,
+                height: 0,
+                pixels: &pixels,
+                dpi: SCAN_DPI,
+            }),
+            Err(ScanError::Empty)
+        );
+        assert_eq!(
+            detect_marks(&ScanImage {
+                width: 10,
+                height: 10,
+                pixels: &pixels[..50],
+                dpi: SCAN_DPI,
+            }),
+            Err(ScanError::SizeMismatch {
+                expected: 100,
+                found: 50,
+            })
+        );
+        assert_eq!(
+            detect_marks(&ScanImage {
+                width: 10,
+                height: 10,
+                pixels: &pixels,
+                dpi: 0.0,
+            }),
+            Err(ScanError::BadDpi { dpi: 0.0 })
+        );
+    }
+
+    #[test]
+    fn the_lower_pair_is_the_two_bottom_marks() {
+        let marks = [
+            Point::new(10.0, 10.0),
+            Point::new(110.0, 10.0),
+            Point::new(110.0, 80.0),
+            Point::new(10.0, 80.0),
+        ];
+
+        let (left, right) = lower_marks(marks);
+
+        assert!(close(left.x, 10.0));
+        assert!(close(left.y, 10.0));
+        assert!(close(right.x, 110.0));
+        assert!(close(right.y, 10.0));
     }
 }

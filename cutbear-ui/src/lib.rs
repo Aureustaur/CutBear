@@ -498,6 +498,8 @@ pub struct CutBearState {
     pub mark_inset_mm: f32,
     /// Measured mark positions on the loaded sheet, in millimetres.
     pub measured_marks: [[f32; 2]; 2],
+    /// Resolution of a scanned sheet, in dots per inch.
+    pub scan_dpi: f32,
     /// Current preview, rebuilt when the document or settings change.
     pub preview: Option<CutPlan>,
     /// Tiled sheets when the artwork is larger than the media.
@@ -590,6 +592,7 @@ impl Default for CutBearState {
             mark_mm: cutbear_core::DEFAULT_MARK_MM,
             mark_inset_mm: cutbear_core::DEFAULT_MARK_INSET_MM,
             measured_marks: [[0.0; 2]; 2],
+            scan_dpi: cutbear_core::DEFAULT_SCAN_DPI,
             preview: None,
             tiling: None,
             sheet_index: 0,
@@ -1913,6 +1916,14 @@ impl CutBearState {
         self.set_layer_role(id, LayerRole::Ignore);
     }
 
+    /// Takes the two lower marks from a scanned sheet, so the next preview
+    /// aligns the cut without typing both measurements.
+    pub fn align_to_scan(&mut self, marks: [[f32; 2]; 2]) {
+        self.measured_marks = marks;
+        self.print_cut_enabled = true;
+        self.preview_dirty = true;
+    }
+
     /// Builds the outline and score jobs for the current roles. Print-and-cut
     /// alignment moves both jobs onto the printed sheet, then production
     /// applies to the outline only: blade compensation, overcut, and the
@@ -2701,7 +2712,7 @@ fn show_print_cut(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         });
     ui.label(
         RichText::new(
-            "Jog the blade to each cross and type the cutter's position; the cut then turns and scales with the print.",
+            "Jog the blade to each cross and type the cutter's position, or read a scan of the sheet from Design > Scanned sheet.",
         )
         .small()
         .color(CS6_TEXT_MUTED),

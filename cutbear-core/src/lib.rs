@@ -72,7 +72,8 @@ pub use offset::{MAX_OFFSET_DISTANCE, OffsetError, OffsetResult, offset_polyline
 pub use order::{CutOrder, OrderReport};
 pub use preflight::{PreflightIssue, PreflightOptions, PreflightReport, Severity, inspect};
 pub use print_cut::{
-    DEFAULT_MARK_INSET_MM, DEFAULT_MARK_MM, PrintCutCorrection, PrintCutError, registration_marks,
+    DEFAULT_MARK_INSET_MM, DEFAULT_MARK_MM, DEFAULT_SCAN_DPI, MAX_SCAN_PIXELS, PrintCutCorrection,
+    PrintCutError, ScanError, ScanImage, detect_marks, lower_marks, registration_marks,
 };
 pub use production::{CleanupOptions, ProductionReport, ProductionSettings, apply_production};
 pub use profile::{

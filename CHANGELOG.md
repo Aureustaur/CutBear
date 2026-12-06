@@ -88,6 +88,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dialect, force and speed, passes, serial settings, and exact stream to a text
   capture, and `replay` sends those bytes unchanged. Control bytes are
   escaped so GP-GL's ETX survives the round trip.
+- Scan-assisted print-and-cut marks. A scan of the printed sheet (PNG, JPEG,
+  or TIFF) is decoded, its four registration crosses are detected from
+  the greyscale pixels, and the two lower marks fill the Print & Cut fields,
+  so the existing rotation, scale, and media checks apply without typing two
+  measurements. Filled artwork, glyphs, and other non-cross shapes are
+  ignored, and a scan with missing, out-of-square, or unusable marks is
+  refused with an operator-facing reason. A cutter-mounted camera and its bed
+  calibration remain hardware-gated; the manual two-mark flow is unchanged.
 
 ### Changed
 

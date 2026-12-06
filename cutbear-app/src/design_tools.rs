@@ -11,7 +11,12 @@
 //! document pixels at the project resolution, so a 12 mm letter stays 12 mm on
 //! the sheet at every dpi.
 
-use cutbear_core::{BooleanOp, Bounds, boolean, offset_polylines, registration_marks};
+use std::path::Path;
+
+use cutbear_core::{
+    BooleanOp, Bounds, Point, ScanImage, boolean, detect_marks, lower_marks, offset_polylines,
+    registration_marks,
+};
 use cutbear_plotter::flatten_path;
 use cutbear_plotter::text_outline::outline_paths;
 use cutbear_plotter::{build_cut_plan, cut_layers};
@@ -65,6 +70,8 @@ pub(crate) struct DesignTools {
     boolean_error: Option<String>,
     mark_message: Option<String>,
     mark_error: Option<String>,
+    scan_message: Option<String>,
+    scan_error: Option<String>,
 }
 
 impl Default for DesignTools {
@@ -88,6 +95,8 @@ impl Default for DesignTools {
             boolean_error: None,
             mark_message: None,
             mark_error: None,
+            scan_message: None,
+            scan_error: None,
         }
     }
 }
@@ -298,6 +307,48 @@ impl DesignTools {
         ui.label(
             RichText::new(
                 "Mark size and inset come from Print & Cut. Print the project, then measure the two bottom marks in the cutter.",
+            )
+            .small()
+            .color(TEXT_MUTED),
+        );
+
+        ui.add_space(6.0);
+        section(ui, "Scanned sheet");
+        if let Some(error) = &self.scan_error {
+            ui.label(RichText::new(error).small().color(ERROR));
+        }
+        if let Some(message) = &self.scan_message {
+            ui.label(RichText::new(message).small().color(TEXT_MUTED));
+        }
+        ui.horizontal(|ui| {
+            ui.label("Resolution");
+            ui.add(
+                egui::DragValue::new(&mut cut.scan_dpi)
+                    .range(30.0..=1200.0)
+                    .speed(10.0)
+                    .max_decimals(0)
+                    .suffix(" dpi"),
+            );
+        });
+        if ui.button("Read scan").clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("Scans", &["png", "jpg", "jpeg", "tif", "tiff"])
+                .pick_file()
+        {
+            match read_scan_marks(cut, &path) {
+                Ok(message) => {
+                    self.scan_error = None;
+                    self.scan_message = Some(message);
+                }
+                Err(error) => {
+                    self.scan_message = None;
+                    self.scan_error = Some(error);
+                }
+            }
+        }
+        ui.label(
+            RichText::new(
+                "Scan the printed sheet flat at the resolution above and read its four crosses into the two marks in Print & Cut, so the cut follows the print without typing both measurements.",
             )
             .small()
             .color(TEXT_MUTED),
@@ -522,6 +573,38 @@ fn section(ui: &mut egui::Ui, label: &str) {
     ui.add_space(5.0);
     ui.label(RichText::new(label).strong().color(TEXT));
     ui.separator();
+}
+
+/// Reads the four registration crosses from a scan of the printed sheet and
+/// fills the two lower marks, which are the ones the correction measures.
+fn read_scan_marks(cut: &mut CutBearState, path: &Path) -> Result<String, String> {
+    let marks = scanned_marks(path, cut.scan_dpi)?;
+    let (left, right) = lower_marks(marks);
+    let spacing = ((right.x - left.x).powi(2) + (right.y - left.y).powi(2)).sqrt();
+    cut.align_to_scan([[left.x, left.y], [right.x, right.y]]);
+    Ok(format!(
+        "Read the four marks at {:.0} dpi; the lower marks are {spacing:.1} mm apart",
+        cut.scan_dpi
+    ))
+}
+
+/// Decodes a scan and finds its registration marks, in millimetres.
+fn scanned_marks(path: &Path, dpi: f32) -> Result<[Point; 4], String> {
+    let image = image::ImageReader::open(path)
+        .map_err(|error| format!("Could not open the scan: {error}"))?
+        .with_guessed_format()
+        .map_err(|error| format!("Could not read the scan: {error}"))?
+        .decode()
+        .map_err(|error| format!("Could not decode the scan: {error}"))?;
+    let grey = image.into_luma8();
+    let (width, height) = grey.dimensions();
+    detect_marks(&ScanImage {
+        width: width as usize,
+        height: height as usize,
+        pixels: grey.as_raw(),
+        dpi,
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// Adds registration crosses inside the cut artwork bounds and leaves them
@@ -997,5 +1080,39 @@ mod tests {
 
         assert!(boolean_layers(&mut doc, BooleanOp::Subtract, subject, subject).is_err());
         assert!(boolean_layers(&mut doc, BooleanOp::Subtract, subject, operand).is_ok());
+    }
+
+    fn scan_mark_raster(width: u32, height: u32) -> image::GrayImage {
+        let mut image = image::GrayImage::from_pixel(width, height, image::Luma([255]));
+        for (x, y) in [(100i32, 100i32), (500, 100), (100, 700), (500, 700)] {
+            for offset in -35..=35 {
+                for shift in -1..=1 {
+                    for (px, py) in [(x + offset, y + shift), (x + shift, y + offset)] {
+                        image.put_pixel(px as u32, py as u32, image::Luma([0]));
+                    }
+                }
+            }
+        }
+        image
+    }
+
+    #[test]
+    fn a_scanned_sheet_gives_the_two_lower_marks() {
+        let path = std::env::temp_dir().join(format!("cutbear-scan-{}.png", std::process::id()));
+        scan_mark_raster(600, 800)
+            .save(&path)
+            .expect("the scan is written");
+
+        let marks = scanned_marks(&path, 300.0).expect("the four crosses are read");
+        let _ = std::fs::remove_file(&path);
+
+        let (left, right) = lower_marks(marks);
+        assert!(left.x < right.x, "the pair is left then right");
+        assert!((left.y - right.y).abs() < 0.2, "both marks sit on one row");
+        assert!(
+            (right.x - left.x - 400.0 * 25.4 / 300.0).abs() < 0.3,
+            "the marks are 400 px apart at 300 dpi, got {}",
+            right.x - left.x
+        );
     }
 }
