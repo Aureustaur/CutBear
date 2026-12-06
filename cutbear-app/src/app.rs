@@ -2856,6 +2856,11 @@ mod tests {
 
         let doc = app.doc.as_ref().expect("trimmed project");
         assert_eq!((doc.width, doc.height), (40, 25));
+        // The artwork moved with the canvas: the cut geometry now fills it.
+        let selected: Vec<LayerId> = cut_layers(doc).iter().map(|layer| layer.id).collect();
+        let bounds = cut_artwork_bounds(doc, &selected).expect("the trimmed square");
+        assert_eq!((bounds.x, bounds.y), (0, 0), "{bounds:?}");
+        assert_eq!((bounds.w, bounds.h), (doc.width, doc.height), "{bounds:?}");
         let status = app.status.as_deref().expect("a status");
         assert!(status.contains("Trimmed the canvas"), "{status}");
     }
