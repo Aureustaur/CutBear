@@ -2639,9 +2639,58 @@ pub fn show_cutbear_panel(
 
             section(ui, "Job");
             show_job(ui, doc, state, &mut action);
+            ui.add_space(4.0);
+
+            section(ui, "About");
+            show_about(ui, state);
         });
 
     action
+}
+
+/// Version and provenance, so anyone can quote the running build in a bug
+/// report without leaving the app.
+fn show_about(ui: &mut egui::Ui, state: &CutBearState) {
+    ui.label(RichText::new("CutBear").strong().color(THEME_TEXT));
+    ui.label(
+        RichText::new(
+            "Completely local vinyl cutting: artwork in, HPGL out, no account and no cloud calls.",
+        )
+        .small()
+        .color(THEME_TEXT_MUTED),
+    );
+    egui::Grid::new("cutbear_about_facts")
+        .num_columns(2)
+        .spacing([12.0, 2.0])
+        .show(ui, |ui| {
+            for (label, value) in about_facts(state.host_is_imagebear) {
+                ui.label(RichText::new(label).small().color(THEME_TEXT_MUTED));
+                ui.label(RichText::new(value).small().color(THEME_TEXT));
+                ui.end_row();
+            }
+        });
+    ui.hyperlink_to(
+        RichText::new("github.com/morganlowe/CutBear").small(),
+        "https://github.com/morganlowe/CutBear",
+    );
+}
+
+/// The facts listed under About, in display order.
+fn about_facts(host_is_imagebear: bool) -> [(&'static str, &'static str); 5] {
+    [
+        ("Version", env!("CARGO_PKG_VERSION")),
+        ("License", "Apache-2.0"),
+        (
+            "Runs in",
+            if host_is_imagebear {
+                "ImageBear panel"
+            } else {
+                "Standalone app"
+            },
+        ),
+        ("Cutter language", "HPGL"),
+        ("Imports", "RPSD, PSD, SVG, PDF, DXF, EPS, images"),
+    ]
 }
 
 fn section(ui: &mut egui::Ui, label: &str) {
@@ -5573,6 +5622,25 @@ mod tests {
             .iter()
             .map(|sheet| sheet.status)
             .collect()
+    }
+
+    #[test]
+    fn about_lists_the_running_version_and_host() {
+        let standalone = about_facts(false);
+        assert_eq!(standalone[0], ("Version", env!("CARGO_PKG_VERSION")));
+        assert!(
+            standalone
+                .iter()
+                .any(|(label, value)| *label == "Runs in" && *value == "Standalone app"),
+            "{standalone:?}"
+        );
+        assert!(
+            about_facts(true)
+                .iter()
+                .any(|(label, value)| *label == "Runs in" && *value == "ImageBear panel"),
+            "the panel says which host it runs in"
+        );
+        assert_eq!(standalone[1], ("License", "Apache-2.0"));
     }
 
     #[test]

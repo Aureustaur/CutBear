@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An About section at the bottom of the CutBear panel. It names the running
+  version, the license, whether the panel is running standalone or inside
+  ImageBear, the cutter language, the formats it imports, and a link to the
+  project, so a bug report can quote the build without leaving the app.
 - A local print-to-CutBear spool. The desktop app watches
   `$XDG_STATE_HOME/cutbear/spool` (or
   `$HOME/.local/state/cutbear/spool`), with `CUTBEAR_SPOOL` as an override.

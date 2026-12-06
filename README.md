@@ -349,6 +349,9 @@ Implemented in this repository:
   into a waiting sheet, and resumes after the flushed paths instead of
   re-cutting the sheet. A corrupt queue is quarantined for diagnosis so it
   cannot block launch.
+- An About section at the bottom of the CutBear panel showing the running
+  version, license, host, cutter language, supported imports, and the project
+  link.
 - A recent-job ledger in the CutBear panel. It records finished, failed, and
   cancelled jobs with their path counts and messages, keeps the newest 50, and
   survives a restart with the queue.
