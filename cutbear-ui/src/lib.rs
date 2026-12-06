@@ -2681,7 +2681,7 @@ mod build_info {
 }
 
 /// The facts listed under About, in display order.
-fn about_facts(host_is_imagebear: bool) -> Vec<(&'static str, String)> {
+pub fn about_facts(host_is_imagebear: bool) -> Vec<(&'static str, String)> {
     vec![
         ("Version", env!("CARGO_PKG_VERSION").to_string()),
         ("Commit", build_info::GIT_COMMIT.to_string()),

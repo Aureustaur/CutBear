@@ -47,6 +47,12 @@ fn main() -> eframe::Result {
                 println!("CutBear {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            "--about" => {
+                for (label, value) in cutbear_ui::about_facts(false) {
+                    println!("{label}: {value}");
+                }
+                return Ok(());
+            }
             _ if arg.starts_with('-') => {}
             _ => {
                 let path = PathBuf::from(arg);
