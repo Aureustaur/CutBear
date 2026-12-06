@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **"Scale to fit cut area" in the does-not-fit banner.** One click scales the
+  artwork down so the job fits inside the cut area after its origin, then rebuilds
+  the preview in place, instead of sending the operator to Fit media and Origin.
 - **Rotation for Layout & cut.** The sheet has a rotation field plus 90°, -90° and
   0° buttons. The whole job is turned about its own centre before copies, the fit
   check and the preview, so a job that is too wide for the cut area can be cut on

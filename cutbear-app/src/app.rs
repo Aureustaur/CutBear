@@ -2572,10 +2572,13 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
         cut.layout_changed();
     }
 
-    if cut.preview.is_none()
-        && cut.tiling.is_none()
-        && let Some(error) = &cut.preview_error
-    {
+    let fit_error = if cut.preview.is_none() && cut.tiling.is_none() {
+        cut.preview_error.clone()
+    } else {
+        None
+    };
+    if let Some(error) = &fit_error {
+        let mut fit_now = false;
         egui::Frame::NONE
             .fill(Color32::from_rgb(54, 32, 32))
             .inner_margin(egui::Margin::same(8))
@@ -2589,13 +2592,24 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
                 ui.label(RichText::new(error).color(ERROR));
                 ui.label(
                     RichText::new(
-                        "Use Fit media to scale the artwork down, set Origin to 0, widen \
-                             the cut area in Placement, or tick Tile oversized.",
+                        "Or set Origin to 0, widen the cut area in Placement, or tick Tile \
+                         oversized.",
                     )
                     .small()
                     .color(look::muted(ui)),
                 );
+                fit_now = ui
+                    .button("Scale to fit cut area")
+                    .on_hover_text(
+                        "Scale the artwork down so it fits inside the cut area after the origin",
+                    )
+                    .clicked();
             });
+        if fit_now {
+            cut.fit_to_media(doc);
+            cut.layout_changed();
+            cut.ensure_preview(doc);
+        }
         ui.add_space(4.0);
     }
 

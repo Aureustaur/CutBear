@@ -8620,6 +8620,42 @@ mod tests {
     }
 
     #[test]
+    fn fitting_to_the_cut_area_clears_a_does_not_fit_error_with_an_origin() {
+        let mut doc = CanvasDoc::new_blank("Fit", 102, 52, None);
+        doc.dpi = 25.4;
+        let id = doc.add_raster_layer("Artwork");
+        let raster = doc
+            .layer_mut(id)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("raster layer");
+        for y in 0..52 {
+            for x in 0..102 {
+                raster.tiles.set_pixel(x, y, ColorRgba8::BLACK);
+            }
+        }
+        let mut state = CutBearState {
+            source: CutSourceMode::RasterTrace,
+            layout: CutLayout {
+                media_width_mm: 101.6,
+                media_height_mm: 52.0,
+                origin_x_mm: 5.0,
+                origin_y_mm: 5.0,
+                ..CutLayout::default()
+            },
+            ..CutBearState::default()
+        };
+
+        state.refresh_preview(&doc);
+        let error = state.preview_error.clone().expect("a placement error");
+        assert!(error.contains("origin"), "{error}");
+
+        state.fit_to_media(&doc);
+        state.refresh_preview(&doc);
+
+        assert!(state.preview.is_some(), "{:?}", state.preview_error);
+    }
+
+    #[test]
     fn origin_only_overflow_is_not_tiled() {
         let mut doc = CanvasDoc::new_blank("Fit", 100, 100, None);
         doc.dpi = 25.4;
