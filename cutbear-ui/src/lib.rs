@@ -3950,6 +3950,7 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         .color(muted(ui)),
     );
     show_dialect_tool_note(ui, &active);
+    show_motor_hold_note(ui, &active);
     changed
 }
 
@@ -3971,6 +3972,21 @@ fn show_dialect_tool_note(ui: &mut egui::Ui, profile: &CutterProfile) {
         RichText::new(note)
             .small()
             .color(Color32::from_rgb(225, 160, 80)),
+    );
+}
+
+/// Tells the operator that this machine's jobs hold their motors, so the
+/// carriage stays locked during the cut and frees up when the job ends.
+fn show_motor_hold_note(ui: &mut egui::Ui, profile: &CutterProfile) {
+    if profile.motor_hold_command().is_none() {
+        return;
+    }
+    ui.label(
+        RichText::new(
+            "This machine holds its motors for the job and releases them when it ends (!MC).",
+        )
+        .small()
+        .color(muted(ui)),
     );
 }
 
@@ -6538,6 +6554,7 @@ mod tests {
             serial: CAMM1_CM24.serial,
             protocol: Protocol::Gpgl,
             tool_commands: cutbear_core::profile::ToolCommands::SpAndForce,
+            motor_hold: false,
             note: String::new(),
         };
         state.set_machines(vec![machine], None);

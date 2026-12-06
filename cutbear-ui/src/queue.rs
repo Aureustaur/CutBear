@@ -70,6 +70,8 @@ pub struct SavedProfile {
     pub protocol: Protocol,
     #[serde(default)]
     pub tool_commands: cutbear_core::profile::ToolCommands,
+    #[serde(default)]
+    pub motor_hold: bool,
     pub setup_note: String,
 }
 
@@ -82,6 +84,7 @@ impl From<CutterProfile> for SavedProfile {
             serial: profile.serial,
             protocol: profile.protocol,
             tool_commands: profile.tool_commands,
+            motor_hold: profile.motor_hold,
             setup_note: profile.setup_note.to_string(),
         }
     }
@@ -99,6 +102,7 @@ impl SavedProfile {
                 serial: self.serial,
                 protocol: self.protocol,
                 tool_commands: self.tool_commands,
+                motor_hold: self.motor_hold,
             }
             .profile();
         }
@@ -112,6 +116,7 @@ impl SavedProfile {
             serial: self.serial,
             protocol: self.protocol,
             tool_commands: self.tool_commands,
+            motor_hold: self.motor_hold,
             setup_note: Box::leak(self.setup_note.into_boxed_str()),
             status_query: None,
         }

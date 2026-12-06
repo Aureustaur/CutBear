@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 use crate::protocols::Protocol;
 use crate::serial::{CM24_SERIAL_CONFIG, SerialConfig};
 use crate::status::{CAMM1_STATUS_QUERY, CutterStatusQuery};
-use crate::transport::CAMM_GL3_ABORT_COMMAND;
+use crate::transport::{
+    CAMM_GL3_ABORT_COMMAND, CAMM_GL3_MOTOR_HOLD_COMMAND, CAMM_GL3_MOTOR_RELEASE_COMMAND,
+};
 
 /// Cutting limits shared by built-in and custom machines.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -147,6 +149,15 @@ pub struct CutterProfile {
     /// Whether the profile selects tools with `SP` and sets force with `!FS`,
     /// or uses CAMM-GL III `!ST` and leaves force on the machine.
     pub tool_commands: ToolCommands,
+    /// Whether a job energises the motors with `!MC` first and releases them
+    /// with `!MC 0` when it ends.
+    ///
+    /// Off by default, because the instruction's effect depends on the model:
+    /// the CAMM-GL II manual calls it spindle motor control, where `!MC`
+    /// leaves the motor on and `!MC 0` keeps it off, while a third-party CM-24
+    /// guide reads `!MC 1` as holding the servo motors. A machine profile asks
+    /// for it with `motor_hold = on` only when that model wants it.
+    pub motor_hold: bool,
     /// Optional setup step the operator must perform on the cutter.
     pub setup_note: &'static str,
     /// Documented live status command, when the profile has one.
@@ -188,6 +199,27 @@ impl CutterProfile {
     /// machine, when its manual documents one.
     pub const fn abort_command(self) -> Option<&'static [u8]> {
         self.tool_commands.abort_command()
+    }
+
+    /// The motor-hold command this profile's jobs start with, when enabled.
+    ///
+    /// Only a profile that asked for `motor_hold` sends one, and only on the
+    /// CAMM-GL III dialect whose manual documents `!MC`.
+    pub const fn motor_hold_command(self) -> Option<&'static [u8]> {
+        if self.motor_hold && matches!(self.protocol, Protocol::Hpgl) {
+            Some(CAMM_GL3_MOTOR_HOLD_COMMAND)
+        } else {
+            None
+        }
+    }
+
+    /// The motor-release command written after the last path of a held job.
+    pub const fn motor_release_command(self) -> Option<&'static [u8]> {
+        if self.motor_hold && matches!(self.protocol, Protocol::Hpgl) {
+            Some(CAMM_GL3_MOTOR_RELEASE_COMMAND)
+        } else {
+            None
+        }
     }
 }
 
@@ -243,6 +275,10 @@ pub struct CustomCutter {
     /// existed.
     #[serde(default)]
     pub tool_commands: ToolCommands,
+    /// Whether jobs hold the motors with `!MC` until they end. A saved setting
+    /// without the key keeps the previous output, which held nothing.
+    #[serde(default)]
+    pub motor_hold: bool,
 }
 
 impl Default for CustomCutter {
@@ -252,6 +288,7 @@ impl Default for CustomCutter {
             serial: CM24_SERIAL_CONFIG,
             protocol: Protocol::Hpgl,
             tool_commands: ToolCommands::SpAndForce,
+            motor_hold: false,
         }
     }
 }
@@ -347,6 +384,7 @@ impl CustomCutter {
             serial: custom.serial,
             protocol: custom.protocol,
             tool_commands: custom.tool_commands,
+            motor_hold: custom.motor_hold,
             setup_note: CUSTOM_CUTTER_SETUP_NOTE,
             status_query: None,
         }
@@ -393,6 +431,7 @@ pub const CAMM1_CM12: CutterProfile = CutterProfile {
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
     tool_commands: ToolCommands::SpAndForce,
+    motor_hold: false,
     setup_note: "",
     status_query: Some(CAMM1_STATUS_QUERY),
 };
@@ -419,6 +458,7 @@ pub const CAMM1_CM24: CutterProfile = CutterProfile {
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
     tool_commands: ToolCommands::SpAndForce,
+    motor_hold: false,
     setup_note: "",
     status_query: Some(CAMM1_STATUS_QUERY),
 };
@@ -446,6 +486,7 @@ pub const CAMM1_GX24: CutterProfile = CutterProfile {
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
     tool_commands: ToolCommands::SpAndForce,
+    motor_hold: false,
     setup_note: "Set !FS CMD to ON in GX-24 soft mode (hold Left, Right, and MENU while powering on) so software force settings take effect.",
     status_query: Some(CAMM1_STATUS_QUERY),
 };
@@ -476,6 +517,7 @@ pub const PNC900: CutterProfile = CutterProfile {
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
     tool_commands: ToolCommands::Station,
+    motor_hold: false,
     setup_note: "Set the blade force with the front-panel slider; CAMM-GL III has no force command.",
     status_query: Some(CAMM1_STATUS_QUERY),
 };
@@ -661,6 +703,32 @@ mod tests {
     }
 
     #[test]
+    fn motors_are_held_only_when_a_profile_asks() {
+        for profile in CUTTER_PROFILES {
+            assert!(!profile.motor_hold, "{} holds nothing", profile.id);
+            assert_eq!(profile.motor_hold_command(), None);
+            assert_eq!(profile.motor_release_command(), None);
+        }
+
+        let held = CutterProfile {
+            motor_hold: true,
+            ..CAMM1_CM24
+        };
+        assert_eq!(held.motor_hold_command(), Some(&b"!MC;"[..]));
+        assert_eq!(held.motor_release_command(), Some(&b"!MC0;"[..]));
+
+        // `!MC` is a CAMM-GL III instruction, so another dialect sends none
+        // even when the flag is set.
+        let gpgl = CutterProfile {
+            protocol: Protocol::Gpgl,
+            motor_hold: true,
+            ..CAMM1_CM24
+        };
+        assert_eq!(gpgl.motor_hold_command(), None);
+        assert_eq!(gpgl.motor_release_command(), None);
+    }
+
+    #[test]
     fn the_pnc_900_is_the_station_select_machine() {
         assert_eq!(PNC900.tool_commands, ToolCommands::Station);
         assert!(!PNC900.sends_force(), "the force is a panel slider");
@@ -697,6 +765,7 @@ mod tests {
             },
             protocol: Protocol::Gpgl,
             tool_commands: ToolCommands::Station,
+            motor_hold: true,
         };
 
         let profile = custom.profile();
@@ -704,6 +773,10 @@ mod tests {
         assert_eq!(profile.id, CUSTOM_CUTTER_ID);
         assert_eq!(profile.protocol, Protocol::Gpgl);
         assert_eq!(profile.tool_commands, ToolCommands::Station);
+        assert!(profile.motor_hold);
+        // The setting survives, but a GP-GL job has no `!MC` to send.
+        assert_eq!(profile.motor_hold_command(), None);
+        assert_eq!(profile.motor_release_command(), None);
         assert_eq!(profile.units_per_mm, 20);
         assert_eq!(profile.max_media_width_mm, 610.0);
         assert_eq!(profile.max_media_length_mm, 1_500.0);

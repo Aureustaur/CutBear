@@ -96,6 +96,9 @@ struct SendPlan {
     /// the cutter's buffer when a job is cancelled, when the profile's manual
     /// documents one.
     abort: Option<&'static [u8]>,
+    /// `!MC 0`, written after a cancelled job that held its motors so the
+    /// carriage can be moved by hand again.
+    release: Option<&'static [u8]>,
     /// Whether the profile declares the CAMM-GL III `ESC.B` buffer query.
     queries_buffer: bool,
 }
@@ -242,6 +245,7 @@ where
     let plan = SendPlan {
         pen_up: pen_up_command(profile.protocol),
         abort: profile.abort_command(),
+        release: profile.motor_release_command(),
         queries_buffer: profile.queries_buffer(),
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -301,6 +305,7 @@ where
     let plan = SendPlan {
         pen_up: pen_up_command(profile.protocol),
         abort: profile.abort_command(),
+        release: profile.motor_release_command(),
         queries_buffer: profile.queries_buffer(),
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -332,6 +337,7 @@ fn run_flow<T: Transport>(
     let SendPlan {
         pen_up,
         abort,
+        release,
         queries_buffer,
     } = plan;
     let total_bytes: usize = streams.iter().flatten().map(String::len).sum();
@@ -350,19 +356,19 @@ fn run_flow<T: Transport>(
         let mut chunks = chunks.into_iter();
         let header = chunks.next().expect("encoded job includes a header");
         if cancel.load(Ordering::SeqCst) {
-            stop(&mut transport, pen_up, abort);
+            stop(&mut transport, pen_up, abort, release);
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
         if !wait_while_paused(&paused, &cancel, &tx, progress) {
-            stop(&mut transport, pen_up, abort);
+            stop(&mut transport, pen_up, abort, release);
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
         match write_chunk(&mut transport, &header, queries_buffer, &cancel) {
             Ok(true) => {}
             Ok(false) => {
-                stop(&mut transport, pen_up, abort);
+                stop(&mut transport, pen_up, abort, release);
                 let _ = tx.send(JobEvent::Cancelled(progress));
                 return;
             }
@@ -376,19 +382,19 @@ fn run_flow<T: Transport>(
 
         for chunk in chunks {
             if cancel.load(Ordering::SeqCst) {
-                stop(&mut transport, pen_up, abort);
+                stop(&mut transport, pen_up, abort, release);
                 let _ = tx.send(JobEvent::Cancelled(progress));
                 return;
             }
             if !wait_while_paused(&paused, &cancel, &tx, progress) {
-                stop(&mut transport, pen_up, abort);
+                stop(&mut transport, pen_up, abort, release);
                 let _ = tx.send(JobEvent::Cancelled(progress));
                 return;
             }
             match write_chunk(&mut transport, &chunk, queries_buffer, &cancel) {
                 Ok(true) => {}
                 Ok(false) => {
-                    stop(&mut transport, pen_up, abort);
+                    stop(&mut transport, pen_up, abort, release);
                     let _ = tx.send(JobEvent::Cancelled(progress));
                     return;
                 }
@@ -426,6 +432,7 @@ fn run_job<T: Transport>(
     let SendPlan {
         pen_up,
         abort,
+        release,
         queries_buffer,
     } = plan;
     let total_bytes = chunks.iter().map(String::len).sum();
@@ -439,7 +446,7 @@ fn run_job<T: Transport>(
     };
 
     if cancel.load(Ordering::SeqCst) {
-        stop(&mut transport, pen_up, abort);
+        stop(&mut transport, pen_up, abort, release);
         let _ = tx.send(JobEvent::Cancelled(progress));
         return;
     }
@@ -449,7 +456,7 @@ fn run_job<T: Transport>(
     match write_chunk(&mut transport, &header, queries_buffer, &cancel) {
         Ok(true) => {}
         Ok(false) => {
-            stop(&mut transport, pen_up, abort);
+            stop(&mut transport, pen_up, abort, release);
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
@@ -463,19 +470,19 @@ fn run_job<T: Transport>(
 
     for chunk in chunks.skip(completed_paths) {
         if cancel.load(Ordering::SeqCst) {
-            stop(&mut transport, pen_up, abort);
+            stop(&mut transport, pen_up, abort, release);
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
         if !wait_while_paused(&paused, &cancel, &tx, progress) {
-            stop(&mut transport, pen_up, abort);
+            stop(&mut transport, pen_up, abort, release);
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
         match write_chunk(&mut transport, &chunk, queries_buffer, &cancel) {
             Ok(true) => {}
             Ok(false) => {
-                stop(&mut transport, pen_up, abort);
+                stop(&mut transport, pen_up, abort, release);
                 let _ = tx.send(JobEvent::Cancelled(progress));
                 return;
             }
@@ -587,16 +594,22 @@ fn wait_for_buffer<T: Transport>(
 /// buffer, so the machine stops instead of cutting everything already
 /// streamed. The best-effort pen-up follows so the blade is lifted. A profile
 /// without a documented abort gets the pen-up alone, which is what every
-/// profile got before.
+/// profile got before. A job that held its motors then releases them, so the
+/// carriage can be moved by hand without power-cycling the cutter.
 fn stop<T: Transport>(
     transport: &mut T,
     pen_up: Option<&'static [u8]>,
     abort: Option<&'static [u8]>,
+    release: Option<&'static [u8]>,
 ) {
     if let Some(command) = abort {
         let _ = transport.write_all(command);
     }
     let _ = transport.park(pen_up);
+    if let Some(command) = release {
+        let _ = transport.write_all(command);
+        let _ = transport.flush();
+    }
 }
 
 /// Best-effort pen-up after a stop or transport failure. The park failure is
@@ -1090,6 +1103,9 @@ mod tests {
         blocked_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("worker should reach the first path");
+        // Cancel before releasing the blocked write, so the worker sees the
+        // flag at its next chunk boundary instead of racing to the last path.
+        handle.cancel();
         let dropped = thread::spawn(move || drop(handle));
         release_tx.send(()).expect("release worker");
         dropped.join().expect("drop should join the worker");
@@ -1124,6 +1140,9 @@ mod tests {
         blocked_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("worker should reach the first path");
+        // Cancel before releasing the blocked write, so the worker sees the
+        // flag at its next chunk boundary instead of racing to the last path.
+        handle.cancel();
         let dropped = thread::spawn(move || drop(handle));
         release_tx.send(()).expect("release worker");
         dropped.join().expect("drop should join the worker");
@@ -1133,6 +1152,45 @@ mod tests {
             bytes.ends_with(b"\x1b.KPU;"),
             "the ESC.K abort precedes the pen-up: {:?}",
             String::from_utf8_lossy(&bytes)
+        );
+    }
+
+    #[test]
+    fn cancelling_a_held_job_releases_its_motors() {
+        let profile = CutterProfile {
+            motor_hold: true,
+            ..PNC900
+        };
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let transport = GatedTransport {
+            written: Arc::clone(&written),
+            writes: Arc::new(AtomicUsize::new(0)),
+            blocked: blocked_tx,
+            release: release_rx,
+        };
+
+        let handle = spawn_job(profile, two_path_job(), transport).expect("worker should start");
+        blocked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker should reach the first path");
+        // Cancel before releasing the blocked write, so the worker sees the
+        // flag at its next chunk boundary instead of racing to the last path.
+        handle.cancel();
+        let dropped = thread::spawn(move || drop(handle));
+        release_tx.send(()).expect("release worker");
+        dropped.join().expect("drop should join the worker");
+
+        let bytes = written.lock().expect("recording lock poisoned");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            bytes.ends_with(b"!MC0;"),
+            "a cancelled held job releases its motors: {text:?}"
+        );
+        assert!(
+            text.contains("!MC;"),
+            "the held job energised its motors first: {text:?}"
         );
     }
 

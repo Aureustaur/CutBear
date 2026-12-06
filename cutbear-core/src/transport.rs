@@ -20,6 +20,17 @@ pub const DMPL_PARK_COMMAND: &[u8] = b"P0,U0,0,Z ";
 /// streamed into its buffer.
 pub const CAMM_GL3_ABORT_COMMAND: &[u8] = b"\x1b.K";
 
+/// `!MC`, the CAMM-GL III motor control instruction, in its "motor on" form.
+///
+/// The CAMM-GL II programmer's manual lists `!MC` among the mode1/mode2
+/// common instructions as "Motor Control": `!MC` (or any non-zero parameter)
+/// leaves the motor energised, and `!MC 0` keeps it from activating. A profile
+/// opts into it with `motor_hold`; without that it is never sent.
+pub const CAMM_GL3_MOTOR_HOLD_COMMAND: &[u8] = b"!MC;";
+
+/// `!MC 0`, which releases the motor at the end of a held job.
+pub const CAMM_GL3_MOTOR_RELEASE_COMMAND: &[u8] = b"!MC0;";
+
 /// The best-effort pen-up command for a dialect, or `None` when lifting the
 /// blade needs no command. GP-GL only lifts at its next `M` move, so sending
 /// an HP-GL `PU;` to a GP-GL machine would be a foreign command.

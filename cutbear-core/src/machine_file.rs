@@ -27,6 +27,13 @@
 //! only when its own manual or a capture confirms that reading, because other
 //! CAMM-GL III documentation describes `!ST` differently.
 //!
+//! `motor_hold = on` makes each CAMM-GL III job start with `!MC` and end with
+//! `!MC 0`, holding the motors while the paths run and releasing them
+//! afterwards. It defaults to `off`: the CAMM-GL II manual lists `!MC` as
+//! spindle motor control (`!MC 0` keeps the motor off), while a third-party
+//! CM-24 guide reads `!MC 1` as servo hold, so a machine file asks for it only
+//! when that model wants it. The PNC-900 manual documents no `!MC`.
+//!
 //! Every key is optional except `id` and `name`; a missing value keeps the
 //! CAMM-1 default, and a file without `protocol` keeps the HP-GL / CAMM-GL
 //! output this build sent before the key existed. Unknown keys are ignored so
@@ -66,6 +73,8 @@ pub struct MachineProfile {
     pub protocol: Protocol,
     /// Whether the machine takes `SP` and `!FS`, or CAMM-GL III `!ST`.
     pub tool_commands: ToolCommands,
+    /// Whether jobs hold the motors with `!MC` until they end.
+    pub motor_hold: bool,
     /// Setup step the operator must perform on the machine.
     pub note: String,
 }
@@ -80,6 +89,7 @@ impl MachineProfile {
         let mut serial = CM24_SERIAL_CONFIG;
         let mut protocol = Protocol::Hpgl;
         let mut tool_commands = ToolCommands::SpAndForce;
+        let mut motor_hold = false;
 
         for (index, raw) in source.lines().enumerate() {
             let line_number = index + 1;
@@ -131,6 +141,7 @@ impl MachineProfile {
                 "tool_commands" => {
                     tool_commands = tool_commands_value(value, line_number)?;
                 }
+                "motor_hold" => motor_hold = on_off_value(value, line_number)?,
                 "write_timeout_ms" => {
                     let millis: u64 = unsigned(key.as_str(), value, line_number)?;
                     serial.write_timeout = Duration::from_millis(millis);
@@ -156,6 +167,7 @@ impl MachineProfile {
             serial,
             protocol,
             tool_commands,
+            motor_hold,
             note,
         })
     }
@@ -167,6 +179,7 @@ impl MachineProfile {
             serial: self.serial,
             protocol: self.protocol,
             tool_commands: self.tool_commands,
+            motor_hold: self.motor_hold,
         }
     }
 }
@@ -272,6 +285,18 @@ fn tool_commands_value(value: &str, line: usize) -> Result<ToolCommands, Machine
         value: value.to_string(),
         line,
     })
+}
+
+fn on_off_value(value: &str, line: usize) -> Result<bool, MachineFileError> {
+    match value.to_ascii_lowercase().as_str() {
+        "on" | "yes" | "true" => Ok(true),
+        "off" | "no" | "false" => Ok(false),
+        other => Err(MachineFileError::NotAChoice {
+            key: "motor_hold".to_string(),
+            value: other.to_string(),
+            line,
+        }),
+    }
 }
 
 fn protocol_value(value: &str, line: usize) -> Result<Protocol, MachineFileError> {
@@ -574,7 +599,31 @@ note = Press ENTER to leave the menu.
                 serial: CM24_SERIAL_CONFIG,
                 protocol: Protocol::Hpgl,
                 tool_commands: ToolCommands::SpAndForce,
+                motor_hold: false,
                 note: String::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_profile_holds_its_motors_only_when_it_asks() {
+        let held = MachineProfile::parse(
+            "id = holder\nname = Holder\ntool_commands = camm-gl3\nmotor_hold = on\n",
+        )
+        .expect("motor_hold should parse");
+        assert!(held.motor_hold);
+        assert!(held.cutter().profile().motor_hold);
+
+        let quiet =
+            MachineProfile::parse("id = quiet\nname = Quiet\n").expect("defaults should parse");
+        assert!(!quiet.motor_hold, "a profile holds nothing by default");
+
+        assert_eq!(
+            MachineProfile::parse("id = a\nname = A\nmotor_hold = maybe\n"),
+            Err(MachineFileError::NotAChoice {
+                key: "motor_hold".to_string(),
+                value: "maybe".to_string(),
+                line: 3,
             })
         );
     }

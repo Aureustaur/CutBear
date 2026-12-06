@@ -31,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Capture, the colour queue, the score-and-cut queue, the test square, the
   handoff to the standalone app and Refresh preview. While a job runs the same
   row carries Cancel and Pause.
+- An optional `motor_hold` machine-profile setting: a CAMM-GL III job that
+  asks for it starts with `!MC`, releases the motors with `!MC 0` when its
+  last path is buffered, and releases them on cancel as well. It is off
+  unless a profile asks for it, and the cut settings note when the active
+  machine holds its motors.
 - Cancelling a CAMM-GL III job sends the documented `ESC.K` abort before the
   pen-up, so the cutter ends the instruction in progress and clears its buffer
   instead of finishing every path already streamed into it; a transport

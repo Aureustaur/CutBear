@@ -45,14 +45,21 @@ pub fn encode_job_chunks(
         });
     }
 
+    // A profile that holds its motors energises them in the header; the
+    // `!MC 0` release goes at the end of the last path chunk below, so the
+    // chunk count still matches the path count a canceller skips through.
+    let motor_hold = profile
+        .motor_hold_command()
+        .map(String::from_utf8_lossy)
+        .unwrap_or_default();
     let header = match profile.tool_commands {
         ToolCommands::SpAndForce => format!(
-            "IN;PU;SP{};!FS{};VS{};PA;",
+            "IN;PU;{motor_hold}SP{};!FS{};VS{};PA;",
             job.tool_station, job.settings.force_gf, speed_cm_s
         ),
         // CAMM-GL III numbers its tools from zero and has no force command.
         ToolCommands::Station => format!(
-            "IN;PU;!ST{};VS{};PA;",
+            "IN;PU;{motor_hold}!ST{};VS{};PA;",
             job.tool_station.saturating_sub(1),
             speed_cm_s
         ),
@@ -67,6 +74,10 @@ pub fn encode_job_chunks(
             encode_polyline(profile, polyline, &mut chunk)?;
             chunks.push(chunk);
         }
+    }
+
+    if let (Some(release), Some(last)) = (profile.motor_release_command(), chunks.last_mut()) {
+        last.push_str(&String::from_utf8_lossy(release));
     }
 
     Ok(chunks)
@@ -278,6 +289,37 @@ mod tests {
         assert!(
             stream.starts_with("IN;PU;!ST0;VS10;PA;"),
             "unexpected header: {stream}"
+        );
+    }
+
+    #[test]
+    fn a_held_profile_energises_and_releases_its_motors() {
+        let profile = CutterProfile {
+            motor_hold: true,
+            ..CAMM1_CM24
+        };
+        let job = square_job().with_passes(2);
+
+        let stream = encode_job(&profile, &job).expect("a held job should encode");
+
+        assert!(
+            stream.starts_with("IN;PU;!MC;SP1;!FS80;"),
+            "unexpected header: {stream}"
+        );
+        assert!(
+            stream.ends_with("!MC0;"),
+            "the job should release its motors: {stream}"
+        );
+
+        let chunks = encode_job_chunks(&profile, &job).expect("the held job should chunk");
+        assert_eq!(chunks.len(), 3, "a header and one chunk per path");
+        assert!(
+            chunks[2].ends_with("!MC0;"),
+            "the release rides the last path"
+        );
+        assert!(
+            !chunks[1].contains("!MC0;"),
+            "no path before the last releases the motors"
         );
     }
 

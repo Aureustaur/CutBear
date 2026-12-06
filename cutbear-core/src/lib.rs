@@ -94,8 +94,9 @@ pub use status::{
     CutterStatusQuery, parse_camm1_status, parse_remaining_buffer,
 };
 pub use transport::{
-    CAMM_GL3_ABORT_COMMAND, DMPL_PARK_COMMAND, MockTransport, MockTransportError, PEN_UP_COMMAND,
-    Transport, pen_up_command,
+    CAMM_GL3_ABORT_COMMAND, CAMM_GL3_MOTOR_HOLD_COMMAND, CAMM_GL3_MOTOR_RELEASE_COMMAND,
+    DMPL_PARK_COMMAND, MockTransport, MockTransportError, PEN_UP_COMMAND, Transport,
+    pen_up_command,
 };
 pub use transports::{TcpTransport, cups_queues, send_cups_raw, write_protocol_file};
 pub use units::CutUnits;
