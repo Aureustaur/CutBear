@@ -488,6 +488,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A tiled job showed an empty sheet.** The Layout & cut sheet only knew how
+  to draw the single-sheet preview, so once a job was tiled (or the fit check sent
+  it to tiling) the sheet stayed blank and changing Instances appeared to do
+  nothing. The sheet now draws the selected tiled sheet, with a "Sheet 1 of N"
+  pager above it and the sheet number in the caption.
 - **Tiled jobs failed whenever the origin was not zero.** Every sheet was cut at
   the full cut-area width and then shifted by the single-sheet origin, so the last
   tile overflowed and the whole job reported "does not fit" (for example 107 mm on

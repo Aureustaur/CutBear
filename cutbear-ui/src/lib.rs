@@ -8696,6 +8696,23 @@ mod tests {
         assert_eq!(state.preview_error, None);
         let tiling = state.tiling.as_ref().expect("the copies tile");
         assert!(tiling.sheets.len() > 1, "{}", tiling.sheets.len());
+        for sheet in &tiling.sheets {
+            for path in &sheet.job.polylines {
+                for point in &path.points {
+                    assert!(
+                        point.x >= -0.01
+                            && point.y >= -0.01
+                            && point.x <= sheet.width_mm + 0.01
+                            && point.y <= sheet.height_mm + 0.01,
+                        "({}, {}) outside {} x {}",
+                        point.x,
+                        point.y,
+                        sheet.width_mm,
+                        sheet.height_mm
+                    );
+                }
+            }
+        }
     }
 
     #[test]

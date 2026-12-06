@@ -2545,6 +2545,31 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
         cut.layout_changed();
     }
 
+    let sheet_count = cut.tiling.as_ref().map_or(0, |tiling| tiling.sheets.len());
+    if sheet_count > 1 {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .small_button("Previous sheet")
+                .on_hover_text("The sheet before this one")
+                .clicked()
+            {
+                cut.sheet_index = cut.sheet_index.saturating_sub(1);
+            }
+            ui.label(format!(
+                "Sheet {} of {}",
+                cut.sheet_index.min(sheet_count - 1) + 1,
+                sheet_count
+            ));
+            if ui
+                .small_button("Next sheet")
+                .on_hover_text("The next sheet in the tiled job")
+                .clicked()
+            {
+                cut.sheet_index = (cut.sheet_index + 1).min(sheet_count - 1);
+            }
+        });
+    }
+
     let fit_error = if cut.preview.is_none() && cut.tiling.is_none() {
         cut.preview_error.clone()
     } else {
@@ -2684,21 +2709,28 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
         )
     };
 
-    if let Some(plan) = cut.preview.as_ref() {
-        for path in &plan.job.polylines {
-            let mut points: Vec<egui::Pos2> =
-                path.points.iter().map(|p| project(p.x, p.y)).collect();
-            if points.len() < 2 {
-                continue;
-            }
-            if path.closed {
-                points.push(points[0]);
-            }
-            painter.add(egui::Shape::line(
-                points,
-                Stroke::new(1.2, Color32::from_rgb(32, 32, 30)),
-            ));
+    // A tiled job has no single-sheet preview, so the sheet shows the selected
+    // tile; the pager above the sheet moves between them.
+    let drawn_paths: &[cutbear_plotter::Polyline] = if let Some(tiling) = cut.tiling.as_ref() {
+        let index = cut.sheet_index.min(tiling.sheets.len().saturating_sub(1));
+        &tiling.sheets[index].job.polylines
+    } else if let Some(plan) = cut.preview.as_ref() {
+        &plan.job.polylines
+    } else {
+        &[]
+    };
+    for path in drawn_paths {
+        let mut points: Vec<egui::Pos2> = path.points.iter().map(|p| project(p.x, p.y)).collect();
+        if points.len() < 2 {
+            continue;
         }
+        if path.closed {
+            points.push(points[0]);
+        }
+        painter.add(egui::Shape::line(
+            points,
+            Stroke::new(1.2, Color32::from_rgb(32, 32, 30)),
+        ));
     }
 
     let (art_width_mm, art_height_mm) = artwork_size_mm(doc, cut.layout);
@@ -2706,11 +2738,24 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
     painter.text(
         pos2(sheet_rect.center().x, sheet_rect.bottom() + 6.0),
         Align2::CENTER_TOP,
-        format!(
-            "{} vinyl · {} cut area",
-            layout_dimension(units, full_width),
-            layout_dimension(units, cut_width)
-        ),
+        {
+            let sheet = cut
+                .tiling
+                .as_ref()
+                .map(|tiling| {
+                    format!(
+                        "sheet {} of {} · ",
+                        cut.sheet_index.min(tiling.sheets.len().saturating_sub(1)) + 1,
+                        tiling.sheets.len()
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                "{sheet}{} vinyl · {} cut area",
+                layout_dimension(units, full_width),
+                layout_dimension(units, cut_width)
+            )
+        },
         FontId::proportional(14.0),
         look::text(ui),
     );
