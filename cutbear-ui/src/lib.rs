@@ -3384,7 +3384,7 @@ pub fn about_facts(host_is_imagebear: bool) -> Vec<(&'static str, String)> {
             }
             .to_string(),
         ),
-        ("Cutter language", "HPGL".to_string()),
+        ("Cutter language", "CAMM-GL III".to_string()),
         (
             "Imports",
             "RPSD, PSD, SVG, PDF, DXF, EPS, images".to_string(),
@@ -3949,19 +3949,23 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         .small()
         .color(muted(ui)),
     );
-    show_dialect_tool_note(ui, active.protocol);
+    show_dialect_tool_note(ui, &active);
     changed
 }
 
-/// Explains a tool setting the active dialect cannot transmit. GP-GL sends a
-/// speed level only and DMPL sends neither, so an operator should not expect
-/// the force or speed control to have an effect.
-fn show_dialect_tool_note(ui: &mut egui::Ui, protocol: Protocol) {
-    let note = match (protocol.sends_force(), protocol.sends_speed()) {
-        (true, true) => return,
-        (false, true) => "GP-GL sends the speed level only; set the cutting force on the cutter.",
-        (false, false) => "DMPL sends neither force nor speed; set both on the cutter.",
-        (true, false) => "This dialect does not send a cutting speed; set it on the cutter.",
+/// Explains a tool setting the active profile cannot transmit. GP-GL sends a
+/// speed level only, DMPL sends neither, and a CAMM-GL III profile leaves the
+/// force on the machine, so an operator should not expect the force or speed
+/// control to have an effect.
+fn show_dialect_tool_note(ui: &mut egui::Ui, profile: &CutterProfile) {
+    let note = if !profile.protocol.sends_speed() {
+        "This dialect sends neither force nor speed; set both on the cutter."
+    } else if !profile.protocol.sends_force() {
+        "GP-GL sends the speed level only; set the cutting force on the cutter."
+    } else if !profile.tool_commands.sends_force() {
+        "CAMM-GL III !ST selects the tool and the cutter keeps its own force setting; set the cutting force there."
+    } else {
+        return;
     };
     ui.label(
         RichText::new(note)
@@ -4052,7 +4056,7 @@ fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
                             .update_while_editing(false)
                             .suffix(" stations"),
                     )
-                    .on_disabled_hover_text("Only HP-GL / CAMM-GL selects tool stations")
+                    .on_disabled_hover_text("Only CAMM-GL III selects tool stations")
                     .changed();
                 ui.end_row();
 
@@ -4179,7 +4183,8 @@ fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         .small()
         .color(muted(ui)),
     );
-    show_dialect_tool_note(ui, state.custom().protocol);
+    let custom_profile = state.profile();
+    show_dialect_tool_note(ui, &custom_profile);
     if changed {
         state.apply_custom_edits();
     }
@@ -6532,6 +6537,7 @@ mod tests {
             limits: CAMM1_CM24.limits,
             serial: CAMM1_CM24.serial,
             protocol: Protocol::Gpgl,
+            tool_commands: cutbear_core::profile::ToolCommands::SpAndForce,
             note: String::new(),
         };
         state.set_machines(vec![machine], None);

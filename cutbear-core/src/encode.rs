@@ -1,19 +1,20 @@
-//! Absolute HP-GL command encoding.
+//! Absolute CAMM-GL III command encoding.
 
 use std::fmt::Write;
 
 use crate::error::PlotterError;
 use crate::model::{CutJob, Point, Polyline};
-use crate::profile::CutterProfile;
+use crate::profile::{CutterProfile, ToolCommands};
 use crate::protocols::{Protocol, encode_protocol};
 use crate::transport::{Transport, pen_up_command};
 
-/// Encodes one job as an absolute CAMM-GL command stream.
+/// Encodes one job as an absolute CAMM-GL III command stream.
 ///
-/// The stream initializes the plotter, selects the job's tool station with
-/// `SP`, sets force with `!FS`, sets speed with `VS` in centimetres per
-/// second, switches to absolute mode, and emits `PU`/`PD` moves in plotter
-/// units.
+/// The stream initializes the plotter, selects the job's tool station, sets
+/// speed with `VS` in centimetres per second, switches to absolute mode, and
+/// emits `PU`/`PD` moves in plotter units. A profile that takes the HP-GL
+/// extensions selects the station with `SP` and sets force with `!FS`; a
+/// CAMM-GL III profile selects it with `!ST` and sends no force.
 pub fn encode_job(profile: &CutterProfile, job: &CutJob) -> Result<String, PlotterError> {
     Ok(encode_job_chunks(profile, job)?.concat())
 }
@@ -39,10 +40,18 @@ pub fn encode_job_chunks(
         });
     }
 
-    let header = format!(
-        "IN;PU;SP{};!FS{};VS{};PA;",
-        job.tool_station, job.settings.force_gf, speed_cm_s
-    );
+    let header = match profile.tool_commands {
+        ToolCommands::SpAndForce => format!(
+            "IN;PU;SP{};!FS{};VS{};PA;",
+            job.tool_station, job.settings.force_gf, speed_cm_s
+        ),
+        // CAMM-GL III numbers its tools from zero and has no force command.
+        ToolCommands::Station => format!(
+            "IN;PU;!ST{};VS{};PA;",
+            job.tool_station.saturating_sub(1),
+            speed_cm_s
+        ),
+    };
     let passes = job.passes.clamp(1, 10) as usize;
     let mut chunks = Vec::with_capacity(job.polylines.len().saturating_mul(passes) + 1);
     chunks.push(header);
@@ -215,6 +224,46 @@ mod tests {
         let stream = encode_job(&profile, &job).expect("station 2 should encode");
 
         assert!(stream.starts_with("IN;PU;SP2;!FS80;"));
+    }
+
+    #[test]
+    fn a_camm_gl3_profile_selects_its_tool_station_with_st() {
+        let profile = CutterProfile {
+            limits: crate::CutterLimits {
+                tool_stations: 2,
+                ..CAMM1_CM24.limits
+            },
+            tool_commands: ToolCommands::Station,
+            ..CAMM1_CM24
+        };
+        let job = square_job().with_tool_station(2);
+
+        let stream = encode_job(&profile, &job).expect("station 2 should encode");
+
+        assert!(
+            stream.starts_with("IN;PU;!ST1;VS10;PA;"),
+            "unexpected header: {stream}"
+        );
+        assert!(
+            !stream.contains("!FS"),
+            "force should not be sent: {stream}"
+        );
+        assert!(!stream.contains("SP"), "SP should not be sent: {stream}");
+    }
+
+    #[test]
+    fn a_camm_gl3_profile_numbers_the_first_station_zero() {
+        let profile = CutterProfile {
+            tool_commands: ToolCommands::Station,
+            ..CAMM1_CM24
+        };
+
+        let stream = encode_job(&profile, &square_job()).expect("station 1 should encode");
+
+        assert!(
+            stream.starts_with("IN;PU;!ST0;VS10;PA;"),
+            "unexpected header: {stream}"
+        );
     }
 
     #[test]

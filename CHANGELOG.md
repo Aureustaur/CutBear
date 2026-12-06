@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Capture, the colour queue, the score-and-cut queue, the test square, the
   handoff to the standalone app and Refresh preview. While a job runs the same
   row carries Cancel and Pause.
+- A `tool_commands` key for machine profile files: `sp-and-force` (the default,
+  `SP` and `!FS`) or `camm-gl3`, which selects the tool with `!ST` and sends no
+  force at all, for machines whose CAMM-GL III firmware has no force command.
 - While a job is running the cutter panel leads with what the machine is doing:
   the machine name, a progress bar of paths sent, the estimated time left at
   the job's speed, and the current status, with the outcome staying there once
@@ -53,6 +56,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   moved from the Job section to the Send stage beside the preflight.
 - Set up no longer carries the job summary or the preflight list; it ends on
   Recent jobs until the Cut stage's history takes them.
+- The cutter language reads **CAMM-GL III** in the About facts and on the
+  command selector instead of HP-GL, which is what the manuals call the Roland
+  instruction system the built-in profiles use.
+- `SP` and `!FS` are per-profile capabilities rather than assumptions: the
+  built-in CM-12, CM-24 and GX-24 profiles keep sending them unchanged, and a
+  CAMM-GL III profile selects its tool with `!ST` (numbered from zero) and
+  leaves the force on the machine, with the cutter panel saying so.
 
 - The standalone app sets its own text sizes instead of taking egui's 14 px
   body: body text is 16 px, buttons 15 px, small text 13 px, monospace 14 px,

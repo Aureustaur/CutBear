@@ -58,6 +58,46 @@ impl Default for CutterLimits {
     }
 }
 
+/// Which tool instructions a profile's firmware understands.
+///
+/// CAMM-GL III documents `!ST` for picking a tool station and has no force
+/// instruction at all; the Roland CAMM-1 CM and GX series also accept the
+/// HP-GL `SP` and `!FS` extensions. A profile says which of the two it sends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolCommands {
+    /// HP-GL `SP` selects the station and `!FS` sets the cutting force.
+    #[default]
+    SpAndForce,
+    /// CAMM-GL III `!ST` selects the station, and the force stays on the
+    /// machine's own control.
+    Station,
+}
+
+impl ToolCommands {
+    /// Stable key used by machine profile files.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::SpAndForce => "sp-and-force",
+            Self::Station => "camm-gl3",
+        }
+    }
+
+    /// Parses a machine profile's `tool_commands` value.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "sp-and-force" | "sp" | "hpgl" | "hp-gl" => Some(Self::SpAndForce),
+            "camm-gl3" | "cammgl3" | "station" | "!st" => Some(Self::Station),
+            _ => None,
+        }
+    }
+
+    /// Whether the force travels on the wire.
+    pub const fn sends_force(self) -> bool {
+        matches!(self, Self::SpAndForce)
+    }
+}
+
 /// A cutter's command, connection, and physical limits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CutterProfile {
@@ -71,6 +111,9 @@ pub struct CutterProfile {
     pub serial: SerialConfig,
     /// Command dialect this machine accepts.
     pub protocol: Protocol,
+    /// Whether the profile selects tools with `SP` and sets force with `!FS`,
+    /// or uses CAMM-GL III `!ST` and leaves force on the machine.
+    pub tool_commands: ToolCommands,
     /// Optional setup step the operator must perform on the cutter.
     pub setup_note: &'static str,
     /// Documented live status command, when the profile has one.
@@ -92,6 +135,15 @@ impl CutterProfile {
             force_gf: self.limits.default_force_gf,
             speed_mm_s: self.limits.default_speed_mm_s,
         }
+    }
+
+    /// Whether a job on this profile puts cutting force on the wire.
+    ///
+    /// A dialect may not carry force at all, and a CAMM-GL III machine sets it
+    /// on its own control, so both have to agree before the force control
+    /// reaches the cutter.
+    pub const fn sends_force(self) -> bool {
+        self.protocol.sends_force() && self.tool_commands.sends_force()
     }
 }
 
@@ -142,6 +194,11 @@ pub struct CustomCutter {
     /// keeps the HP-GL output this build sent before the field existed.
     #[serde(default, deserialize_with = "deserialize_protocol_lenient")]
     pub protocol: Protocol,
+    /// Tool instructions this machine accepts. A saved setting without the key
+    /// keeps the `SP` and `!FS` output this build sent before the field
+    /// existed.
+    #[serde(default)]
+    pub tool_commands: ToolCommands,
 }
 
 impl Default for CustomCutter {
@@ -150,6 +207,7 @@ impl Default for CustomCutter {
             limits: CutterLimits::default(),
             serial: CM24_SERIAL_CONFIG,
             protocol: Protocol::Hpgl,
+            tool_commands: ToolCommands::SpAndForce,
         }
     }
 }
@@ -244,6 +302,7 @@ impl CustomCutter {
             limits: custom.limits,
             serial: custom.serial,
             protocol: custom.protocol,
+            tool_commands: custom.tool_commands,
             setup_note: CUSTOM_CUTTER_SETUP_NOTE,
             status_query: None,
         }
@@ -289,6 +348,7 @@ pub const CAMM1_CM12: CutterProfile = CutterProfile {
     },
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
+    tool_commands: ToolCommands::SpAndForce,
     setup_note: "",
     status_query: Some(CAMM1_STATUS_QUERY),
 };
@@ -314,6 +374,7 @@ pub const CAMM1_CM24: CutterProfile = CutterProfile {
     },
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
+    tool_commands: ToolCommands::SpAndForce,
     setup_note: "",
     status_query: Some(CAMM1_STATUS_QUERY),
 };
@@ -340,6 +401,7 @@ pub const CAMM1_GX24: CutterProfile = CutterProfile {
     },
     serial: CM24_SERIAL_CONFIG,
     protocol: Protocol::Hpgl,
+    tool_commands: ToolCommands::SpAndForce,
     setup_note: "Set !FS CMD to ON in GX-24 soft mode (hold Left, Right, and MENU while powering on) so software force settings take effect.",
     status_query: Some(CAMM1_STATUS_QUERY),
 };
@@ -466,6 +528,8 @@ mod tests {
             assert!(profile.default_speed_mm_s <= profile.max_speed_mm_s);
             assert!(profile.serial.baud_rate > 0);
             assert_eq!(profile.protocol, Protocol::Hpgl);
+            assert_eq!(profile.tool_commands, ToolCommands::SpAndForce);
+            assert!(profile.sends_force());
             assert!(profile.status_query.is_some());
         }
     }
@@ -496,6 +560,29 @@ mod tests {
     }
 
     #[test]
+    fn tool_commands_name_their_machine_file_keys() {
+        for commands in [ToolCommands::SpAndForce, ToolCommands::Station] {
+            assert_eq!(ToolCommands::from_key(commands.key()), Some(commands));
+        }
+        assert_eq!(
+            ToolCommands::from_key("CAMM-GL3"),
+            Some(ToolCommands::Station)
+        );
+        assert_eq!(ToolCommands::from_key("klingon"), None);
+    }
+
+    #[test]
+    fn a_camm_gl3_profile_leaves_force_on_the_machine() {
+        let profile = CutterProfile {
+            tool_commands: ToolCommands::Station,
+            ..CAMM1_CM24
+        };
+
+        assert!(!profile.sends_force(), "!ST profiles send no force");
+        assert_eq!(CAMM1_CM24.tool_commands, ToolCommands::SpAndForce);
+    }
+
+    #[test]
     fn profiles_can_be_found_by_id() {
         assert_eq!(cutter_profile(CAMM1_CM24.id), Some(&CAMM1_CM24));
         assert_eq!(cutter_profile(CAMM1_GX24.id), Some(&CAMM1_GX24));
@@ -521,12 +608,14 @@ mod tests {
                 ..CM24_SERIAL_CONFIG
             },
             protocol: Protocol::Gpgl,
+            tool_commands: ToolCommands::Station,
         };
 
         let profile = custom.profile();
 
         assert_eq!(profile.id, CUSTOM_CUTTER_ID);
         assert_eq!(profile.protocol, Protocol::Gpgl);
+        assert_eq!(profile.tool_commands, ToolCommands::Station);
         assert_eq!(profile.units_per_mm, 20);
         assert_eq!(profile.max_media_width_mm, 610.0);
         assert_eq!(profile.max_media_length_mm, 1_500.0);

@@ -31,6 +31,7 @@ fn half_scale_profile() -> CutterProfile {
         },
         serial: CAMM1_CM24.serial,
         protocol: Protocol::Hpgl,
+        tool_commands: cutbear_core::profile::ToolCommands::SpAndForce,
         setup_note: "",
         status_query: None,
     }

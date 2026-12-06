@@ -1,6 +1,7 @@
 //! Plotter protocol encoders.
 //!
-//! HP-GL/CAMM-GL is the production path used by the existing Roland profiles.
+//! CAMM-GL III (the Roland instruction system, compatible with HP-GL) is the
+//! production path used by the existing Roland profiles.
 //! GP-GL and DMPL are provided for machines that accept those dialects; both
 //! are marked experimental until verified on hardware.
 
@@ -16,7 +17,7 @@ use crate::profile::CutterProfile;
 /// Command dialect sent to a cutter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Protocol {
-    /// HP-GL / CAMM-GL, the existing Roland command stream.
+    /// CAMM-GL III, the Roland instruction system used by the built-in profiles.
     #[default]
     Hpgl,
     /// Graphtec GP-GL.
@@ -29,7 +30,7 @@ impl Protocol {
     /// Short label for the UI and CLI.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Hpgl => "HP-GL / CAMM-GL",
+            Self::Hpgl => "CAMM-GL III",
             Self::Gpgl => "GP-GL (Graphtec, experimental)",
             Self::Dmpl => "DMPL (Houston Instruments, experimental)",
         }
@@ -38,7 +39,7 @@ impl Protocol {
     /// Compact label for a menu or a one-line readout.
     pub const fn short_label(self) -> &'static str {
         match self {
-            Self::Hpgl => "HP-GL",
+            Self::Hpgl => "CAMM-GL III",
             Self::Gpgl => "GP-GL",
             Self::Dmpl => "DMPL",
         }
@@ -69,7 +70,7 @@ impl Protocol {
     /// Parses a protocol key.
     pub fn from_key(key: &str) -> Option<Self> {
         match key.trim().to_ascii_lowercase().as_str() {
-            "hpgl" | "hp-gl" | "camm-gl" | "cammgl" => Some(Self::Hpgl),
+            "hpgl" | "hp-gl" | "camm-gl" | "cammgl" | "camm-gl3" | "cammgl3" => Some(Self::Hpgl),
             "gpgl" | "gp-gl" => Some(Self::Gpgl),
             "dmpl" | "dm/pl" => Some(Self::Dmpl),
             _ => None,
@@ -295,6 +296,13 @@ mod tests {
         let dmpl = encode_protocol(Protocol::Dmpl, &CAMM1_CM24, &cut).unwrap();
         assert_eq!(gpgl.matches("M100,100\x03").count(), 2);
         assert_eq!(dmpl.matches("U394,394,").count(), 2);
+    }
+
+    #[test]
+    fn the_roland_instruction_system_is_named_camm_gl_iii() {
+        assert_eq!(Protocol::Hpgl.label(), "CAMM-GL III");
+        assert_eq!(Protocol::Hpgl.short_label(), "CAMM-GL III");
+        assert_eq!(Protocol::from_key("camm-gl3"), Some(Protocol::Hpgl));
     }
 
     #[test]

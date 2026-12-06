@@ -17,6 +17,7 @@
 //! baud_rate = 9600
 //! flow_control = rts_cts
 //! protocol = hpgl
+//! tool_commands = camm-gl3
 //! note = Press ENTER to leave the menu, then send the cut.
 //! ```
 //!
@@ -31,7 +32,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::profile::{CUSTOM_CUTTER_ID, CustomCutter, CutterLimits};
+use crate::profile::{CUSTOM_CUTTER_ID, CustomCutter, CutterLimits, ToolCommands};
 use crate::protocols::Protocol;
 use crate::serial::{CM24_SERIAL_CONFIG, SerialConfig, SerialFlowControl, SerialParity};
 
@@ -57,6 +58,8 @@ pub struct MachineProfile {
     pub serial: SerialConfig,
     /// Command dialect the machine accepts.
     pub protocol: Protocol,
+    /// Whether the machine takes `SP` and `!FS`, or CAMM-GL III `!ST`.
+    pub tool_commands: ToolCommands,
     /// Setup step the operator must perform on the machine.
     pub note: String,
 }
@@ -70,6 +73,7 @@ impl MachineProfile {
         let mut limits = CutterLimits::default();
         let mut serial = CM24_SERIAL_CONFIG;
         let mut protocol = Protocol::Hpgl;
+        let mut tool_commands = ToolCommands::SpAndForce;
 
         for (index, raw) in source.lines().enumerate() {
             let line_number = index + 1;
@@ -118,6 +122,9 @@ impl MachineProfile {
                 "parity" => serial.parity = parity(value, line_number)?,
                 "flow_control" => serial.flow_control = flow_control(value, line_number)?,
                 "protocol" => protocol = protocol_value(value, line_number)?,
+                "tool_commands" => {
+                    tool_commands = tool_commands_value(value, line_number)?;
+                }
                 "write_timeout_ms" => {
                     let millis: u64 = unsigned(key.as_str(), value, line_number)?;
                     serial.write_timeout = Duration::from_millis(millis);
@@ -142,6 +149,7 @@ impl MachineProfile {
             limits,
             serial,
             protocol,
+            tool_commands,
             note,
         })
     }
@@ -152,6 +160,7 @@ impl MachineProfile {
             limits: self.limits,
             serial: self.serial,
             protocol: self.protocol,
+            tool_commands: self.tool_commands,
         }
     }
 }
@@ -249,6 +258,14 @@ fn parity(value: &str, line: usize) -> Result<SerialParity, MachineFileError> {
             line,
         }),
     }
+}
+
+fn tool_commands_value(value: &str, line: usize) -> Result<ToolCommands, MachineFileError> {
+    ToolCommands::from_key(value).ok_or_else(|| MachineFileError::NotAChoice {
+        key: "tool_commands".to_string(),
+        value: value.to_string(),
+        line,
+    })
 }
 
 fn protocol_value(value: &str, line: usize) -> Result<Protocol, MachineFileError> {
@@ -467,6 +484,20 @@ note = Press ENTER to leave the menu.
     }
 
     #[test]
+    fn a_profile_declares_the_tool_commands_its_machine_accepts() {
+        let profile =
+            MachineProfile::parse("id = pnc-900\nname = PNC-900\ntool_commands = camm-gl3\n")
+                .expect("the profile parses");
+
+        assert_eq!(profile.tool_commands, ToolCommands::Station);
+        assert_eq!(
+            profile.cutter().profile().tool_commands,
+            ToolCommands::Station,
+            "the machine's stream selection reaches the encoder"
+        );
+    }
+
+    #[test]
     fn missing_keys_keep_the_camm_defaults() {
         let profile = MachineProfile::parse("id = simple\nname = Simple cutter\n")
             .expect("a minimal profile parses");
@@ -474,6 +505,7 @@ note = Press ENTER to leave the menu.
         assert_eq!(profile.limits, CutterLimits::default());
         assert_eq!(profile.serial, CM24_SERIAL_CONFIG);
         assert_eq!(profile.protocol, Protocol::Hpgl);
+        assert_eq!(profile.tool_commands, ToolCommands::SpAndForce);
         assert!(profile.note.is_empty());
     }
 
@@ -514,6 +546,10 @@ note = Press ENTER to leave the menu.
             Err(MachineFileError::NotAChoice { key, line: 3, .. }) if key == "protocol"
         ));
         assert!(matches!(
+            MachineProfile::parse("id = a\nname = A\ntool_commands = klingon\n"),
+            Err(MachineFileError::NotAChoice { key, line: 3, .. }) if key == "tool_commands"
+        ));
+        assert!(matches!(
             MachineProfile::parse("id = a\nname = A\nunits_per_mm = 0\n"),
             Err(MachineFileError::OutOfRange {
                 key: "units_per_mm"
@@ -531,6 +567,7 @@ note = Press ENTER to leave the menu.
                 limits: CutterLimits::default(),
                 serial: CM24_SERIAL_CONFIG,
                 protocol: Protocol::Hpgl,
+                tool_commands: ToolCommands::SpAndForce,
                 note: String::new(),
             })
         );
