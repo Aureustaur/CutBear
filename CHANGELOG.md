@@ -478,6 +478,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The sheet's size labels were tiny and clipped.** The vinyl and cut-area
+  caption under the sheet was 11 pt and cut off at the sheet's 12 pt painting
+  margin, so only part of "24.00 in" showed. The caption is now 14 pt, drawn in
+  the panel's own area with room underneath it, and the sheet's own "pins" and
+  "spare" labels and the header line above it were enlarged too.
 - **Long status text was cut off.** The header shortened every status to 72
   characters, chopping warnings mid-sentence; the status now wraps in full so the
   warning and the file it came from can be read.

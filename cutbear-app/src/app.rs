@@ -2416,13 +2416,13 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
                 layout_dimension(units, vinyl.full_width_mm),
                 layout_dimension(units, vinyl.usable_width_mm())
             ))
-            .small()
+            .size(13.0)
             .color(look::muted(ui)),
         );
     });
     ui.label(
         RichText::new("The sheet is drawn to scale, so a 10 cm shape measures 10 cm on the vinyl.")
-            .small()
+            .size(13.0)
             .color(look::muted(ui)),
     );
     ui.add_space(2.0);
@@ -2610,8 +2610,8 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
 
     let available = ui.available_size();
     let (outer, _) = ui.allocate_exact_size(available, Sense::hover());
-    let sheet_rect = fit_rect(outer.shrink2(vec2(36.0, 24.0)), full_width, sheet_height);
-    let painter = ui.painter_at(sheet_rect.expand(12.0));
+    let sheet_rect = fit_rect(outer.shrink2(vec2(30.0, 34.0)), full_width, sheet_height);
+    let painter = ui.painter_at(outer);
     painter.rect_filled(
         sheet_rect.expand(2.0),
         CornerRadius::same(2),
@@ -2655,14 +2655,14 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
             pos2(sheet_rect.left() + strip * 0.5, sheet_rect.center().y),
             Align2::CENTER_CENTER,
             "pins",
-            FontId::proportional(10.0),
+            FontId::proportional(12.0),
             Color32::from_rgb(96, 94, 88),
         );
         painter.text(
             pos2(sheet_rect.right() - strip * 0.5, sheet_rect.center().y),
             Align2::CENTER_CENTER,
             "pins",
-            FontId::proportional(10.0),
+            FontId::proportional(12.0),
             Color32::from_rgb(96, 94, 88),
         );
     }
@@ -2679,7 +2679,7 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
             pos2(cut_rect.right() + spare * 0.5, sheet_rect.top() + 8.0),
             Align2::CENTER_TOP,
             "spare",
-            FontId::proportional(10.0),
+            FontId::proportional(12.0),
             Color32::from_rgb(120, 118, 112),
         );
     }
@@ -2715,15 +2715,15 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
     }
 
     painter.text(
-        pos2(sheet_rect.center().x, sheet_rect.bottom() + 4.0),
+        pos2(sheet_rect.center().x, sheet_rect.bottom() + 6.0),
         Align2::CENTER_TOP,
         format!(
             "{} vinyl · {} cut area",
             layout_dimension(units, full_width),
             layout_dimension(units, cut_width)
         ),
-        FontId::proportional(11.0),
-        look::muted(ui),
+        FontId::proportional(14.0),
+        look::text(ui),
     );
 }
 
