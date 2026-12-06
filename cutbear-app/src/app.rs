@@ -201,16 +201,16 @@ enum ConnectEvent {
 /// The app's text ramp. Shared with the layout check below, so the panels are
 /// measured at the sizes they are drawn at.
 fn apply_text_styles(style: &mut egui::Style) {
-    style.spacing.item_spacing = vec2(6.0, 4.0);
-    style.spacing.button_padding = vec2(9.0, 5.0);
-    // egui's 14 px body is small on a wide desktop, and the welcome screen and
-    // the panels both read a step too fine at that size.
+    style.spacing.item_spacing = vec2(6.0, 3.0);
+    style.spacing.button_padding = vec2(8.0, 4.0);
+    // egui's 14 px body is a touch small on a wide desktop, but 17 px stacked
+    // the panels up; 16 px reads at arm's length without crowding the rows.
     style.text_styles = [
-        (egui::TextStyle::Heading, FontId::proportional(24.0)),
-        (egui::TextStyle::Body, FontId::proportional(17.0)),
-        (egui::TextStyle::Button, FontId::proportional(16.0)),
-        (egui::TextStyle::Small, FontId::proportional(14.0)),
-        (egui::TextStyle::Monospace, FontId::monospace(15.0)),
+        (egui::TextStyle::Heading, FontId::proportional(22.0)),
+        (egui::TextStyle::Body, FontId::proportional(16.0)),
+        (egui::TextStyle::Button, FontId::proportional(15.0)),
+        (egui::TextStyle::Small, FontId::proportional(13.0)),
+        (egui::TextStyle::Monospace, FontId::monospace(14.0)),
     ]
     .into();
 }
@@ -1488,8 +1488,8 @@ impl CutBearApp {
         let mut trim_requested = false;
         let mut export_requested = false;
         let mut settings_requested = false;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("CutBear").size(24.0).strong().color(look::accent(ui)));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("CutBear").size(22.0).strong().color(look::accent(ui)));
             ui.label(
                 RichText::new("standalone cutter workspace")
                     .small()
@@ -1574,26 +1574,25 @@ impl CutBearApp {
                     .color(look::text(ui)),
                 );
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button("Settings")
-                    .on_hover_text(
-                        "Palette, interface scale, and the side-panel widths",
-                    )
-                    .clicked()
-                {
-                    settings_requested = true;
-                }
-                if let Some(status) = &self.status {
-                    ui.label(
-                        RichText::new(status_summary(status))
-                            .small()
-                            .color(look::muted(ui)),
-                    )
-                    .on_hover_text(status);
-                }
-            });
+            if ui
+                .button("Settings")
+                .on_hover_text("Palette, interface scale, and the side-panel widths")
+                .clicked()
+            {
+                settings_requested = true;
+            }
         });
+        // The status used to be laid over this row from the right, where it ran
+        // into the buttons once the window was narrower than the whole bar; it
+        // gets a line of its own and wraps.
+        if let Some(status) = &self.status {
+            ui.label(
+                RichText::new(status_summary(status))
+                    .small()
+                    .color(look::muted(ui)),
+            )
+            .on_hover_text(status);
+        }
         HeaderRequest {
             open: open_requested,
             new: new_requested,
@@ -3167,6 +3166,72 @@ mod tests {
         overflow.dedup();
         output.textures_delta.clear();
         overflow
+    }
+
+    /// The bar used to lay its status over the buttons from the right, which
+    /// stacked two pieces of text on top of each other once the window was
+    /// narrower than the whole row; every piece of its text must stay clear of
+    /// every other.
+    #[test]
+    fn the_top_bar_never_stacks_its_text() {
+        fn drawn_text(width: f32) -> Vec<(egui::Rect, String)> {
+            let mut app = app_for_new_project("Header", 4.0, 4.0, CutUnits::Inches);
+            app.doc = Some(probe_doc());
+            app.doc_path = Some(PathBuf::from("/tmp/uranus.rpsd"));
+            app.status = Some(format!(
+                "Opened {}.eps with a companion PostScript file and two layers; the cutter path \
+                 covers every visible vector layer.",
+                "a".repeat(40)
+            ));
+            let ctx = egui::Context::default();
+            ctx.all_styles_mut(apply_text_styles);
+            let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 400.0));
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            });
+            let mut root = egui::Ui::new(
+                ctx.clone(),
+                egui::Id::unique("header probe"),
+                egui::UiBuilder::new().max_rect(rect),
+            );
+            let _ = app.show_header(&mut root);
+            let mut output = ctx.end_pass();
+            let text = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(shape) => Some((
+                        clipped.shape.visual_bounding_rect(),
+                        shape.galley.text().to_string(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            output.textures_delta.clear();
+            text
+        }
+
+        for width in [860.0_f32, 1400.0] {
+            let drawn = drawn_text(width);
+            assert!(!drawn.is_empty(), "the bar drew no text at {width}");
+            for (index, (left, left_text)) in drawn.iter().enumerate() {
+                assert!(
+                    left.max.x <= width + 0.5,
+                    "{left_text:?} runs past {width}: x {}..{}",
+                    left.min.x,
+                    left.max.x
+                );
+                for (right, right_text) in drawn.iter().skip(index + 1) {
+                    let overlap = left.intersect(*right);
+                    assert!(
+                        overlap.width() <= 2.0 || overlap.height() <= 2.0,
+                        "{left_text:?} overlaps {right_text:?} at {width}: {:?}",
+                        overlap
+                    );
+                }
+            }
+        }
     }
 
     #[test]

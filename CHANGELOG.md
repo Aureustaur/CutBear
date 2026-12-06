@@ -34,11 +34,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the controls a job actually changes.
 
 - The standalone app sets its own text sizes instead of taking egui's 14 px
-  body: body text is 17 px, buttons 16 px, small text 14 px, and headings
-  24 px, with the welcome screen's buttons, recent list, hints and About
-  facts sized to match. The About facts and the welcome hints no longer use
-  the small style, and the cut-order badges and sheet captions on the canvas
-  are larger.
+  body: body text is 16 px, buttons 15 px, small text 13 px, monospace 14 px,
+  and headings 22 px, with the welcome screen's buttons, recent list, hints
+  and About facts sized to match. The About facts and the welcome hints no
+  longer use the small style, and the cut-order badges and sheet captions on
+  the canvas are larger. Row and button padding came down with the text, so a
+  panel holds the same number of rows without crowding.
+- The top bar wraps its buttons instead of running them off the edge of a
+  narrow window, and the status message has a line of its own under them
+  instead of being laid over the row from the right.
 - With the larger text, both side panels still fit their minimum widths: the
   design panel gives Size and Tracking a row each and shortens the font
   picker, and the cutter panel's port, boolean and action rows wrap instead of
