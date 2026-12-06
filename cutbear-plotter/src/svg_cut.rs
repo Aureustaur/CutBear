@@ -6,8 +6,9 @@
 //! single line down its middle. Text is outlined through the installed fonts,
 //! and zero-opacity groups and fills are skipped. A clip path trims the
 //! geometry under it, so the cut follows the visible artwork: any number of
-//! contours, concave shapes, and holes are honoured, and only a clip the cut
-//! cannot intersect, such as a nested one, is reported instead of guessed at.
+//! contours, concave shapes, holes, and even-odd clip children are honoured,
+//! and only a clip the cut cannot intersect, such as a nested one, is reported
+//! instead of guessed at.
 //! Missing fonts and unsupported features are reported once each.
 
 use cutbear_core::{BooleanOp, boolean};
@@ -495,7 +496,9 @@ fn supported_clip_region(clip: &usvg::ClipPath) -> Option<ClipRegion> {
         return None;
     }
     let mut contours = Vec::new();
-    collect_clip_contours(clip.root(), clip.transform(), &mut contours);
+    if !collect_clip_contours(clip.root(), clip.transform(), &mut contours) {
+        return None;
+    }
     let points: usize = contours.iter().map(Vec::len).sum();
     if contours.is_empty() || points > MAX_CLIP_POINTS {
         return None;
@@ -534,17 +537,25 @@ fn is_convex(points: &[Point]) -> bool {
 }
 
 /// Collects every closed contour of a clip path, with the clip's own transform
-/// applied; `usvg` leaves that transform off the children it builds.
+/// applied; `usvg` leaves that transform off the children it builds. A child
+/// filled with the even-odd rule has its contours folded to the same region
+/// under the nonzero rule the cut uses. Returns `false` when a child's
+/// even-odd region cannot be folded, so the whole clip is reported instead of
+/// cut by an approximation.
 fn collect_clip_contours(
     group: &usvg::Group,
     clip_transform: tiny_skia::Transform,
     out: &mut Vec<Vec<Point>>,
-) {
+) -> bool {
     for node in group.children() {
         match node {
-            usvg::Node::Group(child) => collect_clip_contours(child, clip_transform, out),
+            usvg::Node::Group(child) => {
+                if !collect_clip_contours(child, clip_transform, out) {
+                    return false;
+                }
+            }
             usvg::Node::Path(path) => {
-                let path = svg_path_to_vector_path(path.data(), path.abs_transform(), true);
+                let transformed = svg_path_to_vector_path(path.data(), path.abs_transform(), true);
                 let transform = Affine2D {
                     sx: clip_transform.sx,
                     kx: clip_transform.kx,
@@ -553,15 +564,62 @@ fn collect_clip_contours(
                     tx: clip_transform.tx,
                     ty: clip_transform.ty,
                 };
-                for polyline in flatten_path(&path, transform, CLIP_TOLERANCE) {
-                    if polyline.closed && polyline.points.len() >= 3 {
-                        out.push(polyline.points);
+                let mut contours: Vec<Vec<Point>> =
+                    flatten_path(&transformed, transform, CLIP_TOLERANCE)
+                        .into_iter()
+                        .filter(|polyline| polyline.closed && polyline.points.len() >= 3)
+                        .map(|polyline| polyline.points)
+                        .collect();
+                let even_odd = path
+                    .fill()
+                    .is_some_and(|fill| fill.rule() == usvg::FillRule::EvenOdd);
+                if even_odd {
+                    match even_odd_contours(&contours) {
+                        Some(folded) => contours = folded,
+                        None => return false,
                     }
                 }
+                out.extend(contours);
             }
             _ => {}
         }
     }
+    true
+}
+
+/// Folds contours filled by the even-odd rule into the same region under the
+/// nonzero rule: even-odd fills a point covered an odd number of times, which
+/// is what exclusive-oring the contours in turn produces. Returns `None` when
+/// the Boolean cannot combine them.
+fn even_odd_contours(contours: &[Vec<Point>]) -> Option<Vec<Vec<Point>>> {
+    if contours.len() < 2 {
+        return Some(contours.to_vec());
+    }
+    let mut folded = vec![Polyline {
+        points: contours[0].clone(),
+        closed: true,
+    }];
+    for contour in &contours[1..] {
+        let result = boolean(
+            BooleanOp::Exclude,
+            &folded,
+            &[Polyline {
+                points: contour.clone(),
+                closed: true,
+            }],
+        );
+        if !result.warnings.is_empty() {
+            return None;
+        }
+        folded = result.polylines;
+    }
+    Some(
+        folded
+            .into_iter()
+            .filter(|polyline| polyline.points.len() >= 3)
+            .map(|polyline| polyline.points)
+            .collect(),
+    )
 }
 
 /// Cross product of `b - a` and `c - b`; positive turns left.
@@ -1249,6 +1307,67 @@ mod tests {
         assert!((min_y - 0.0).abs() < 0.01, "{min_y}");
         assert!((max_x - 30.0).abs() < 0.01, "{max_x}");
         assert!((max_y - 30.0).abs() < 0.01, "{max_y}");
+    }
+
+    #[test]
+    fn an_even_odd_clip_cuts_a_counter_through_the_fill() {
+        // Both subpaths are wound the same way, so the nonzero rule would cut
+        // a solid square; the even-odd rule cuts the counter out of it.
+        let svg = clipped_svg(
+            r##"<rect x="0" y="0" width="40" height="40" fill="#000" clip-path="url(#c)"/>"##,
+            r##"<path clip-rule="evenodd" d="M0 0 H40 V40 H0 Z M10 10 H30 V30 H10 Z"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the clipped path imports");
+
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+        assert_eq!(geometry.path.subpaths.len(), 2);
+        let area: f32 = geometry.path.subpaths.iter().map(subpath_area).sum();
+        assert!((area.abs() - 1_200.0).abs() < 1.0, "{area}");
+    }
+
+    #[test]
+    fn an_even_odd_clip_set_in_style_cuts_the_same_counter() {
+        let svg = clipped_svg(
+            r##"<rect x="0" y="0" width="40" height="40" fill="#000" clip-path="url(#c)"/>"##,
+            r##"<path style="clip-rule:evenodd" d="M0 0 H40 V40 H0 Z M10 10 H30 V30 H10 Z"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the clipped path imports");
+
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+        let area: f32 = geometry.path.subpaths.iter().map(subpath_area).sum();
+        assert!((area.abs() - 1_200.0).abs() < 1.0, "{area}");
+    }
+
+    #[test]
+    fn a_clip_with_the_default_rule_stays_solid() {
+        let svg = clipped_svg(
+            r##"<rect x="0" y="0" width="40" height="40" fill="#000" clip-path="url(#c)"/>"##,
+            r##"<path d="M0 0 H40 V40 H0 Z M10 10 H30 V30 H10 Z"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the clipped path imports");
+
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+        assert_eq!(geometry.path.subpaths.len(), 1);
+        let area: f32 = geometry.path.subpaths.iter().map(subpath_area).sum();
+        assert!((area.abs() - 1_600.0).abs() < 1.0, "{area}");
+    }
+
+    #[test]
+    fn an_even_odd_clip_removes_where_two_shapes_overlap() {
+        let svg = clipped_svg(
+            r##"<rect x="0" y="0" width="70" height="40" fill="#000" clip-path="url(#c)"/>"##,
+            r##"<path clip-rule="evenodd" d="M0 0 H40 V40 H0 Z M20 0 H60 V40 H20 Z"/>"##,
+        );
+
+        let geometry = svg_cut_geometry(&svg).expect("the clipped path imports");
+
+        assert!(geometry.warnings.is_empty(), "{:?}", geometry.warnings);
+        assert_eq!(geometry.path.subpaths.len(), 2, "the overlap is removed");
+        let area: f32 = geometry.path.subpaths.iter().map(subpath_area).sum();
+        assert!((area.abs() - 1_600.0).abs() < 1.0, "{area}");
     }
 
     #[test]

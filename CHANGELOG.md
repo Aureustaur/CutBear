@@ -111,7 +111,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   imports as fast as the unclipped file. A concave or multi-contour clip is
   intersected as closed contours through the workspace Boolean, so the cut is
   flattened but correctly topologised, and an open stroke centreline is split
-  at the clip's edges. Nested groups inherit their parent's clip and the
+  at the clip's edges. A clip child filled with the even-odd rule is folded to
+  the same region under the nonzero rule by exclusive-oring its contours, so a
+  counter cuts out of the clip and an overlapping pair cuts only where one
+  covers, in both the `clip-rule` attribute and `style` form; a clip whose
+  even-odd child cannot be folded is reported and cut unclipped. Nested groups inherit their parent's clip and the
   clip's own transform is applied. A nested clip, more than 1,024 clip
   points, a clip with no closed contour, or one the Boolean has to refuse is
   left unapplied, the unclipped geometry is cut, and the warning says exactly
