@@ -2874,6 +2874,15 @@ fn show_panel_footer(
     let send_label = state.send_label(doc);
     let selected_colors = state.selected_color_count(doc);
     let colour_queue = selected_colors > 1 && state.tiling.is_none() && state.batch.is_none();
+    let colour_resume = state.batch.as_ref().and_then(|batch| {
+        if batch.kind != BatchKind::Colours || batch.cancelled {
+            return None;
+        }
+        batch.next_pending().map(|next| (next, batch.sheets.len()))
+    });
+    let colour_done = state.batch.as_ref().is_some_and(|batch| {
+        batch.kind == BatchKind::Colours && !batch.cancelled && batch.next_pending().is_none()
+    });
     let can_queue_tools = state.has_score_geometry(doc)
         && state.has_through_geometry(doc)
         && state.tiling.is_none()
@@ -2942,22 +2951,53 @@ fn show_panel_footer(
                     }
                 }
                 PanelStage::Send | PanelStage::Cut => {
-                    let colour_label = format!("Cut colour 1 of {selected_colors}");
-                    let primary = if colour_queue {
-                        colour_label
+                    let (primary, enabled, hint) = if let Some((next, total)) = colour_resume {
+                        (
+                            format!("Send colour {} of {total}", next + 1),
+                            !running && has_port,
+                            "Load this colour's vinyl, then send it from the same origin"
+                                .to_string(),
+                        )
+                    } else if colour_queue {
+                        (
+                            format!("Cut colour 1 of {selected_colors}"),
+                            can_send,
+                            "Send the ticked colours one at a time from the same origin, asking before each swap".to_string(),
+                        )
+                    } else if colour_done {
+                        (
+                            "Colour queue complete".to_string(),
+                            false,
+                            "Every ticked colour has been sent; the queue stays open for retries"
+                                .to_string(),
+                        )
                     } else {
-                        send_label.clone()
+                        (
+                            send_label.clone(),
+                            can_send,
+                            format!("Start this job ({})", CutBearShortcut::Send.label()),
+                        )
                     };
                     if ui
-                        .add_enabled(can_send, egui::Button::new(primary))
-                        .on_hover_text(if colour_queue {
-                            "Send the ticked colours one at a time from the same origin, asking before each swap".to_string()
-                        } else {
-                            format!("Start this job ({})", CutBearShortcut::Send.label())
-                        })
+                        .add_enabled(enabled, egui::Button::new(primary))
+                        .on_hover_text(hint)
                         .clicked()
                     {
-                        let request = if colour_queue {
+                        let request = if colour_resume.is_some() {
+                            state.batch_prompt_hidden = None;
+                            let resume = state.batch.as_ref().and_then(|batch| {
+                                Some((batch.profile, batch.port.clone()?))
+                            });
+                            resume.and_then(|(profile, port)| {
+                                let job = state.continue_batch()?;
+                                Some(CutBearAction::Resume {
+                                    port,
+                                    profile,
+                                    job,
+                                    completed_paths: state.batch_resume_from(),
+                                })
+                            })
+                        } else if colour_queue {
                             start_colour_batch(doc, state)
                         } else {
                             send_request(state, doc, port.clone(), send_path)
@@ -3289,7 +3329,8 @@ fn show_send_stage(
     state.ensure_colour_preview(doc);
     state.ensure_preflight();
 
-    section(ui, "Summary");
+    let caption = active_colour_caption(doc, state);
+    section(ui, &colour_section("Summary", caption.as_deref()));
     show_job(ui, doc, state);
     ui.add_space(4.0);
     show_color_split(ui, doc, state);
@@ -3300,7 +3341,7 @@ fn show_send_stage(
     }
     ui.add_space(4.0);
 
-    show_preflight(ui, state);
+    show_preflight(ui, doc, state);
     ui.add_space(4.0);
 
     show_destination(ui, state, action);
@@ -4594,6 +4635,33 @@ fn color_job_label(
     label
 }
 
+/// The colour the Send preview is showing, as "Colour 1 of 2 · Red", so the
+/// sections around it can say whose numbers they are reporting.
+fn active_colour_caption(doc: &CanvasDoc, state: &CutBearState) -> Option<String> {
+    let color = state.color_preview?;
+    let groups = color_groups(doc, &state.layer_roles);
+    let (position, group) = groups
+        .iter()
+        .enumerate()
+        .find(|(_, group)| group.color.map(|color| (color.r, color.g, color.b)) == color)?;
+    let name = group
+        .color
+        .map_or_else(|| "uncoloured".to_string(), color_label);
+    Some(format!(
+        "Colour {} of {} · {name}",
+        position + 1,
+        groups.len()
+    ))
+}
+
+/// A section header that names the colour being shown, when one is.
+fn colour_section(base: &str, caption: Option<&str>) -> String {
+    match caption {
+        Some(caption) => format!("{base} · {caption}"),
+        None => base.to_string(),
+    }
+}
+
 /// The colour split the footer's "Cut all colours" button works through: one
 /// job per fill or stroke colour, in cut order. The Send stage reads it without
 /// changing anything; copies and colour previews stay under Set up.
@@ -4976,8 +5044,11 @@ fn show_production(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
     changed
 }
 
-fn show_preflight(ui: &mut egui::Ui, state: &CutBearState) {
-    section(ui, "Preflight");
+fn show_preflight(ui: &mut egui::Ui, doc: &CanvasDoc, state: &CutBearState) {
+    section(
+        ui,
+        &colour_section("Preflight", active_colour_caption(doc, state).as_deref()),
+    );
     let Some(report) = &state.preflight else {
         ui.label(
             RichText::new("No prepared job to inspect.")
@@ -5692,7 +5763,7 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
 /// The view follows the artwork rather than the whole vinyl: a small design on
 /// a long roll would otherwise be a speck. The blade marker follows the cut
 /// simulation slider, and the optional cut-order marks match the canvas.
-fn show_layout(ui: &mut egui::Ui, state: &CutBearState) {
+fn show_layout(ui: &mut egui::Ui, doc: &CanvasDoc, state: &CutBearState) {
     let paths: &[Polyline] = if let Some(sheet) = state
         .tiling
         .as_ref()
@@ -5708,7 +5779,10 @@ fn show_layout(ui: &mut egui::Ui, state: &CutBearState) {
         return;
     };
 
-    section(ui, "Layout");
+    section(
+        ui,
+        &colour_section("Layout", active_colour_caption(doc, state).as_deref()),
+    );
     let height = 148.0;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     ui.painter()
@@ -5835,14 +5909,20 @@ fn point_along(paths: &[Polyline], distance_mm: f32) -> Option<Point> {
     None
 }
 
-fn show_simulation(ui: &mut egui::Ui, state: &mut CutBearState) {
+fn show_simulation(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) {
     let total = state.simulation_total_mm();
     if total <= 0.0 {
         return;
     }
 
     ui.add_space(4.0);
-    section(ui, "Cut simulation");
+    section(
+        ui,
+        &colour_section(
+            "Cut simulation",
+            active_colour_caption(doc, state).as_deref(),
+        ),
+    );
     let total_seconds = state.simulation_total_seconds();
     ui.horizontal_wrapped(|ui| {
         let label = if state.simulating {
@@ -6063,8 +6143,8 @@ fn show_job(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) {
         );
     }
 
-    show_layout(ui, state);
-    show_simulation(ui, state);
+    show_layout(ui, doc, state);
+    show_simulation(ui, doc, state);
 }
 
 /// Offers the next colour in its own dialog once a colour job finishes. The
@@ -7365,6 +7445,41 @@ mod tests {
         assert_eq!(
             color_job_label(None, 1, 1, 1, 1),
             "Colour 1 of 1 · uncoloured · 1 layer(s)"
+        );
+    }
+
+    #[test]
+    fn the_colour_caption_names_the_previewed_colour() {
+        let mut doc = CanvasDoc::new_blank("Colour caption", 60, 20, None);
+        doc.add_vector_layer(
+            "Black",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        doc.add_vector_layer(
+            "White",
+            VectorContent::Path {
+                path: VectorPath::rectangle(20.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::WHITE),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+
+        let mut state = CutBearState::default();
+        assert!(active_colour_caption(&doc, &state).is_none());
+        state.color_preview = Some(Some((255, 255, 255)));
+        assert_eq!(
+            active_colour_caption(&doc, &state).as_deref(),
+            Some("Colour 2 of 2 · White")
+        );
+        assert_eq!(
+            colour_section("Preflight", active_colour_caption(&doc, &state).as_deref()),
+            "Preflight · Colour 2 of 2 · White"
         );
     }
 

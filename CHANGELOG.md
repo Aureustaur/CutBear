@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Send sections name the colour they describe — **Summary · Colour 1 of 2 ·
+  Red**, and the same suffix on Layout, Cut simulation and Preflight — and with
+  a colour queue open the main button becomes **Send colour 2 of 2**, or
+  **Colour queue complete** once everything is sent, instead of a disabled Send
+  Cut.
 - The Send panel now works on **one colour at a time**: with several colours it
   focuses the first ticked one, each colour row has a **Simulate** button, and
   the layout, cut simulation, preflight and summary describe that colour's job
