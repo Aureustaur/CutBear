@@ -2533,6 +2533,20 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
                 "Cut a split line through every empty band, so a large waste web lifts in smaller pieces",
             )
             .changed();
+        if cut.production.weed_box || cut.production.weed_sections {
+            ui.label("Weed margin");
+            let mut margin = units.from_mm(cut.production.weed_margin_mm);
+            if stepped_value(
+                ui,
+                &mut margin,
+                0.5,
+                0.0..=units.from_mm(50.0),
+                &format!(" {}", units.suffix()),
+            ) {
+                cut.production.weed_margin_mm = units.to_mm(margin);
+                changed = true;
+            }
+        }
     });
     if changed && cut.fit_cut_area_to_job {
         cutbear_ui::fit_cut_area_to_job(doc, cut);

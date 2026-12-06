@@ -5614,6 +5614,7 @@ fn show_production(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
     if state.production.weed_box
         || state.production.weed_split_horizontal
         || state.production.weed_split_vertical
+        || state.production.weed_sections
     {
         ui.horizontal(|ui| {
             ui.label("Weed margin");

@@ -514,6 +514,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Weed margin is adjustable where the weeding switches are.** The weeding
+  margin is now a field beside the Layout & cut Weed box / Easy-weed switches and
+  stays visible in Production for every weeding aid, not only the box and splits.
+  Changing it resizes the cut area to match.
 - **Weeding belongs to each copy, not the sheet.** The weeding box and easy-weed
   splits are now added to the artwork before its copies are repeated, so every
   copy gets its own box and its own section lines; there is no guesswork about
