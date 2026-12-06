@@ -49,6 +49,12 @@ const MAX_COLOR_COPIES: u32 = 50;
 /// How often the detached port list is scanned again.
 const PORT_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Saved jobs and new jobs size the cut area with its ratio locked unless the
+/// operator turns it off.
+fn lock_cut_ratio_default() -> bool {
+    true
+}
+
 /// A named CutBear setup saved for repeat cuts. It stores placement, the
 /// physical vinyl size, the machine, and the force/speed pair, but no
 /// document-specific layer selection or geometry.
@@ -67,6 +73,7 @@ pub struct CutJobPreset {
     /// Physical vinyl length, in millimetres.
     pub vinyl_length_mm: f32,
     /// Whether width and length were locked together when the job was saved.
+    #[serde(default = "lock_cut_ratio_default")]
     pub lock_cut_ratio: bool,
     /// Blade, pass, cleanup, and weeding settings for the job.
     #[serde(default)]
@@ -723,7 +730,7 @@ impl Default for CutBearState {
             saved_jobs: Vec::new(),
             job_name: String::new(),
             selected_saved_job: None,
-            lock_cut_ratio: false,
+            lock_cut_ratio: true,
             source: CutSourceMode::SelectedArtwork,
             trace: RasterTraceSettings::default(),
             trace_inside_selection: true,
@@ -4973,6 +4980,80 @@ fn dimension_drag(
     )
 }
 
+/// The document's physical size in millimetres, the 100 % reference for a
+/// size entry.
+fn document_size_mm(doc: &CanvasDoc) -> (f32, f32) {
+    if !doc.dpi.is_finite() || doc.dpi <= 0.0 {
+        return (1.0, 1.0);
+    }
+    let mm_per_px = 25.4 / doc.dpi;
+    (
+        (doc.width as f32 * mm_per_px).max(1.0),
+        (doc.height as f32 * mm_per_px).max(1.0),
+    )
+}
+
+/// Parses a size entry. `4in` and `101.6mm` are lengths, while `150%` is one and
+/// a half times the artwork's own size in that direction.
+fn parse_size_entry(text: &str, units: CutUnits, native_mm: f32) -> Option<f32> {
+    let text = text.trim();
+    if let Some(percent) = text.strip_suffix('%') {
+        let percent = percent.trim().parse::<f32>().ok()?;
+        if !percent.is_finite() || percent <= 0.0 || native_mm <= 0.0 {
+            return None;
+        }
+        return Some(native_mm * percent / 100.0);
+    }
+    parse_dimension(text, units)
+}
+
+/// Parses the scale field. `150%` is that percentage, while `4in` or `100mm` is
+/// the artwork width wanted, converted back into a percentage of its own size.
+fn parse_scale_entry(text: &str, units: CutUnits, native_width_mm: f32) -> Option<f32> {
+    let text = text.trim();
+    if let Some(percent) = text.strip_suffix('%') {
+        let percent = percent.trim().parse::<f32>().ok()?;
+        if !percent.is_finite() || percent <= 0.0 {
+            return None;
+        }
+        return Some(percent);
+    }
+    let millimetres = parse_dimension(text, units)?;
+    if millimetres <= 0.0 || native_width_mm <= 0.0 {
+        return None;
+    }
+    Some(millimetres / native_width_mm * 100.0)
+}
+
+/// A millimetre-backed size field that accepts millimetres, inches, or a
+/// percentage of the artwork's own size.
+fn sized_dimension_drag(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    speed_mm: f32,
+    units: CutUnits,
+    native_mm: f32,
+) -> egui::Response {
+    let formatter_units = units;
+    let parser_units = units;
+    ui.add(
+        egui::DragValue::new(value)
+            .range(range)
+            .speed(if units == CutUnits::Inches {
+                (speed_mm / CutUnits::MM_PER_INCH).max(0.01)
+            } else {
+                speed_mm
+            })
+            .update_while_editing(false)
+            .custom_formatter(move |value, _| format_dimension_value(value as f32, formatter_units))
+            .custom_parser(move |text| {
+                parse_size_entry(text, parser_units, native_mm).map(f64::from)
+            })
+            .suffix(units.suffix()),
+    )
+}
+
 /// Blade, pass, cleanup, and weeding controls. Returns whether the preview
 /// needs rebuilding.
 /// The vinyl itself: size, feed, and pin margin, kept beside the material it is
@@ -5587,6 +5668,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
     }
     let previous_width_mm = state.layout.media_width_mm;
     let previous_length_mm = state.layout.media_height_mm;
+    let (native_width_mm, native_height_mm) = document_size_mm(doc);
     let max_cut_length = max_cut_length.max(1.0);
     let mut width_changed = false;
     let mut length_changed = false;
@@ -5595,24 +5677,26 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
         .spacing([6.0, 3.0])
         .show(ui, |ui| {
             ui.label("Cut width");
-            width_changed = dimension_drag(
+            width_changed = sized_dimension_drag(
                 ui,
                 &mut state.layout.media_width_mm,
                 1.0..=max_cut_width,
                 1.0,
                 units,
+                native_width_mm,
             )
             .changed();
             changed |= width_changed;
             ui.end_row();
 
             ui.label("Cut length");
-            length_changed = dimension_drag(
+            length_changed = sized_dimension_drag(
                 ui,
                 &mut state.layout.media_height_mm,
                 1.0..=max_cut_length,
                 10.0,
                 units,
+                native_height_mm,
             )
             .changed();
             changed |= length_changed;
@@ -5647,13 +5731,20 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
             ui.end_row();
 
             ui.label("Scale");
+            let parser_units = units;
             if ui
                 .add(
                     egui::DragValue::new(&mut state.layout.scale_percent)
                         .range(1.0..=1_000.0)
                         .speed(1.0)
                         .update_while_editing(false)
+                        .custom_parser(move |text| {
+                            parse_scale_entry(text, parser_units, native_width_mm).map(f64::from)
+                        })
                         .suffix(" %"),
+                )
+                .on_hover_text(
+                    "Type a percentage, or a width such as 4in or 100mm to scale the artwork to it",
                 )
                 .changed()
             {
@@ -7371,6 +7462,39 @@ mod tests {
             point_along(std::slice::from_ref(&path), 11.0).expect("head on the closing edge");
         assert!((head.x - 0.8).abs() < 1e-4, "{head:?}");
         assert!((head.y - 0.6).abs() < 1e-4, "{head:?}");
+    }
+
+    #[test]
+    fn size_entries_accept_inches_millimetres_and_percent() {
+        // A 4 in entry means 101.6 mm whatever the display units are.
+        let inches = parse_size_entry("4in", CutUnits::Inches, 100.0).expect("4 in");
+        assert!((inches - 101.6).abs() < 0.001, "{inches}");
+        let millimetres = parse_size_entry("101.6mm", CutUnits::Inches, 100.0).expect("101.6 mm");
+        assert!((millimetres - 101.6).abs() < 0.001, "{millimetres}");
+
+        // A percentage is relative to the artwork's own size.
+        let percent = parse_size_entry("150%", CutUnits::Millimeters, 200.0).expect("150 %");
+        assert!((percent - 300.0).abs() < 0.001, "{percent}");
+
+        assert_eq!(parse_size_entry("", CutUnits::Millimeters, 200.0), None);
+        assert_eq!(parse_size_entry("0%", CutUnits::Millimeters, 200.0), None);
+    }
+
+    #[test]
+    fn the_scale_field_accepts_a_percentage_or_a_width() {
+        let percent = parse_scale_entry("150%", CutUnits::Inches, 100.0).expect("150 %");
+        assert!((percent - 150.0).abs() < 0.001, "{percent}");
+
+        // 4 in is 101.6 mm, which is 101.6 % of a 100 mm artwork.
+        let width = parse_scale_entry("4in", CutUnits::Inches, 100.0).expect("4 in");
+        assert!((width - 101.6).abs() < 0.001, "{width}");
+
+        assert_eq!(parse_scale_entry("-1in", CutUnits::Inches, 100.0), None);
+    }
+
+    #[test]
+    fn a_new_job_locks_the_cut_ratio() {
+        assert!(CutBearState::default().lock_cut_ratio);
     }
 
     #[test]

@@ -131,6 +131,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Lock ratio is on by default**, so changing the cut width now keeps the cut
+  length proportional (and the reverse) unless it is switched off. Saved jobs
+  from older files default to locked as well.
+- **Sizing fields take inches, millimetres, or a percentage.** Cut width and cut
+  length accept `150%` (relative to the artwork's own size in that direction) as
+  well as `4in` and `101.6mm`, and the Scale field accepts a width such as `4in`
+  or `100mm` as well as a percentage.
 - Preflight now leads with the warnings that need a decision and keeps the
   informational open-path notes behind a collapsed **"N open-path note(s)"**
   count, so the list no longer reads as a wall of errors. Nothing is hidden:
