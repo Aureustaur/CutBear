@@ -14,9 +14,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use cutbear_core::ProtocolError;
+use cutbear_core::{
+    CAMM_GL3_BUFFER_BYTES, CAMM_GL3_BUFFER_QUERY, ProtocolError, parse_remaining_buffer,
+};
 
 use crate::CutJob;
 use crate::encode::encode_protocol_chunks;
@@ -81,6 +83,24 @@ impl JobEvent {
 
 /// How long a paused worker waits before rechecking its flags.
 const PAUSE_POLL: Duration = Duration::from_millis(5);
+
+/// What the worker needs to know about a profile besides its encoded chunks.
+#[derive(Clone, Copy)]
+struct SendPlan {
+    /// Pen-up command written between paths and after a stop, when the dialect
+    /// has one.
+    pen_up: Option<&'static [u8]>,
+    /// Whether the profile declares the CAMM-GL III `ESC.B` buffer query.
+    queries_buffer: bool,
+}
+
+/// How often a CAMM-GL III worker asks the cutter for its remaining buffer.
+const BUFFER_POLL: Duration = Duration::from_millis(20);
+
+/// How long a worker waits for documented buffer space before it falls back to
+/// the port's own handshake. A cutter that stays full this long is paused,
+/// faulted, or not listening, and the handshake is the older, slower path.
+const BUFFER_WAIT: Duration = Duration::from_secs(30);
 
 /// Why a job could not be started.
 #[derive(Debug)]
@@ -213,7 +233,10 @@ where
 {
     let chunks = encode_protocol_chunks(profile.protocol, &profile, &job)
         .map_err(JobStartError::Protocol)?;
-    let pen_up = pen_up_command(profile.protocol);
+    let plan = SendPlan {
+        pen_up: pen_up_command(profile.protocol),
+        queries_buffer: profile.queries_buffer(),
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
@@ -225,7 +248,7 @@ where
             run_job(
                 chunks,
                 transport,
-                pen_up,
+                plan,
                 worker_cancel,
                 worker_paused,
                 tx,
@@ -268,7 +291,10 @@ where
                 .map_err(JobStartError::Protocol)?,
         );
     }
-    let pen_up = pen_up_command(profile.protocol);
+    let plan = SendPlan {
+        pen_up: pen_up_command(profile.protocol),
+        queries_buffer: profile.queries_buffer(),
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
@@ -276,7 +302,7 @@ where
     let (tx, rx) = mpsc::channel();
     let thread = thread::Builder::new()
         .name("imagebear-cut-flow".to_string())
-        .spawn(move || run_flow(streams, transport, pen_up, worker_cancel, worker_paused, tx))
+        .spawn(move || run_flow(streams, transport, plan, worker_cancel, worker_paused, tx))
         .map_err(JobStartError::Spawn)?;
 
     Ok(JobHandle {
@@ -290,11 +316,15 @@ where
 fn run_flow<T: Transport>(
     streams: Vec<Vec<String>>,
     mut transport: T,
-    pen_up: Option<&'static [u8]>,
+    plan: SendPlan,
     cancel: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     tx: Sender<JobEvent>,
 ) {
+    let SendPlan {
+        pen_up,
+        queries_buffer,
+    } = plan;
     let total_bytes: usize = streams.iter().flatten().map(String::len).sum();
     let total_paths: usize = streams
         .iter()
@@ -320,10 +350,18 @@ fn run_flow<T: Transport>(
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
-        if let Err(error) = transport.write_all(header.as_bytes()) {
-            park(&mut transport, pen_up);
-            send_failure(&tx, error, progress);
-            return;
+        match write_chunk(&mut transport, &header, queries_buffer, &cancel) {
+            Ok(true) => {}
+            Ok(false) => {
+                park(&mut transport, pen_up);
+                let _ = tx.send(JobEvent::Cancelled(progress));
+                return;
+            }
+            Err(error) => {
+                park(&mut transport, pen_up);
+                send_failure(&tx, error, progress);
+                return;
+            }
         }
         progress.bytes_written += header.len();
 
@@ -338,10 +376,18 @@ fn run_flow<T: Transport>(
                 let _ = tx.send(JobEvent::Cancelled(progress));
                 return;
             }
-            if let Err(error) = transport.write_all(chunk.as_bytes()) {
-                park(&mut transport, pen_up);
-                send_failure(&tx, error, progress);
-                return;
+            match write_chunk(&mut transport, &chunk, queries_buffer, &cancel) {
+                Ok(true) => {}
+                Ok(false) => {
+                    park(&mut transport, pen_up);
+                    let _ = tx.send(JobEvent::Cancelled(progress));
+                    return;
+                }
+                Err(error) => {
+                    park(&mut transport, pen_up);
+                    send_failure(&tx, error, progress);
+                    return;
+                }
             }
             progress.bytes_written += chunk.len();
             if let Err(error) = transport.flush() {
@@ -362,12 +408,16 @@ fn run_flow<T: Transport>(
 fn run_job<T: Transport>(
     chunks: Vec<String>,
     mut transport: T,
-    pen_up: Option<&'static [u8]>,
+    plan: SendPlan,
     cancel: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     tx: Sender<JobEvent>,
     completed_paths: usize,
 ) {
+    let SendPlan {
+        pen_up,
+        queries_buffer,
+    } = plan;
     let total_bytes = chunks.iter().map(String::len).sum();
     let total_paths = chunks.len().saturating_sub(1);
     let completed_paths = completed_paths.min(total_paths);
@@ -386,10 +436,18 @@ fn run_job<T: Transport>(
 
     let mut chunks = chunks.into_iter();
     let header = chunks.next().expect("encoded job includes a header");
-    if let Err(error) = transport.write_all(header.as_bytes()) {
-        park(&mut transport, pen_up);
-        send_failure(&tx, error, progress);
-        return;
+    match write_chunk(&mut transport, &header, queries_buffer, &cancel) {
+        Ok(true) => {}
+        Ok(false) => {
+            park(&mut transport, pen_up);
+            let _ = tx.send(JobEvent::Cancelled(progress));
+            return;
+        }
+        Err(error) => {
+            park(&mut transport, pen_up);
+            send_failure(&tx, error, progress);
+            return;
+        }
     }
     progress.bytes_written += header.len();
 
@@ -404,10 +462,18 @@ fn run_job<T: Transport>(
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
-        if let Err(error) = transport.write_all(chunk.as_bytes()) {
-            park(&mut transport, pen_up);
-            send_failure(&tx, error, progress);
-            return;
+        match write_chunk(&mut transport, &chunk, queries_buffer, &cancel) {
+            Ok(true) => {}
+            Ok(false) => {
+                park(&mut transport, pen_up);
+                let _ = tx.send(JobEvent::Cancelled(progress));
+                return;
+            }
+            Err(error) => {
+                park(&mut transport, pen_up);
+                send_failure(&tx, error, progress);
+                return;
+            }
         }
         progress.bytes_written += chunk.len();
         if let Err(error) = transport.flush() {
@@ -449,6 +515,61 @@ fn wait_while_paused(
     true
 }
 
+/// Writes one chunk, waiting for documented buffer space first when the
+/// profile declares the CAMM-GL III query.
+///
+/// Returns `Ok(false)` when cancellation arrived while it was waiting, so the
+/// caller can lift the blade without starting a path it will not finish.
+fn write_chunk<T: Transport>(
+    transport: &mut T,
+    chunk: &str,
+    queries_buffer: bool,
+    cancel: &AtomicBool,
+) -> Result<bool, T::Error> {
+    if queries_buffer && !wait_for_buffer(transport, chunk.len(), cancel)? {
+        return Ok(false);
+    }
+    transport.write_all(chunk.as_bytes())?;
+    Ok(true)
+}
+
+/// Waits until the cutter reports room for `bytes` in its I/O buffer.
+///
+/// Uses the documented CAMM-GL III `ESC.B` query, whose answer is the free
+/// space in a 1024-byte buffer. A long job therefore waits for the machine
+/// instead of relying only on the serial handshake draining the port. A
+/// transport with no read channel, an unreadable answer, or a machine that
+/// stays full for [`BUFFER_WAIT`] writes immediately and leaves the waiting to
+/// the port's flow control, which is what a profile without the capability
+/// does. Returns `false` when cancellation arrived first.
+fn wait_for_buffer<T: Transport>(
+    transport: &mut T,
+    bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<bool, T::Error> {
+    // A chunk can be larger than the buffer; the machine drains it while it
+    // cuts, so room for one buffer's worth is enough to make progress.
+    let needed = bytes.min(CAMM_GL3_BUFFER_BYTES);
+    let deadline = Instant::now() + BUFFER_WAIT;
+    loop {
+        match transport.query(CAMM_GL3_BUFFER_QUERY)? {
+            None => return Ok(true),
+            Some(response) => match parse_remaining_buffer(&response) {
+                Ok(room) if room >= needed => return Ok(true),
+                Ok(_) => {}
+                Err(_) => return Ok(true),
+            },
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if Instant::now() >= deadline {
+            return Ok(true);
+        }
+        thread::sleep(BUFFER_POLL);
+    }
+}
+
 /// Best-effort pen-up after a stop or transport failure. The park failure is
 /// deliberately ignored so the original cancellation or transport error is kept.
 fn park<T: Transport>(transport: &mut T, command: Option<&'static [u8]>) {
@@ -467,8 +588,9 @@ mod tests {
     use super::*;
     use crate::{
         CAMM1_CM24, CutterLimits, CutterProfile, CutterSettings, Point, Polyline, Protocol,
-        encode_job, encode_job_chunks, encode_protocol, encode_protocol_chunks,
+        ToolCommands, encode_job, encode_job_chunks, encode_protocol, encode_protocol_chunks,
     };
+    use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
@@ -1014,5 +1136,148 @@ mod tests {
             events.last(),
             Some(JobEvent::Failed { message, .. }) if message.contains("serial write failed")
         ));
+    }
+
+    fn camm_gl3_profile() -> CutterProfile {
+        CutterProfile {
+            tool_commands: ToolCommands::Station,
+            ..CAMM1_CM24
+        }
+    }
+
+    /// A fake cutter port that answers the CAMM-GL III buffer query from a
+    /// scripted list of remaining-capacity values and records every exchange.
+    struct BufferTransport {
+        log: Arc<Mutex<Vec<String>>>,
+        written: Arc<Mutex<Vec<u8>>>,
+        room: Arc<Mutex<VecDeque<usize>>>,
+    }
+
+    impl BufferTransport {
+        /// Repeats the last scripted value once the list runs out.
+        fn with_room(room: impl IntoIterator<Item = usize>) -> Self {
+            Self {
+                log: Arc::new(Mutex::new(Vec::new())),
+                written: Arc::new(Mutex::new(Vec::new())),
+                room: Arc::new(Mutex::new(room.into_iter().collect())),
+            }
+        }
+    }
+
+    impl Transport for BufferTransport {
+        type Error = String;
+
+        fn write_all(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+            self.log
+                .lock()
+                .expect("buffer log poisoned")
+                .push(format!("write {}", bytes.len()));
+            self.written
+                .lock()
+                .expect("buffer recording poisoned")
+                .extend_from_slice(bytes);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn query(&mut self, command: &[u8]) -> Result<Option<String>, String> {
+            assert_eq!(command, CAMM_GL3_BUFFER_QUERY);
+            let mut room = self.room.lock().expect("buffer room poisoned");
+            let value = if room.len() > 1 {
+                room.pop_front().expect("scripted buffer room")
+            } else {
+                room.front().copied().unwrap_or(0)
+            };
+            drop(room);
+            self.log
+                .lock()
+                .expect("buffer log poisoned")
+                .push(format!("query {value}"));
+            Ok(Some(format!("{value}\r")))
+        }
+    }
+
+    #[test]
+    fn a_camm_gl3_job_waits_for_the_documented_buffer_space() {
+        let profile = camm_gl3_profile();
+        let job = two_path_job();
+        let expected = encode_job(&profile, &job).expect("job should encode");
+        let transport = BufferTransport::with_room([0, CAMM_GL3_BUFFER_BYTES]);
+        let log = Arc::clone(&transport.log);
+        let written = Arc::clone(&transport.written);
+
+        let handle = spawn_job(profile, job, transport).expect("worker should start");
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        let log = log.lock().expect("buffer log poisoned").clone();
+        assert_eq!(log[0], "query 0", "the worker asks before it writes");
+        assert_eq!(
+            log[1],
+            format!("query {CAMM_GL3_BUFFER_BYTES}"),
+            "it asks again instead of writing into a full buffer"
+        );
+        assert!(
+            log[2].starts_with("write "),
+            "the first write follows the answer: {log:?}"
+        );
+        assert_eq!(
+            written
+                .lock()
+                .expect("buffer recording poisoned")
+                .as_slice(),
+            expected.as_bytes()
+        );
+        assert!(matches!(
+            events.last(),
+            Some(JobEvent::Finished(progress))
+                if progress.completed_paths == 2 && progress.total_paths == 2
+        ));
+    }
+
+    #[test]
+    fn a_write_only_transport_keeps_the_serial_handshake() {
+        let profile = camm_gl3_profile();
+        let job = two_path_job();
+        let expected = encode_job(&profile, &job).expect("job should encode");
+        let transport = RecordingTransport::default();
+        let written = Arc::clone(&transport.written);
+
+        let handle = spawn_job(profile, job, transport).expect("worker should start");
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        assert_eq!(
+            written.lock().expect("recording lock poisoned").as_slice(),
+            expected.as_bytes(),
+            "a transport without a read channel writes straight through"
+        );
+        assert!(matches!(events.last(), Some(JobEvent::Finished(_))));
+    }
+
+    #[test]
+    fn a_full_buffer_still_stops_when_the_job_is_cancelled() {
+        let transport = BufferTransport::with_room([0]);
+        let written = Arc::clone(&transport.written);
+
+        let handle =
+            spawn_job(camm_gl3_profile(), two_path_job(), transport).expect("worker should start");
+        thread::sleep(Duration::from_millis(30));
+        handle.cancel();
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        assert!(matches!(events.last(), Some(JobEvent::Cancelled(_))));
+        assert_eq!(
+            written
+                .lock()
+                .expect("buffer recording poisoned")
+                .as_slice(),
+            b"PU;",
+            "nothing is written into a full buffer beyond the pen-up"
+        );
     }
 }

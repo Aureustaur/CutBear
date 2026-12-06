@@ -72,7 +72,7 @@ impl SerialTransport {
             .and_then(|()| self.port.flush())
             .map_err(|error| format!("status request failed: {error}"))?;
         let buffer = self
-            .read_status_response()
+            .read_response()
             .map_err(|error| format!("buffer status read failed: {error}"))?;
 
         self.port
@@ -80,13 +80,13 @@ impl SerialTransport {
             .and_then(|()| self.port.flush())
             .map_err(|error| format!("error status request failed: {error}"))?;
         let error = self
-            .read_status_response()
+            .read_response()
             .map_err(|error| format!("error status read failed: {error}"))?;
 
         parse_camm1_status(&buffer, &error)
     }
 
-    fn read_status_response(&mut self) -> io::Result<String> {
+    fn read_response(&mut self) -> io::Result<String> {
         let mut response = Vec::new();
         let mut buffer = [0u8; 16];
         loop {
@@ -117,6 +117,16 @@ impl Transport for SerialTransport {
 
     fn flush(&mut self) -> io::Result<()> {
         self.port.flush()
+    }
+
+    /// Sends a device-control query and reads the decimal answer.
+    ///
+    /// The write, flush, and read are all bounded by the serial timeouts, so a
+    /// missing answer surfaces as an error rather than a stuck worker.
+    fn query(&mut self, command: &[u8]) -> io::Result<Option<String>> {
+        self.port.write_all(command)?;
+        self.port.flush()?;
+        self.read_response().map(Some)
     }
 }
 

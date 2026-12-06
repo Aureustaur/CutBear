@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Capture, the colour queue, the score-and-cut queue, the test square, the
   handoff to the standalone app and Refresh preview. While a job runs the same
   row carries Cancel and Pause.
+- A CAMM-GL III send asks the cutter how much buffer space is left before each
+  chunk: the documented `ESC.B` query answers with the free bytes of the
+  1024-byte I/O buffer, and a full buffer makes the worker wait and ask again
+  instead of relying only on the serial handshake. A transport without a read
+  channel, an unreadable answer, or a cutter that stays full for 30 seconds
+  writes straight through as before, and cancelling a job still stops it while
+  it waits.
 - A `tool_commands` key for machine profile files: `sp-and-force` (the default,
   `SP` and `!FS`) or `camm-gl3`, which selects the tool with `!ST` and sends no
   force at all, for machines whose CAMM-GL III firmware has no force command.

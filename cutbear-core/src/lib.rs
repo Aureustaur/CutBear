@@ -80,7 +80,7 @@ pub use print_cut::{
 pub use production::{CleanupOptions, ProductionReport, ProductionSettings, apply_production};
 pub use profile::{
     CAMM1_CM12, CAMM1_CM24, CAMM1_GX24, CUSTOM_CUTTER_ID, CUTTER_PROFILES, CustomCutter,
-    CutterLimits, CutterProfile, CutterSelection, CutterSettings, cutter_profile,
+    CutterLimits, CutterProfile, CutterSelection, CutterSettings, ToolCommands, cutter_profile,
 };
 pub use protocols::{Protocol, ProtocolError, encode_protocol, encode_protocol_chunks};
 pub use serial::{CM24_SERIAL_CONFIG, SerialConfig, SerialFlowControl, SerialParity};
@@ -88,7 +88,10 @@ pub use spool::{
     MAX_SPOOL_FILES, SPOOL_DIR_ENV, SPOOL_EXTENSIONS, SpoolFile, is_supported_spool_file,
     scan_spool, spool_directory,
 };
-pub use status::{CAMM1_STATUS_QUERY, CutterCondition, CutterStatusQuery, parse_camm1_status};
+pub use status::{
+    CAMM_GL3_BUFFER_BYTES, CAMM_GL3_BUFFER_QUERY, CAMM1_STATUS_QUERY, CutterCondition,
+    CutterStatusQuery, parse_camm1_status, parse_remaining_buffer,
+};
 pub use transport::{
     DMPL_PARK_COMMAND, MockTransport, MockTransportError, PEN_UP_COMMAND, Transport, pen_up_command,
 };

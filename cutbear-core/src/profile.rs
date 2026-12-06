@@ -96,6 +96,12 @@ impl ToolCommands {
     pub const fn sends_force(self) -> bool {
         matches!(self, Self::SpAndForce)
     }
+
+    /// Whether the profile speaks CAMM-GL III, whose handshake instructions
+    /// document the `ESC.B` remaining-buffer query.
+    pub const fn queries_buffer(self) -> bool {
+        matches!(self, Self::Station)
+    }
 }
 
 /// A cutter's command, connection, and physical limits.
@@ -144,6 +150,11 @@ impl CutterProfile {
     /// reaches the cutter.
     pub const fn sends_force(self) -> bool {
         self.protocol.sends_force() && self.tool_commands.sends_force()
+    }
+
+    /// Whether a long job on this profile waits for documented buffer space.
+    pub const fn queries_buffer(self) -> bool {
+        self.tool_commands.queries_buffer()
     }
 }
 

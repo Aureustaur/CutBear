@@ -2,5 +2,5 @@
 
 pub use cutbear_core::{
     CAMM1_CM12, CAMM1_CM24, CAMM1_GX24, CUSTOM_CUTTER_ID, CUTTER_PROFILES, CustomCutter,
-    CutterLimits, CutterProfile, CutterSelection, CutterSettings, cutter_profile,
+    CutterLimits, CutterProfile, CutterSelection, CutterSettings, ToolCommands, cutter_profile,
 };

@@ -33,6 +33,17 @@ pub trait Transport {
     /// Flushes buffered output.
     fn flush(&mut self) -> Result<(), Self::Error>;
 
+    /// Sends a device-control query and returns the cutter's response text.
+    ///
+    /// The default reports that this transport cannot read: a write-only
+    /// transport (a file, a mock, a one-way network socket) keeps the serial
+    /// handshake for flow control. A transport with a read channel returns the
+    /// response so a profile can use its documented buffer query.
+    fn query(&mut self, command: &[u8]) -> Result<Option<String>, Self::Error> {
+        let _ = command;
+        Ok(None)
+    }
+
     /// Makes a best-effort attempt to lift the blade and flush it.
     ///
     /// The default implementation writes `command` when the dialect has a
