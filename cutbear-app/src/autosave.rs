@@ -6,11 +6,12 @@
 //! are removed, while a crash leaves them for the next launch.
 //!
 //! Several CutBear instances can run at once on one machine, so each one claims
-//! a numbered instance slot and writes `recovery-<slot>.rpsd`. A slot is a
-//! lock file that the owning process heartbeats; a slot whose lock is missing or
-//! two minutes stale is abandoned and may be taken over. Recovery restores the
-//! newest abandoned snapshot and leaves the snapshots of live instances alone,
-//! so one window never overwrites another's recovery data.
+//! a numbered instance slot through an operating-system file lock and writes
+//! `recovery-<slot>.rpsd`. The kernel releases the lock when the process exits,
+//! is killed, or crashes, so a suspended, minimised, or unresponsive window
+//! keeps its slot and a dead one frees it. Recovery restores the newest
+//! snapshot that no live instance owns and leaves the snapshots of live
+//! instances alone, so one window never overwrites another's recovery data.
 
 use std::fs;
 use std::io::Write;
@@ -26,10 +27,6 @@ const LEGACY_SOURCE_FILE: &str = "source.path";
 const LEGACY_CORRUPT_FILE: &str = "recovery.rpsd.corrupt";
 /// Delay between edits and the next recovery write.
 pub(crate) const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(2);
-/// How often a held slot lock is rewritten to prove its owner is alive.
-const LOCK_HEARTBEAT: Duration = Duration::from_secs(30);
-/// A lock older than this was left by a process that died without cleaning up.
-const LOCK_STALE_AFTER: Duration = Duration::from_secs(120);
 
 /// A recovered project and the file it was opened from, if any.
 #[derive(Clone, Debug)]
@@ -67,129 +64,125 @@ pub(crate) fn state_root() -> PathBuf {
     state.join("cutbear").join("autosave")
 }
 
-/// An exclusive claim on one instance slot.
+/// An open handle that owns the operating system's exclusive lock on one slot.
 ///
-/// The lock is a file created with `create_new`, so two processes can never own
-/// the same slot. Its modification time is the heartbeat; the file is removed
-/// on drop so a normal exit frees the slot immediately. `Drop` runs after a
-/// panic as well, which keeps a crashed-and-caught instance from blocking a
-/// slot for the whole stale window.
-pub(crate) struct InstanceLock {
-    path: PathBuf,
-    slot: usize,
+/// Unix takes `flock(LOCK_EX)` on the open descriptor and Windows opens the
+/// file with a zero share mode. Both are released by the kernel when the
+/// process exits, is killed, or crashes, so a suspended, minimised, or briefly
+/// unresponsive window keeps its slot and a dead one frees it immediately. The
+/// file itself is never deleted: unlinking it would let two processes lock
+/// different inodes at the same path and both believe they own the slot.
+struct SlotHandle {
     file: fs::File,
 }
 
+impl SlotHandle {
+    /// Opens `path` and takes its exclusive lock without blocking.
+    ///
+    /// `Ok(None)` means another live process holds the file.
+    fn try_lock(path: &Path) -> Result<Option<Self>, String> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // A zero share mode is Windows' exclusive file lock: no other
+            // handle can open the file until this one closes.
+            options.share_mode(0);
+        }
+        let file = match options.open(path) {
+            Ok(file) => file,
+            #[cfg(windows)]
+            Err(error) if sharing_violation(&error) => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "failed to open the autosave lock {}: {error}",
+                    path.display()
+                ));
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: `flock` only acts on the descriptor of `file`, which is
+            // open and outlives the call, and touches no memory of ours.
+            let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if locked != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    return Ok(None);
+                }
+                return Err(format!(
+                    "failed to lock the autosave file {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(Some(Self { file }))
+    }
+
+    /// Records the owning process in the locked file, for diagnosis only.
+    fn note_owner(&self) {
+        use std::io::Seek;
+        let mut file = &self.file;
+        let _ = file
+            .set_len(0)
+            .and_then(|()| file.seek(std::io::SeekFrom::Start(0)))
+            .and_then(|_| file.write_all(format!("{}\n", std::process::id()).as_bytes()))
+            .and_then(|()| file.flush());
+    }
+}
+
+#[cfg(windows)]
+fn sharing_violation(error: &std::io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION and ERROR_ACCESS_DENIED are what Windows reports
+    // when another handle owns the file under a zero share mode.
+    matches!(error.raw_os_error(), Some(32) | Some(5))
+}
+
+/// Whether another live process still holds `slot`.
+///
+/// A free slot is locked for the length of the probe and released again, which
+/// is safe because nothing can write that slot's snapshot until it is claimed.
+/// An unreadable lock counts as held so recovery never touches live data.
+fn slot_is_held(root: &Path, slot: usize) -> bool {
+    match SlotHandle::try_lock(&root.join(lock_name(slot))) {
+        Ok(Some(handle)) => {
+            drop(handle);
+            false
+        }
+        Ok(None) => true,
+        Err(_) => true,
+    }
+}
+
+/// An exclusive claim on one instance slot, held for the process lifetime.
+pub(crate) struct InstanceLock {
+    slot: usize,
+    _handle: SlotHandle,
+}
+
 impl InstanceLock {
-    /// Claims the first free slot under `root`, taking over a stale lock.
+    /// Claims the first slot the operating system will lock.
     ///
     /// `Ok(None)` means every slot is held by a live instance.
     pub(crate) fn acquire(root: &Path) -> Result<Option<Self>, String> {
         fs::create_dir_all(root)
             .map_err(|error| format!("failed to create autosave directory: {error}"))?;
         for slot in 0..MAX_INSTANCES {
-            let path = root.join(lock_name(slot));
-            if let Some(lock) = Self::claim(&path, slot)? {
-                return Ok(Some(lock));
+            if let Some(handle) = SlotHandle::try_lock(&root.join(lock_name(slot)))? {
+                handle.note_owner();
+                return Ok(Some(Self {
+                    slot,
+                    _handle: handle,
+                }));
             }
         }
         Ok(None)
     }
 
-    fn claim(path: &Path, slot: usize) -> Result<Option<Self>, String> {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(file) => return Self::finish(path.to_path_buf(), slot, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(format!(
-                    "failed to acquire the autosave lock {}: {error}",
-                    path.display()
-                ));
-            }
-        }
-        if !lock_is_abandoned(path) {
-            return Ok(None);
-        }
-        // The owner is gone. Removing first and re-creating keeps the claim
-        // exclusive: if another instance wins the race, `create_new` fails and
-        // that instance simply tries the next slot.
-        let _ = fs::remove_file(path);
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(file) => Self::finish(path.to_path_buf(), slot, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
-            Err(error) => Err(format!(
-                "failed to take over the autosave lock {}: {error}",
-                path.display()
-            )),
-        }
-    }
-
-    fn finish(path: PathBuf, slot: usize, mut file: fs::File) -> Result<Option<Self>, String> {
-        write_owner(&mut file, &path)?;
-        Ok(Some(Self { path, slot, file }))
-    }
-
     pub(crate) fn slot(&self) -> usize {
         self.slot
-    }
-
-    /// Rewrites the lock file so other instances see a live owner.
-    pub(crate) fn heartbeat(&mut self) -> Result<(), String> {
-        write_owner(&mut self.file, &self.path)
-    }
-}
-
-impl Drop for InstanceLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn write_owner(file: &mut fs::File, path: &Path) -> Result<(), String> {
-    let pid = std::process::id();
-    file.set_len(0)
-        .and_then(|()| {
-            use std::io::Seek;
-            file.seek(std::io::SeekFrom::Start(0))
-        })
-        .map_err(|error| {
-            format!(
-                "failed to update the autosave lock {}: {error}",
-                path.display()
-            )
-        })?;
-    file.write_all(format!("{pid}\n").as_bytes())
-        .map_err(|error| {
-            format!(
-                "failed to update the autosave lock {}: {error}",
-                path.display()
-            )
-        })?;
-    file.flush().map_err(|error| {
-        format!(
-            "failed to update the autosave lock {}: {error}",
-            path.display()
-        )
-    })
-}
-
-/// Whether the lock at `path` was left behind by a process that is no longer
-/// running. A missing file counts as abandoned so a caller can retry its claim.
-fn lock_is_abandoned(path: &Path) -> bool {
-    match fs::metadata(path).and_then(|metadata| metadata.modified()) {
-        Ok(modified) => match SystemTime::now().duration_since(modified) {
-            Ok(age) => age > LOCK_STALE_AFTER,
-            Err(_) => false,
-        },
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
@@ -327,7 +320,7 @@ impl RecoveryStore {
             if slot == self.slot {
                 continue;
             }
-            if !lock_is_abandoned(&self.root.join(lock_name(slot))) {
+            if slot_is_held(&self.root, slot) {
                 continue;
             }
             push(
@@ -455,7 +448,6 @@ pub(crate) struct AutosaveState {
     lock: Option<InstanceLock>,
     interval: Duration,
     last_attempt: Instant,
-    last_heartbeat: Instant,
     /// Why autosave is off, when it could not claim a slot.
     disabled_reason: Option<String>,
 }
@@ -491,7 +483,6 @@ impl AutosaveState {
             lock: None,
             interval: AUTOSAVE_INTERVAL,
             last_attempt: Instant::now(),
-            last_heartbeat: Instant::now(),
             disabled_reason: Some(reason),
         }
     }
@@ -504,7 +495,6 @@ impl AutosaveState {
             lock: None,
             interval: AUTOSAVE_INTERVAL,
             last_attempt: Instant::now(),
-            last_heartbeat: Instant::now(),
             disabled_reason: None,
         }
     }
@@ -517,7 +507,6 @@ impl AutosaveState {
             last_attempt: Instant::now()
                 .checked_sub(interval)
                 .unwrap_or_else(Instant::now),
-            last_heartbeat: Instant::now(),
             disabled_reason: None,
         }
     }
@@ -525,18 +514,6 @@ impl AutosaveState {
     /// Why autosave is off, when it could not claim an instance slot.
     pub(crate) fn disabled_reason(&self) -> Option<&str> {
         self.disabled_reason.as_deref()
-    }
-
-    /// Keeps the instance lock fresh, at most once per heartbeat.
-    pub(crate) fn maintain(&mut self) {
-        let Some(lock) = self.lock.as_mut() else {
-            return;
-        };
-        if self.last_heartbeat.elapsed() < LOCK_HEARTBEAT {
-            return;
-        }
-        self.last_heartbeat = Instant::now();
-        let _ = lock.heartbeat();
     }
 
     /// A project just opened from disk has no pending changes.
@@ -583,7 +560,6 @@ impl AutosaveState {
         doc: &mut CanvasDoc,
         source: Option<&Path>,
     ) -> Result<(), String> {
-        self.maintain();
         let Some(store) = &self.store else {
             return Ok(());
         };
@@ -599,7 +575,6 @@ impl AutosaveState {
         doc: &mut CanvasDoc,
         source: Option<&Path>,
     ) -> Option<Result<(), String>> {
-        self.maintain();
         if self.store.is_none() || !self.is_dirty(doc) {
             return None;
         }
@@ -651,11 +626,8 @@ mod tests {
         doc
     }
 
-    fn state(root: &Path) -> AutosaveState {
-        AutosaveState::with_store(RecoveryStore::new(root.to_path_buf()), Duration::ZERO)
-    }
-
-    /// Backdates a file so it looks like it was written long ago.
+    /// Backdates a file so two snapshots have a stable, ordered modification
+    /// time; recovery picks the newest one.
     fn age(path: &Path, seconds: u64) {
         let file = fs::OpenOptions::new()
             .write(true)
@@ -663,6 +635,10 @@ mod tests {
             .expect("open file to age it");
         file.set_modified(SystemTime::now() - Duration::from_secs(seconds))
             .expect("backdate file");
+    }
+
+    fn state(root: &Path) -> AutosaveState {
+        AutosaveState::with_store(RecoveryStore::new(root.to_path_buf()), Duration::ZERO)
     }
 
     #[test]
@@ -903,7 +879,10 @@ mod tests {
 
         drop(first);
 
-        assert!(!temp.path.join(lock_name(0)).exists());
+        assert!(
+            temp.path.join(lock_name(0)).is_file(),
+            "the lock file stays; the kernel lock is what frees the slot"
+        );
         let reused = InstanceLock::acquire(&temp.path)
             .expect("acquire reused")
             .expect("slot 0 is free again");
@@ -935,14 +914,12 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_lock_is_taken_over() {
-        let temp = TempDir::new("stale-lock");
+    fn a_lock_file_left_by_a_dead_process_does_not_block_its_slot() {
+        let temp = TempDir::new("abandoned-lock");
         fs::create_dir_all(&temp.path).expect("create autosave directory");
+        // A process that died leaves the file behind with no kernel lock on it.
         fs::write(temp.path.join(lock_name(0)), b"999999\n").expect("write abandoned lock");
-        age(
-            &temp.path.join(lock_name(0)),
-            LOCK_STALE_AFTER.as_secs() + 30,
-        );
+        assert!(!slot_is_held(&temp.path, 0));
 
         let lock = InstanceLock::acquire(&temp.path)
             .expect("acquire")
@@ -954,10 +931,14 @@ mod tests {
     }
 
     #[test]
-    fn a_live_lock_is_left_alone() {
+    fn a_slot_held_by_a_live_window_is_not_reused() {
         let temp = TempDir::new("live-lock");
         fs::create_dir_all(&temp.path).expect("create autosave directory");
-        fs::write(temp.path.join(lock_name(0)), b"999999\n").expect("write live lock");
+        let live = InstanceLock::acquire(&temp.path)
+            .expect("acquire")
+            .expect("slot 0 is free");
+        assert_eq!(live.slot(), 0);
+        assert!(slot_is_held(&temp.path, 0));
 
         let lock = InstanceLock::acquire(&temp.path)
             .expect("acquire")
@@ -965,25 +946,35 @@ mod tests {
 
         assert_eq!(lock.slot(), 1);
         let owner = fs::read_to_string(temp.path.join(lock_name(0))).expect("read live lock");
-        assert_eq!(owner.trim(), "999999");
+        assert_eq!(owner.trim(), std::process::id().to_string());
     }
 
     #[test]
-    fn a_heartbeat_keeps_the_lock_fresh() {
-        let temp = TempDir::new("heartbeat");
+    fn a_dropped_lock_frees_its_slot_immediately() {
+        let temp = TempDir::new("drop-lock");
         fs::create_dir_all(&temp.path).expect("create autosave directory");
-        let mut autosave = AutosaveState::for_root(temp.path.clone(), Duration::ZERO);
-        let lock = temp.path.join(lock_name(0));
-        age(&lock, LOCK_STALE_AFTER.as_secs() + 30);
-        assert!(lock_is_abandoned(&lock));
+        let lock = InstanceLock::acquire(&temp.path)
+            .expect("acquire")
+            .expect("slot 0 is free");
+        assert!(slot_is_held(&temp.path, lock.slot()));
 
-        autosave.last_heartbeat = Instant::now()
-            .checked_sub(LOCK_HEARTBEAT)
-            .unwrap_or_else(Instant::now);
-        autosave.maintain();
+        drop(lock);
 
-        assert!(!lock_is_abandoned(&lock));
-        assert_eq!(autosave.store.as_ref().map(RecoveryStore::slot), Some(0));
+        assert!(!slot_is_held(&temp.path, 0));
+    }
+
+    #[test]
+    fn a_window_claims_the_first_free_slot() {
+        let temp = TempDir::new("first-slot");
+        fs::create_dir_all(&temp.path).expect("create autosave directory");
+        let _first = InstanceLock::acquire(&temp.path)
+            .expect("acquire")
+            .expect("slot 0 is free");
+
+        let autosave = AutosaveState::for_root(temp.path.clone(), Duration::ZERO);
+
+        assert!(autosave.disabled_reason().is_none());
+        assert_eq!(autosave.store.as_ref().map(RecoveryStore::slot), Some(1));
     }
 
     #[test]

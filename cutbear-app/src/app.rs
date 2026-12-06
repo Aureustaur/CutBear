@@ -1441,7 +1441,6 @@ impl eframe::App for CutBearApp {
         self.show_new_project_dialog(&ctx);
         self.show_raster_import_dialog(&ctx);
 
-        self.autosave.maintain();
         let autosave_result = self
             .doc
             .as_mut()

@@ -830,6 +830,7 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "libc",
  "photobear-editor-core",
  "rfd",
  "serde_json",
