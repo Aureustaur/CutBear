@@ -19,7 +19,9 @@ CutBear uses ImageBear's `editor-core` document engine at the dedicated
 `editor-core-v1.2.2` engine tag for RPSD, PSD, SVG, PDF, DXF, and image import.
 EPS and PostScript are read by CutBear's own `cutbear-core` importer rather
 than the engine, so a vector file like `ohgeeze.eps` cuts its true cubic
-curves. It does not bundle or launch the ImageBear application. The tagged
+curves. Each paint colour becomes its own layer with that fill, so a file drawn
+with black letters and a red heart separates into a black job and a red job, and
+the white page background is recognised and left out instead of being cut. It does not bundle or launch the ImageBear application. The tagged
 engine is fetched by Cargo during a source build.
 
 ## Branding
@@ -255,7 +257,9 @@ Implemented in this repository:
 - Autosave and crash recovery for open projects, with a dirty marker and
   clean-shutdown cleanup.
 - PDF, Adobe Illustrator, PostScript/EPS, and DXF vector import with unit
-  conversion. EPS lines, curves, and arcs stay exact Bezier anchors, and show
+  conversion. EPS paint colours split into one layer per colour, for cutting
+  one vinyl per colour, and a full-page white background is skipped. EPS lines,
+  curves, and arcs stay exact Bezier anchors, and show
   text follows its findfont font as glyph Bezier anchors, so it cuts as drawn
   instead of as a traced raster. SVG and PDF text is outlined through the
   installed fonts, including rotated text; a missing font is reported and only

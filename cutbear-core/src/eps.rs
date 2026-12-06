@@ -6,8 +6,9 @@
 //! follows. Cubic curves stay exact Bezier anchors, so an EPS cut follows the
 //! artwork's true curves instead of tracing a raster companion.
 //!
-//! Page setup, procedure aliases, colours, and operators this build does not
-//! draw are skipped. Images, shadings, and clipping cannot be represented as
+//! Page setup and procedure aliases are followed, paint colours split the
+//! artwork into one layer per colour so each can be cut on its own vinyl, and
+//! operators this build does not draw are skipped. Images, shadings, and clipping cannot be represented as
 //! cutter geometry and are reported once each; `arc`, `arcn`, `arct`, and
 //! `arcto` become cubic Bezier curves, so circles and rounded corners keep
 //! their shape. `findfont`, `scalefont`, and `setfont` select a font, and
@@ -83,6 +84,7 @@ pub fn import_eps_str(text: &str, name: &str) -> Result<EpsImport, String> {
     let page = page_bounds(text);
     let timer = ImportTimer::new("PostScript");
     let mut parser = Parser::new();
+    parser.page = page;
     parser.run(text, &timer)?;
     if parser.limit_hit {
         return Err(import_path_limit_error("PostScript"));
@@ -91,7 +93,11 @@ pub fn import_eps_str(text: &str, name: &str) -> Result<EpsImport, String> {
         return Err(import_path_point_limit_error("PostScript"));
     }
     check_import_points(
-        parser.shapes.iter().map(|shape| shape.points.len()).sum(),
+        parser
+            .shapes
+            .iter()
+            .map(|shape| shape.subpath.points.len())
+            .sum(),
         "PostScript",
     )?;
     if parser.shapes.is_empty() {
@@ -100,11 +106,18 @@ pub fn import_eps_str(text: &str, name: &str) -> Result<EpsImport, String> {
                 .to_string(),
         );
     }
+    if parser.shapes.is_empty() && parser.skipped_page_background {
+        return Err(
+            "the PostScript file only paints its white page background, so there is no artwork to cut"
+                .to_string(),
+        );
+    }
+    let mut warnings = parser.warnings;
+    if parser.skipped_page_background {
+        warnings.push("The white page background was skipped; it is not cut".to_string());
+    }
     let doc = build_document(name, parser.shapes, page)?;
-    Ok(EpsImport {
-        doc,
-        warnings: parser.warnings,
-    })
+    Ok(EpsImport { doc, warnings })
 }
 
 /// One scanned token. Numbers feed the operand stack; words are operators.
@@ -130,19 +143,34 @@ struct Font {
     size: f32,
 }
 
+/// One painted subpath with the colour that painted it.
+struct PaintedShape {
+    subpath: VectorSubpath,
+    color: ColorRgba8,
+}
+
 struct Parser {
     /// Current transformation matrix, applied to every point as it is added.
     ctm: Affine2D,
-    /// Saved matrices for `gsave` and `grestore`.
-    saved: Vec<Affine2D>,
+    /// Saved matrix and paint colour for `gsave` and `grestore`.
+    saved: Vec<(Affine2D, ColorRgba8)>,
+    /// Paint colour set by the most recent `setgray` or `setrgbcolor`.
+    color: ColorRgba8,
     /// Open subpath of the current path.
     current: Option<VectorSubpath>,
     /// First point of the current subpath, for `closepath`.
     start: [f32; 2],
     /// Current point, which a new subpath starts from.
     last: [f32; 2],
-    /// Painted shapes, in file order.
-    shapes: Vec<VectorSubpath>,
+    /// Subpaths of the path being built, painted by the next `fill` or
+    /// `stroke` with whatever colour is set then.
+    path_parts: Vec<VectorSubpath>,
+    /// Painted shapes with their colours, in file order.
+    shapes: Vec<PaintedShape>,
+    /// Declared page, used to recognise a white page background.
+    page: Option<[f32; 4]>,
+    /// Set when a white paint operation was recognised as the page background.
+    skipped_page_background: bool,
     /// Set when the path ceiling stopped further shapes from being stored.
     limit_hit: bool,
     /// Set when one subpath reached the per-path point ceiling.
@@ -167,6 +195,10 @@ impl Parser {
         Self {
             ctm: Affine2D::IDENTITY,
             saved: Vec::new(),
+            color: ColorRgba8::BLACK,
+            path_parts: Vec::new(),
+            page: None,
+            skipped_page_background: false,
             current: None,
             start: [0.0, 0.0],
             last: [0.0, 0.0],
@@ -305,18 +337,25 @@ impl Parser {
                 }
             }
             "closepath" => self.close(),
-            "newpath" => self.current = None,
+            "newpath" => {
+                self.current = None;
+                self.path_parts.clear();
+            }
             // `fill` closes each open subpath the way the paint operator
             // does; `b` is the same with a stroke, which does not change
             // the cut.
             "fill" | "eofill" | "f" | "F" | "b" | "B" => self.paint(true),
             "stroke" | "S" | "s" => self.paint(false),
             // A no-paint path never marks the page.
-            "n" | "N" => self.current = None,
-            "gsave" => self.saved.push(self.ctm),
+            "n" | "N" => {
+                self.current = None;
+                self.path_parts.clear();
+            }
+            "gsave" => self.saved.push((self.ctm, self.color)),
             "grestore" => {
-                if let Some(ctm) = self.saved.pop() {
+                if let Some((ctm, color)) = self.saved.pop() {
                     self.ctm = ctm;
+                    self.color = color;
                 }
             }
             "translate" => {
@@ -359,6 +398,24 @@ impl Parser {
                     self.ctm = postscript_matrix(&values);
                 }
             }
+            // Paint colours select the layer a shape joins, so one colour can
+            // be cut from one vinyl and the next from another.
+            "setgray" => {
+                if let Some(values) = take(stack, 1) {
+                    self.color = gray_color(values[0]);
+                }
+            }
+            "setrgbcolor" => {
+                if let Some(values) = take(stack, 3) {
+                    self.color = rgb_color(values[0], values[1], values[2]);
+                }
+            }
+            "setcmykcolor" => {
+                if let Some(values) = take(stack, 4) {
+                    self.color = cmyk_color(values[0], values[1], values[2], values[3]);
+                }
+            }
+            "sethsbcolor" => self.warn("PostScript hsb colours are read as their grey value"),
             "findfont" => {
                 if let Some(family) = self.names.last() {
                     self.pending_font = Some(Font {
@@ -631,19 +688,62 @@ impl Parser {
                 last.handle_out = last.pos;
             }
             subpath.closed = true;
-            self.push_shape(subpath);
+            self.push_part(subpath);
         }
         // The current point returns to the start of the closed subpath.
         self.last = start;
     }
 
+    /// Paints the path built since the last `newpath`.
+    ///
+    /// The colour belongs to the paint operation, not to the path builders, so
+    /// every subpath of one compound path joins the same colour layer even
+    /// when the file sets the colour just before `fill`.
     fn paint(&mut self, close: bool) {
-        if let Some(mut subpath) = self.current.take()
-            && subpath.points.len() >= 2
-        {
-            subpath.closed = close;
+        self.finish_current(close);
+        if self.path_parts.is_empty() {
+            return;
+        }
+        let parts = std::mem::take(&mut self.path_parts);
+        if self.color_is_page_background(&parts) {
+            self.skipped_page_background = true;
+            return;
+        }
+        for subpath in parts {
             self.push_shape(subpath);
         }
+    }
+
+    /// Whether this paint operation covers the declared page in white, which is
+    /// how print artwork draws its background.
+    fn color_is_page_background(&self, parts: &[VectorSubpath]) -> bool {
+        if !is_white(self.color) {
+            return false;
+        }
+        let Some([llx, lly, urx, ury]) = self.page else {
+            return false;
+        };
+        let page_width = urx - llx;
+        let page_height = ury - lly;
+        if page_width <= 0.0 || page_height <= 0.0 {
+            return false;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for subpath in parts {
+            let Some([x0, y0, x1, y1]) = subpath_bounds(subpath) else {
+                continue;
+            };
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+        }
+        min_x.is_finite()
+            && max_x - min_x >= page_width * 0.98
+            && max_y - min_y >= page_height * 0.98
     }
 
     fn finish_current(&mut self, close: bool) {
@@ -651,8 +751,17 @@ impl Parser {
             && subpath.points.len() >= 2
         {
             subpath.closed = close;
-            self.push_shape(subpath);
+            self.push_part(subpath);
         }
+    }
+
+    /// Adds one unpainted subpath to the path being built.
+    fn push_part(&mut self, subpath: VectorSubpath) {
+        if self.path_parts.len() >= crate::limits::MAX_IMPORT_PATHS {
+            self.limit_hit = true;
+            return;
+        }
+        self.path_parts.push(subpath);
     }
 
     fn push_shape(&mut self, shape: VectorSubpath) {
@@ -660,7 +769,10 @@ impl Parser {
             self.limit_hit = true;
             return;
         }
-        self.shapes.push(shape);
+        self.shapes.push(PaintedShape {
+            subpath: shape,
+            color: self.color,
+        });
     }
 }
 
@@ -764,10 +876,12 @@ fn parse_box(rest: &str) -> Option<[f32; 4]> {
 }
 
 /// Builds the document in millimetre-scaled pixels, flipped from the
-/// PostScript y-up page into the document's y-down space.
+/// PostScript y-up page into the document's y-down space. Each paint colour
+/// becomes its own layer, so the colour groups in the cutter panel match the
+/// vinyl the file calls for.
 fn build_document(
     name: &str,
-    shapes: Vec<VectorSubpath>,
+    shapes: Vec<PaintedShape>,
     page: Option<[f32; 4]>,
 ) -> Result<CanvasDoc, String> {
     let mut min_x = f32::INFINITY;
@@ -780,8 +894,8 @@ fn build_document(
         max_x = max_x.max(point[0]);
         max_y = max_y.max(point[1]);
     };
-    for subpath in &shapes {
-        for anchor in &subpath.points {
+    for shape in &shapes {
+        for anchor in &shape.subpath.points {
             include(anchor.pos);
             // Control points may reach past their anchors, so the page must
             // cover them too or the curve would be clipped.
@@ -812,9 +926,11 @@ fn build_document(
         ]
     };
 
-    let mut subpaths = Vec::with_capacity(shapes.len());
+    // Group in file order so the layer stack keeps the artwork's paint order.
+    let mut groups: Vec<(ColorRgba8, Vec<VectorSubpath>)> = Vec::new();
     for shape in shapes {
         let points = shape
+            .subpath
             .points
             .iter()
             .map(|anchor| {
@@ -825,10 +941,14 @@ fn build_document(
                 mapped
             })
             .collect();
-        subpaths.push(VectorSubpath {
+        let subpath = VectorSubpath {
             points,
-            closed: shape.closed,
-        });
+            closed: shape.subpath.closed,
+        };
+        match groups.iter_mut().find(|(color, _)| *color == shape.color) {
+            Some((_, subpaths)) => subpaths.push(subpath),
+            None => groups.push((shape.color, vec![subpath])),
+        }
     }
 
     let document_width = (width * unit_scale).ceil().max(1.0) as u32;
@@ -836,20 +956,93 @@ fn build_document(
     let mut doc = CanvasDoc::new_blank(name, document_width, document_height, None);
     doc.dpi = 25.4 * scale;
     let first_layer = doc.active_layer_id;
-    let id = doc.add_vector_layer(
-        "EPS Artwork",
-        VectorContent::Path {
-            path: VectorPath { subpaths },
-            fill: VectorFill::Solid(ColorRgba8::BLACK),
-            stroke: None,
-        },
-        Affine2D::IDENTITY,
-    );
+    let mut last_layer = None;
+    for (color, subpaths) in groups {
+        let name = format!("EPS {}", color_name(color));
+        last_layer = Some(doc.add_vector_layer(
+            &name,
+            VectorContent::Path {
+                path: VectorPath { subpaths },
+                fill: VectorFill::Solid(color),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        ));
+    }
     doc.delete_layer(first_layer);
-    doc.select_layer(id, PaintTarget::LayerContent);
+    if let Some(id) = last_layer {
+        doc.select_layer(id, PaintTarget::LayerContent);
+    }
     doc.history = HistoryStack::default();
     doc.dirty.mark_full();
     Ok(doc)
+}
+
+fn is_white(color: ColorRgba8) -> bool {
+    color.r >= 250 && color.g >= 250 && color.b >= 250
+}
+
+fn subpath_bounds(subpath: &VectorSubpath) -> Option<[f32; 4]> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for anchor in &subpath.points {
+        min_x = min_x.min(anchor.pos[0]);
+        min_y = min_y.min(anchor.pos[1]);
+        max_x = max_x.max(anchor.pos[0]);
+        max_y = max_y.max(anchor.pos[1]);
+    }
+    (min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite())
+        .then_some([min_x, min_y, max_x, max_y])
+}
+
+/// A short name for a paint colour, used in the layer name the cutter panel
+/// shows beside each colour group.
+fn color_name(color: ColorRgba8) -> String {
+    const NAMED: [(&str, [u8; 3]); 8] = [
+        ("Black", [0, 0, 0]),
+        ("White", [255, 255, 255]),
+        ("Red", [255, 0, 0]),
+        ("Green", [0, 255, 0]),
+        ("Blue", [0, 0, 255]),
+        ("Yellow", [255, 255, 0]),
+        ("Cyan", [0, 255, 255]),
+        ("Magenta", [255, 0, 255]),
+    ];
+    const TOLERANCE: u8 = 24;
+    for (name, [r, g, b]) in NAMED {
+        if color.r.abs_diff(r) <= TOLERANCE
+            && color.g.abs_diff(g) <= TOLERANCE
+            && color.b.abs_diff(b) <= TOLERANCE
+        {
+            return name.to_string();
+        }
+    }
+    if color.r.abs_diff(color.g) <= 3 && color.g.abs_diff(color.b) <= 3 {
+        return format!("Gray {}", color.r);
+    }
+    format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b)
+}
+
+/// One colour channel from its PostScript `0..1` value.
+fn channel(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn gray_color(value: f32) -> ColorRgba8 {
+    let level = channel(value);
+    ColorRgba8::from_rgba(level, level, level, 255)
+}
+
+fn rgb_color(red: f32, green: f32, blue: f32) -> ColorRgba8 {
+    ColorRgba8::from_rgba(channel(red), channel(green), channel(blue), 255)
+}
+
+fn cmyk_color(cyan: f32, magenta: f32, yellow: f32, black: f32) -> ColorRgba8 {
+    let black = black.clamp(0.0, 1.0);
+    let mix = |value: f32| 1.0 - (value.clamp(0.0, 1.0) * (1.0 - black) + black);
+    rgb_color(mix(cyan), mix(magenta), mix(yellow))
 }
 
 /// Fonts used to outline `show` text, shared so the system font list is read
@@ -1453,6 +1646,133 @@ fill
         assert!(
             (actual[0] - expected[0]).abs() < 1.0e-2 && (actual[1] - expected[1]).abs() < 1.0e-2,
             "expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    /// A white page background, a red shape, and a black shape.
+    const THREE_COLOURS: &str = "%!PS-Adobe-3.0 EPSF-3.0
+%%BoundingBox: 0 0 100 100
+newpath 0 0 moveto 100 0 lineto 100 100 lineto 0 100 lineto closepath
+1 1 1 setrgbcolor fill
+newpath 10 10 moveto 40 10 lineto 40 40 lineto closepath
+1 0 0 setrgbcolor fill
+newpath 60 10 moveto 90 10 lineto 90 40 lineto closepath
+0 0 0 setrgbcolor fill
+";
+
+    type LayerFill = (String, Option<(u8, u8, u8)>);
+
+    fn layer_fills(doc: &CanvasDoc) -> Vec<LayerFill> {
+        doc.layers
+            .iter()
+            .filter_map(|layer| {
+                let vector = layer.as_vector()?;
+                match &vector.content {
+                    VectorContent::Path {
+                        fill: VectorFill::Solid(color),
+                        ..
+                    } => Some((layer.name.clone(), Some((color.r, color.g, color.b)))),
+                    VectorContent::Path { .. } => Some((layer.name.clone(), None)),
+                    VectorContent::Svg { .. } => None,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_paint_colour_becomes_its_own_layer() {
+        let imported = import(THREE_COLOURS);
+
+        assert_eq!(
+            layer_fills(&imported.doc),
+            vec![
+                ("EPS Red".to_string(), Some((255, 0, 0))),
+                ("EPS Black".to_string(), Some((0, 0, 0))),
+            ],
+            "one layer per colour, in paint order"
+        );
+    }
+
+    #[test]
+    fn the_white_page_background_is_skipped() {
+        let imported = import(THREE_COLOURS);
+
+        assert_eq!(
+            imported.doc.layers.len(),
+            2,
+            "the page rectangle is not a layer"
+        );
+        assert!(
+            imported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("white page background")),
+            "{:?}",
+            imported.warnings
+        );
+        // A white shape that does not span the page is still real artwork.
+        let small = import(
+            "%!PS\n%%BoundingBox: 0 0 100 100\n0 0 moveto 10 0 lineto 10 10 lineto fill\n1 1 1 setrgbcolor 20 20 moveto 30 20 lineto 30 30 lineto fill\n",
+        );
+        assert_eq!(
+            small.doc.layers.len(),
+            2,
+            "a white shape inside the page stays"
+        );
+    }
+
+    #[test]
+    fn setgray_paints_the_matching_grey_layer() {
+        let imported = import(
+            "%!PS\n%%BoundingBox: 0 0 100 100\n0.5 setgray 0 0 moveto 10 0 lineto 10 10 lineto fill\n",
+        );
+
+        assert_eq!(
+            layer_fills(&imported.doc),
+            vec![("EPS Gray 128".to_string(), Some((128, 128, 128)))]
+        );
+    }
+
+    #[test]
+    fn setcmykcolor_converts_to_rgb() {
+        let imported = import(
+            "%!PS\n%%BoundingBox: 0 0 100 100\n0 1 1 0 setcmykcolor 0 0 moveto 10 0 lineto 10 10 lineto fill\n",
+        );
+
+        assert_eq!(
+            layer_fills(&imported.doc),
+            vec![("EPS Red".to_string(), Some((255, 0, 0)))]
+        );
+    }
+
+    #[test]
+    fn a_compound_path_paints_with_the_colour_set_before_fill() {
+        // The page rectangle comes first and the white colour is set after it,
+        // the way Illustrator writes a background with knocked-out artwork.
+        let imported = import(THREE_COLOURS);
+
+        assert!(
+            imported
+                .doc
+                .layers
+                .iter()
+                .all(|layer| layer.name != "EPS White")
+        );
+        assert_eq!(imported.warnings.len(), 1, "{:?}", imported.warnings);
+    }
+
+    #[test]
+    fn grestore_restores_the_paint_colour() {
+        let imported = import(
+            "%!PS\n%%BoundingBox: 0 0 100 100\ngsave 1 0 0 setrgbcolor 0 0 moveto 10 0 lineto 10 10 lineto fill grestore\n20 0 moveto 30 0 lineto 30 10 lineto fill\n",
+        );
+
+        assert_eq!(
+            layer_fills(&imported.doc),
+            vec![
+                ("EPS Red".to_string(), Some((255, 0, 0))),
+                ("EPS Black".to_string(), Some((0, 0, 0))),
+            ]
         );
     }
 

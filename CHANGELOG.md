@@ -165,6 +165,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same instant cannot each read the queue before the other's write and
   then drop it, and a save that cannot get the lock in five seconds reports
   that instead of hanging the window. A batch left by a crashed window still restores, and   the window that resumes it claims it.
+- EPS colour separation. Each paint colour in a PostScript file becomes its own
+  layer with that colour as its fill, so a black-and-red design arrives as two
+  colour groups the cutter panel can preview and send one at a time, or all
+  together. Compound paths take the colour set before their `fill` — the way
+  Illustrator writes a white background with knocked-out artwork — and a white
+  paint that covers the declared page is recognised as the page background and
+  skipped, so it neither cuts nor swallows a trim to the artwork.
 - One-click canvas trim. A project whose artwork sits inside wide margins can
   be cropped around it with **Trim to Artwork**: the button measures the cut
   geometry exactly as a cut flattens it — imported SVG, text glyph outlines,
