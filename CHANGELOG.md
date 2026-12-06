@@ -168,6 +168,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per-sheet completed-path checkpoint are saved to `queue.json`; a restart
   restores the unfinished batch and resumes after the paths already flushed.
   A corrupt queue is quarantined so it cannot block launch.
+- Open windows no longer share one autosave file. Each CutBear window claims
+  one of four instance slots, keeps its lock fresh with a heartbeat, and writes
+  `recovery-<slot>.rpsd`, so a second window cannot overwrite the first's crash
+  snapshot. A lock left by a killed process is taken over after two minutes,
+  recovery restores the newest snapshot that no live window owns and consumes
+  it, a corrupt snapshot is quarantined without hiding a good one in another
+  slot, and a snapshot left under the old single-instance name is still
+  recovered. A window that finds all four slots in use keeps working with
+  autosave off and says so.
 - Imports have an untrusted-input boundary. An imported file or in-memory
   buffer above 64 MiB is refused before it is read or parsed. DXF, PDF, and
   PostScript stop collecting at 50,000 paths, so a compact file cannot

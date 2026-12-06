@@ -2,23 +2,34 @@
 //!
 //! Snapshots use the same lossless `.rpsd` format as a normal project, so an
 //! autosave keeps every layer and is read back by the existing importer. The
-//! snapshot sits beside a small source-path file; after a clean shutdown both are
-//! removed, while a crash leaves them for the next launch.
+//! snapshot sits beside a small source-path file; after a clean shutdown both
+//! are removed, while a crash leaves them for the next launch.
+//!
+//! Several CutBear instances can run at once on one machine, so each one claims
+//! a numbered instance slot and writes `recovery-<slot>.rpsd`. A slot is a
+//! lock file that the owning process heartbeats; a slot whose lock is missing or
+//! two minutes stale is abandoned and may be taken over. Recovery restores the
+//! newest abandoned snapshot and leaves the snapshots of live instances alone,
+//! so one window never overwrites another's recovery data.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use editor_core::{CanvasDoc, load_rpsd_file, save_rpsd_file};
 
-const SNAPSHOT_FILE: &str = "recovery.rpsd";
-const SNAPSHOT_TEMP_FILE: &str = "recovery.rpsd.tmp";
-const SOURCE_FILE: &str = "source.path";
-const SOURCE_TEMP_FILE: &str = "source.path.tmp";
-const CORRUPT_FILE: &str = "recovery.rpsd.corrupt";
+/// How many CutBear instances may autosave at once.
+pub(crate) const MAX_INSTANCES: usize = 4;
+const LEGACY_SNAPSHOT_FILE: &str = "recovery.rpsd";
+const LEGACY_SOURCE_FILE: &str = "source.path";
+const LEGACY_CORRUPT_FILE: &str = "recovery.rpsd.corrupt";
 /// Delay between edits and the next recovery write.
 pub(crate) const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(2);
+/// How often a held slot lock is rewritten to prove its owner is alive.
+const LOCK_HEARTBEAT: Duration = Duration::from_secs(30);
+/// A lock older than this was left by a process that died without cleaning up.
+const LOCK_STALE_AFTER: Duration = Duration::from_secs(120);
 
 /// A recovered project and the file it was opened from, if any.
 #[derive(Clone, Debug)]
@@ -27,36 +38,198 @@ pub(crate) struct RecoverySnapshot {
     pub source_path: Option<PathBuf>,
 }
 
-/// The on-disk autosave location.
+fn snapshot_name(slot: usize) -> String {
+    format!("recovery-{slot}.rpsd")
+}
+
+fn source_name(slot: usize) -> String {
+    format!("source-{slot}.path")
+}
+
+fn corrupt_name(slot: usize) -> String {
+    format!("recovery-{slot}.rpsd.corrupt")
+}
+
+fn lock_name(slot: usize) -> String {
+    format!("instance-{slot}.lock")
+}
+
+/// The per-user state directory, honouring `XDG_STATE_HOME`.
+pub(crate) fn state_root() -> PathBuf {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|home| home.join(".local").join("state"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    state.join("cutbear").join("autosave")
+}
+
+/// An exclusive claim on one instance slot.
+///
+/// The lock is a file created with `create_new`, so two processes can never own
+/// the same slot. Its modification time is the heartbeat; the file is removed
+/// on drop so a normal exit frees the slot immediately. `Drop` runs after a
+/// panic as well, which keeps a crashed-and-caught instance from blocking a
+/// slot for the whole stale window.
+pub(crate) struct InstanceLock {
+    path: PathBuf,
+    slot: usize,
+    file: fs::File,
+}
+
+impl InstanceLock {
+    /// Claims the first free slot under `root`, taking over a stale lock.
+    ///
+    /// `Ok(None)` means every slot is held by a live instance.
+    pub(crate) fn acquire(root: &Path) -> Result<Option<Self>, String> {
+        fs::create_dir_all(root)
+            .map_err(|error| format!("failed to create autosave directory: {error}"))?;
+        for slot in 0..MAX_INSTANCES {
+            let path = root.join(lock_name(slot));
+            if let Some(lock) = Self::claim(&path, slot)? {
+                return Ok(Some(lock));
+            }
+        }
+        Ok(None)
+    }
+
+    fn claim(path: &Path, slot: usize) -> Result<Option<Self>, String> {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(file) => return Self::finish(path.to_path_buf(), slot, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(format!(
+                    "failed to acquire the autosave lock {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+        if !lock_is_abandoned(path) {
+            return Ok(None);
+        }
+        // The owner is gone. Removing first and re-creating keeps the claim
+        // exclusive: if another instance wins the race, `create_new` fails and
+        // that instance simply tries the next slot.
+        let _ = fs::remove_file(path);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(file) => Self::finish(path.to_path_buf(), slot, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(error) => Err(format!(
+                "failed to take over the autosave lock {}: {error}",
+                path.display()
+            )),
+        }
+    }
+
+    fn finish(path: PathBuf, slot: usize, mut file: fs::File) -> Result<Option<Self>, String> {
+        write_owner(&mut file, &path)?;
+        Ok(Some(Self { path, slot, file }))
+    }
+
+    pub(crate) fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// Rewrites the lock file so other instances see a live owner.
+    pub(crate) fn heartbeat(&mut self) -> Result<(), String> {
+        write_owner(&mut self.file, &self.path)
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn write_owner(file: &mut fs::File, path: &Path) -> Result<(), String> {
+    let pid = std::process::id();
+    file.set_len(0)
+        .and_then(|()| {
+            use std::io::Seek;
+            file.seek(std::io::SeekFrom::Start(0))
+        })
+        .map_err(|error| {
+            format!(
+                "failed to update the autosave lock {}: {error}",
+                path.display()
+            )
+        })?;
+    file.write_all(format!("{pid}\n").as_bytes())
+        .map_err(|error| {
+            format!(
+                "failed to update the autosave lock {}: {error}",
+                path.display()
+            )
+        })?;
+    file.flush().map_err(|error| {
+        format!(
+            "failed to update the autosave lock {}: {error}",
+            path.display()
+        )
+    })
+}
+
+/// Whether the lock at `path` was left behind by a process that is no longer
+/// running. A missing file counts as abandoned so a caller can retry its claim.
+fn lock_is_abandoned(path: &Path) -> bool {
+    match fs::metadata(path).and_then(|metadata| metadata.modified()) {
+        Ok(modified) => match SystemTime::now().duration_since(modified) {
+            Ok(age) => age > LOCK_STALE_AFTER,
+            Err(_) => false,
+        },
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The on-disk autosave location for one instance slot.
 #[derive(Clone, Debug)]
 pub(crate) struct RecoveryStore {
     root: PathBuf,
+    slot: usize,
 }
 
 impl RecoveryStore {
+    /// The first slot, used by tests that predate instance slots.
+    #[cfg(test)]
     pub(crate) fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self { root, slot: 0 }
     }
 
-    /// The per-user state directory, honouring `XDG_STATE_HOME`.
-    pub(crate) fn system() -> Self {
-        let state = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .map(|home| home.join(".local").join("state"))
-            })
-            .unwrap_or_else(std::env::temp_dir);
-        Self::new(state.join("cutbear").join("autosave"))
+    pub(crate) fn for_slot(root: PathBuf, slot: usize) -> Self {
+        Self { root, slot }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot(&self) -> usize {
+        self.slot
     }
 
     fn snapshot_path(&self) -> PathBuf {
-        self.root.join(SNAPSHOT_FILE)
+        self.root.join(snapshot_name(self.slot))
     }
 
     fn source_path(&self) -> PathBuf {
-        self.root.join(SOURCE_FILE)
+        self.root.join(source_name(self.slot))
+    }
+
+    fn snapshot_temp_path(&self) -> PathBuf {
+        self.root.join(format!("{}.tmp", snapshot_name(self.slot)))
+    }
+
+    fn source_temp_path(&self) -> PathBuf {
+        self.root.join(format!("{}.tmp", source_name(self.slot)))
     }
 
     /// Writes a snapshot atomically enough that a crash never leaves a partial
@@ -67,7 +240,7 @@ impl RecoveryStore {
         fs::create_dir_all(&self.root)
             .map_err(|error| format!("failed to create autosave directory: {error}"))?;
         let snapshot = self.snapshot_path();
-        let pending = self.root.join(SNAPSHOT_TEMP_FILE);
+        let pending = self.snapshot_temp_path();
         let result = (|| -> Result<(), String> {
             save_rpsd_file(doc, &pending)?;
             sync_file(&pending)?;
@@ -90,38 +263,95 @@ impl RecoveryStore {
         Ok(())
     }
 
-    /// Reads the last snapshot, if one survived a crash. A corrupt snapshot is
-    /// moved aside so it is kept for diagnosis but cannot block every launch.
+    /// Reads the newest snapshot that no live instance still owns. A corrupt
+    /// snapshot is moved aside so it is kept for diagnosis but cannot block
+    /// every launch, and a snapshot that was restored is consumed so the next
+    /// launch does not restore it again.
     pub(crate) fn load(&self) -> Result<Option<RecoverySnapshot>, String> {
         self.cleanup_temps();
-        let snapshot = self.snapshot_path();
-        if !snapshot.is_file() {
-            let _ = remove_if_exists(&self.source_path());
-            return Ok(None);
-        }
-        let doc = match load_rpsd_file(&snapshot) {
-            Ok(doc) => doc,
-            Err(_) => {
-                let _ = self.quarantine_corrupt();
-                let _ = remove_if_exists(&self.source_path());
-                return Ok(None);
+        let mut candidates = self.candidates();
+        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.modified));
+        let mut restored = None;
+        for candidate in &candidates {
+            match load_rpsd_file(&candidate.snapshot) {
+                Ok(doc) => {
+                    let source_path = fs::read_to_string(&candidate.source)
+                        .ok()
+                        .map(|path| PathBuf::from(path.trim()))
+                        .filter(|path| !path.as_os_str().is_empty());
+                    restored = Some(RecoverySnapshot { doc, source_path });
+                    break;
+                }
+                Err(_) => {
+                    self.quarantine_corrupt(candidate);
+                }
             }
+        }
+        // Every candidate belongs to this instance or to an instance that is
+        // gone, so the leftovers are consumed whether or not one was valid.
+        for candidate in &candidates {
+            let _ = fs::remove_file(&candidate.snapshot);
+            let _ = fs::remove_file(&candidate.source);
+        }
+        if !candidates.is_empty() {
+            sync_parent(&self.snapshot_path())?;
+        }
+        Ok(restored)
+    }
+
+    /// A snapshot may be recovered when nothing can write it again: this
+    /// instance's own slot (a crashed predecessor), a slot whose lock is gone or
+    /// stale, or the single-instance files of an older release.
+    fn candidates(&self) -> Vec<SnapshotCandidate> {
+        let mut candidates = Vec::new();
+        let mut push = |snapshot: PathBuf, source: PathBuf| {
+            let Ok(metadata) = fs::metadata(&snapshot) else {
+                return;
+            };
+            if !metadata.is_file() {
+                return;
+            }
+            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            candidates.push(SnapshotCandidate {
+                snapshot,
+                source,
+                modified,
+            });
         };
-        let source_path = fs::read_to_string(self.source_path())
-            .ok()
-            .map(|path| PathBuf::from(path.trim()))
-            .filter(|path| !path.as_os_str().is_empty());
-        Ok(Some(RecoverySnapshot { doc, source_path }))
+        push(
+            self.root.join(LEGACY_SNAPSHOT_FILE),
+            self.root.join(LEGACY_SOURCE_FILE),
+        );
+        push(self.snapshot_path(), self.source_path());
+        for slot in 0..MAX_INSTANCES {
+            if slot == self.slot {
+                continue;
+            }
+            if !lock_is_abandoned(&self.root.join(lock_name(slot))) {
+                continue;
+            }
+            push(
+                self.root.join(snapshot_name(slot)),
+                self.root.join(source_name(slot)),
+            );
+        }
+        candidates
     }
 
     /// Removes recovery state after a clean shutdown.
+    ///
+    /// Only this instance's own files are removed, plus the single-instance
+    /// files of an older release, which no live instance can own.
     pub(crate) fn clear(&self) -> Result<(), String> {
         for path in [
             self.snapshot_path(),
             self.source_path(),
-            self.root.join(CORRUPT_FILE),
-            self.root.join(SNAPSHOT_TEMP_FILE),
-            self.root.join(SOURCE_TEMP_FILE),
+            self.root.join(corrupt_name(self.slot)),
+            self.snapshot_temp_path(),
+            self.source_temp_path(),
+            self.root.join(LEGACY_SNAPSHOT_FILE),
+            self.root.join(LEGACY_SOURCE_FILE),
+            self.root.join(LEGACY_CORRUPT_FILE),
         ] {
             remove_if_exists(&path)?;
         }
@@ -130,17 +360,29 @@ impl RecoveryStore {
     }
 
     fn cleanup_temps(&self) {
-        let _ = remove_if_exists(&self.root.join(SNAPSHOT_TEMP_FILE));
-        let _ = remove_if_exists(&self.root.join(SOURCE_TEMP_FILE));
+        let _ = remove_if_exists(&self.snapshot_temp_path());
+        let _ = remove_if_exists(&self.source_temp_path());
+        let _ = remove_if_exists(&self.root.join(format!("{LEGACY_SNAPSHOT_FILE}.tmp")));
+        let _ = remove_if_exists(&self.root.join(format!("{LEGACY_SOURCE_FILE}.tmp")));
     }
 
-    fn quarantine_corrupt(&self) -> Result<(), String> {
-        let corrupt = self.root.join(CORRUPT_FILE);
-        remove_if_exists(&corrupt)?;
-        fs::rename(self.snapshot_path(), &corrupt)
-            .map_err(|error| format!("failed to quarantine autosave: {error}"))?;
-        sync_parent(&corrupt)
+    fn quarantine_corrupt(&self, candidate: &SnapshotCandidate) {
+        let name = candidate
+            .snapshot
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| snapshot_name(self.slot));
+        let corrupt = self.root.join(format!("{name}.corrupt"));
+        let _ = remove_if_exists(&corrupt);
+        let _ = fs::rename(&candidate.snapshot, &corrupt);
+        let _ = sync_parent(&corrupt);
     }
+}
+
+struct SnapshotCandidate {
+    snapshot: PathBuf,
+    source: PathBuf,
+    modified: SystemTime,
 }
 
 fn remove_if_exists(path: &Path) -> Result<(), String> {
@@ -210,13 +452,48 @@ fn sync_parent(_path: &Path) -> Result<(), String> {
 /// Autosave timing around the document's native history save point.
 pub(crate) struct AutosaveState {
     store: Option<RecoveryStore>,
+    lock: Option<InstanceLock>,
     interval: Duration,
     last_attempt: Instant,
+    last_heartbeat: Instant,
+    /// Why autosave is off, when it could not claim a slot.
+    disabled_reason: Option<String>,
 }
 
 impl AutosaveState {
     pub(crate) fn system() -> Self {
-        Self::with_store(RecoveryStore::system(), AUTOSAVE_INTERVAL)
+        Self::for_root(state_root(), AUTOSAVE_INTERVAL)
+    }
+
+    /// Claims an instance slot, or disables autosave when every slot is held by
+    /// a live instance. The reason is kept so the window can say why.
+    pub(crate) fn for_root(root: PathBuf, interval: Duration) -> Self {
+        match InstanceLock::acquire(&root) {
+            Ok(Some(lock)) => {
+                Self::with_store(RecoveryStore::for_slot(root, lock.slot()), interval)
+                    .with_lock(lock)
+            }
+            Ok(None) => Self::unavailable(format!(
+                "Autosave is off: {MAX_INSTANCES} CutBear windows are already open and each keeps its own recovery snapshot."
+            )),
+            Err(error) => Self::unavailable(format!("Autosave is off: {error}")),
+        }
+    }
+
+    fn with_lock(mut self, lock: InstanceLock) -> Self {
+        self.lock = Some(lock);
+        self
+    }
+
+    fn unavailable(reason: String) -> Self {
+        Self {
+            store: None,
+            lock: None,
+            interval: AUTOSAVE_INTERVAL,
+            last_attempt: Instant::now(),
+            last_heartbeat: Instant::now(),
+            disabled_reason: Some(reason),
+        }
     }
 
     /// A state that never touches the filesystem, used by UI tests.
@@ -224,19 +501,42 @@ impl AutosaveState {
     pub(crate) fn disabled() -> Self {
         Self {
             store: None,
+            lock: None,
             interval: AUTOSAVE_INTERVAL,
             last_attempt: Instant::now(),
+            last_heartbeat: Instant::now(),
+            disabled_reason: None,
         }
     }
 
     pub(crate) fn with_store(store: RecoveryStore, interval: Duration) -> Self {
         Self {
             store: Some(store),
+            lock: None,
             interval,
             last_attempt: Instant::now()
                 .checked_sub(interval)
                 .unwrap_or_else(Instant::now),
+            last_heartbeat: Instant::now(),
+            disabled_reason: None,
         }
+    }
+
+    /// Why autosave is off, when it could not claim an instance slot.
+    pub(crate) fn disabled_reason(&self) -> Option<&str> {
+        self.disabled_reason.as_deref()
+    }
+
+    /// Keeps the instance lock fresh, at most once per heartbeat.
+    pub(crate) fn maintain(&mut self) {
+        let Some(lock) = self.lock.as_mut() else {
+            return;
+        };
+        if self.last_heartbeat.elapsed() < LOCK_HEARTBEAT {
+            return;
+        }
+        self.last_heartbeat = Instant::now();
+        let _ = lock.heartbeat();
     }
 
     /// A project just opened from disk has no pending changes.
@@ -252,7 +552,7 @@ impl AutosaveState {
         self.last_attempt = Instant::now();
     }
 
-    /// Forgets a snapshot from a different project.
+    /// Forgets this instance's snapshot from a different project.
     pub(crate) fn discard_recovery(&mut self) {
         if let Some(store) = &self.store {
             let _ = store.clear();
@@ -283,6 +583,7 @@ impl AutosaveState {
         doc: &mut CanvasDoc,
         source: Option<&Path>,
     ) -> Result<(), String> {
+        self.maintain();
         let Some(store) = &self.store else {
             return Ok(());
         };
@@ -298,6 +599,7 @@ impl AutosaveState {
         doc: &mut CanvasDoc,
         source: Option<&Path>,
     ) -> Option<Result<(), String>> {
+        self.maintain();
         if self.store.is_none() || !self.is_dirty(doc) {
             return None;
         }
@@ -307,11 +609,13 @@ impl AutosaveState {
         Some(self.save_now(doc, source))
     }
 
-    /// Drops recovery state when the application exits normally.
+    /// Drops recovery state and the instance slot when the application exits
+    /// normally.
     pub(crate) fn shutdown(&mut self) {
         if let Some(store) = &self.store {
             let _ = store.clear();
         }
+        self.lock = None;
     }
 }
 
@@ -325,8 +629,11 @@ mod tests {
 
     impl TempDir {
         fn new(label: &str) -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("cutbear-autosave-{label}-{}", std::process::id()));
+            let path = std::env::temp_dir().join(format!(
+                "cutbear-autosave-{label}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
             let _ = fs::remove_dir_all(&path);
             Self { path }
         }
@@ -346,6 +653,16 @@ mod tests {
 
     fn state(root: &Path) -> AutosaveState {
         AutosaveState::with_store(RecoveryStore::new(root.to_path_buf()), Duration::ZERO)
+    }
+
+    /// Backdates a file so it looks like it was written long ago.
+    fn age(path: &Path, seconds: u64) {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open file to age it");
+        file.set_modified(SystemTime::now() - Duration::from_secs(seconds))
+            .expect("backdate file");
     }
 
     #[test]
@@ -403,6 +720,7 @@ mod tests {
         autosave
             .save_now(&mut doc, Some(&temp.path.join("first.rpsd")))
             .expect("first autosave");
+        age(&temp.path.join(snapshot_name(0)), 60);
 
         doc.name = "Second".to_string();
         autosave
@@ -418,6 +736,21 @@ mod tests {
             snapshot.source_path.as_deref(),
             Some(temp.path.join("second.rpsd").as_path())
         );
+    }
+
+    #[test]
+    fn recovery_consumes_the_snapshot_it_restored() {
+        let temp = TempDir::new("consume");
+        let store = RecoveryStore::new(temp.path.clone());
+        store
+            .save(&document("Consumed"), None)
+            .expect("save snapshot");
+        assert!(temp.path.join(snapshot_name(0)).is_file());
+
+        assert!(store.load().expect("first load").is_some());
+
+        assert!(!temp.path.join(snapshot_name(0)).exists());
+        assert!(store.load().expect("second load").is_none());
     }
 
     #[test]
@@ -438,8 +771,8 @@ mod tests {
                 .expect("read after shutdown")
                 .is_none()
         );
-        assert!(!temp.path.join(SNAPSHOT_FILE).exists());
-        assert!(!temp.path.join(SOURCE_FILE).exists());
+        assert!(!temp.path.join(snapshot_name(0)).exists());
+        assert!(!temp.path.join(source_name(0)).exists());
     }
 
     #[test]
@@ -453,19 +786,19 @@ mod tests {
             .save(&doc, Some(&source))
             .expect("save autosave snapshot");
 
-        assert!(temp.path.join(SNAPSHOT_FILE).is_file());
-        assert!(temp.path.join(SOURCE_FILE).is_file());
-        assert!(!temp.path.join(SNAPSHOT_TEMP_FILE).exists());
-        assert!(!temp.path.join(SOURCE_TEMP_FILE).exists());
+        assert!(temp.path.join(snapshot_name(0)).is_file());
+        assert!(temp.path.join(source_name(0)).is_file());
+        assert!(!temp.path.join(format!("{}.tmp", snapshot_name(0))).exists());
+        assert!(!temp.path.join(format!("{}.tmp", source_name(0))).exists());
     }
 
     #[test]
     fn corrupt_snapshot_is_quarantined_and_ignored() {
         let temp = TempDir::new("corrupt");
         fs::create_dir_all(&temp.path).expect("create autosave directory");
-        fs::write(temp.path.join(SNAPSHOT_FILE), b"not an rpsd archive")
+        fs::write(temp.path.join(snapshot_name(0)), b"not an rpsd archive")
             .expect("write corrupt snapshot");
-        fs::write(temp.path.join(SOURCE_FILE), b"/tmp/original.rpsd")
+        fs::write(temp.path.join(source_name(0)), b"/tmp/original.rpsd")
             .expect("write stale source path");
         let store = RecoveryStore::new(temp.path.clone());
 
@@ -475,9 +808,13 @@ mod tests {
                 .expect("corrupt snapshot should not block startup")
                 .is_none()
         );
-        assert!(temp.path.join(CORRUPT_FILE).is_file());
-        assert!(!temp.path.join(SNAPSHOT_FILE).exists());
-        assert!(!temp.path.join(SOURCE_FILE).exists());
+        assert!(
+            temp.path
+                .join(format!("{}.corrupt", snapshot_name(0)))
+                .is_file()
+        );
+        assert!(!temp.path.join(snapshot_name(0)).exists());
+        assert!(!temp.path.join(source_name(0)).exists());
     }
 
     #[test]
@@ -489,40 +826,300 @@ mod tests {
         store
             .save(&doc, Some(&temp.path.join("original.rpsd")))
             .expect("save with source");
-        assert!(temp.path.join(SOURCE_FILE).is_file());
+        assert!(temp.path.join(source_name(0)).is_file());
 
         store.save(&doc, None).expect("save without source");
-        assert!(!temp.path.join(SOURCE_FILE).exists());
-        assert!(!temp.path.join(SOURCE_TEMP_FILE).exists());
-        assert!(temp.path.join(SNAPSHOT_FILE).is_file());
+        assert!(!temp.path.join(source_name(0)).exists());
+        assert!(!temp.path.join(format!("{}.tmp", source_name(0))).exists());
+        assert!(temp.path.join(snapshot_name(0)).is_file());
     }
 
     #[test]
     fn load_cleans_stale_temp_files() {
         let temp = TempDir::new("stale-temps");
         fs::create_dir_all(&temp.path).expect("create autosave directory");
-        fs::write(temp.path.join(SNAPSHOT_TEMP_FILE), b"partial")
-            .expect("write stale snapshot temp");
-        fs::write(temp.path.join(SOURCE_TEMP_FILE), b"partial").expect("write stale source temp");
+        fs::write(
+            temp.path.join(format!("{}.tmp", snapshot_name(0))),
+            b"partial",
+        )
+        .expect("write stale snapshot temp");
+        fs::write(
+            temp.path.join(format!("{}.tmp", source_name(0))),
+            b"partial",
+        )
+        .expect("write stale source temp");
         let store = RecoveryStore::new(temp.path.clone());
 
         assert!(store.load().expect("load without snapshot").is_none());
-        assert!(!temp.path.join(SNAPSHOT_TEMP_FILE).exists());
-        assert!(!temp.path.join(SOURCE_TEMP_FILE).exists());
+        assert!(!temp.path.join(format!("{}.tmp", snapshot_name(0))).exists());
+        assert!(!temp.path.join(format!("{}.tmp", source_name(0))).exists());
     }
 
     #[test]
     fn clean_shutdown_removes_corrupt_snapshots_and_temps() {
         let temp = TempDir::new("clear-all");
         fs::create_dir_all(&temp.path).expect("create autosave directory");
-        fs::write(temp.path.join(CORRUPT_FILE), b"corrupt").expect("write quarantined snapshot");
-        fs::write(temp.path.join(SNAPSHOT_TEMP_FILE), b"partial").expect("write snapshot temp");
-        fs::write(temp.path.join(SOURCE_TEMP_FILE), b"partial").expect("write source temp");
+        fs::write(
+            temp.path.join(format!("{}.corrupt", snapshot_name(0))),
+            b"corrupt",
+        )
+        .expect("write quarantined snapshot");
+        fs::write(
+            temp.path.join(format!("{}.tmp", snapshot_name(0))),
+            b"partial",
+        )
+        .expect("write snapshot temp");
+        fs::write(
+            temp.path.join(format!("{}.tmp", source_name(0))),
+            b"partial",
+        )
+        .expect("write source temp");
         let store = RecoveryStore::new(temp.path.clone());
 
         store.clear().expect("clear recovery state");
-        assert!(!temp.path.join(CORRUPT_FILE).exists());
-        assert!(!temp.path.join(SNAPSHOT_TEMP_FILE).exists());
-        assert!(!temp.path.join(SOURCE_TEMP_FILE).exists());
+        assert!(
+            !temp
+                .path
+                .join(format!("{}.corrupt", snapshot_name(0)))
+                .exists()
+        );
+        assert!(!temp.path.join(format!("{}.tmp", snapshot_name(0))).exists());
+        assert!(!temp.path.join(format!("{}.tmp", source_name(0))).exists());
+    }
+
+    #[test]
+    fn instance_slots_are_claimed_in_order_and_released_on_drop() {
+        let temp = TempDir::new("slot-order");
+        fs::create_dir_all(&temp.path).expect("create autosave directory");
+        let first = InstanceLock::acquire(&temp.path)
+            .expect("acquire first")
+            .expect("slot 0 is free");
+        let second = InstanceLock::acquire(&temp.path)
+            .expect("acquire second")
+            .expect("slot 1 is free");
+        assert_eq!(first.slot(), 0);
+        assert_eq!(second.slot(), 1);
+        assert!(temp.path.join(lock_name(1)).is_file());
+
+        drop(first);
+
+        assert!(!temp.path.join(lock_name(0)).exists());
+        let reused = InstanceLock::acquire(&temp.path)
+            .expect("acquire reused")
+            .expect("slot 0 is free again");
+        assert_eq!(reused.slot(), 0);
+    }
+
+    #[test]
+    fn every_slot_held_by_a_live_instance_disables_autosave() {
+        let temp = TempDir::new("slots-full");
+        fs::create_dir_all(&temp.path).expect("create autosave directory");
+        let mut held = Vec::new();
+        for _ in 0..MAX_INSTANCES {
+            held.push(
+                InstanceLock::acquire(&temp.path)
+                    .expect("acquire slot")
+                    .expect("a slot is free"),
+            );
+        }
+
+        let autosave = AutosaveState::for_root(temp.path.clone(), Duration::ZERO);
+
+        assert!(autosave.disabled_reason().is_some());
+        assert!(autosave.load_recovery().expect("no snapshot").is_none());
+        assert!(
+            InstanceLock::acquire(&temp.path)
+                .expect("acquire")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_stale_lock_is_taken_over() {
+        let temp = TempDir::new("stale-lock");
+        fs::create_dir_all(&temp.path).expect("create autosave directory");
+        fs::write(temp.path.join(lock_name(0)), b"999999\n").expect("write abandoned lock");
+        age(
+            &temp.path.join(lock_name(0)),
+            LOCK_STALE_AFTER.as_secs() + 30,
+        );
+
+        let lock = InstanceLock::acquire(&temp.path)
+            .expect("acquire")
+            .expect("the abandoned slot is reused");
+
+        assert_eq!(lock.slot(), 0);
+        let owner = fs::read_to_string(temp.path.join(lock_name(0))).expect("read lock");
+        assert_eq!(owner.trim(), std::process::id().to_string());
+    }
+
+    #[test]
+    fn a_live_lock_is_left_alone() {
+        let temp = TempDir::new("live-lock");
+        fs::create_dir_all(&temp.path).expect("create autosave directory");
+        fs::write(temp.path.join(lock_name(0)), b"999999\n").expect("write live lock");
+
+        let lock = InstanceLock::acquire(&temp.path)
+            .expect("acquire")
+            .expect("a free slot exists");
+
+        assert_eq!(lock.slot(), 1);
+        let owner = fs::read_to_string(temp.path.join(lock_name(0))).expect("read live lock");
+        assert_eq!(owner.trim(), "999999");
+    }
+
+    #[test]
+    fn a_heartbeat_keeps_the_lock_fresh() {
+        let temp = TempDir::new("heartbeat");
+        fs::create_dir_all(&temp.path).expect("create autosave directory");
+        let mut autosave = AutosaveState::for_root(temp.path.clone(), Duration::ZERO);
+        let lock = temp.path.join(lock_name(0));
+        age(&lock, LOCK_STALE_AFTER.as_secs() + 30);
+        assert!(lock_is_abandoned(&lock));
+
+        autosave.last_heartbeat = Instant::now()
+            .checked_sub(LOCK_HEARTBEAT)
+            .unwrap_or_else(Instant::now);
+        autosave.maintain();
+
+        assert!(!lock_is_abandoned(&lock));
+        assert_eq!(autosave.store.as_ref().map(RecoveryStore::slot), Some(0));
+    }
+
+    #[test]
+    fn two_instances_keep_separate_snapshots() {
+        let temp = TempDir::new("two-instances");
+        fs::create_dir_all(&temp.path).expect("create autosave directory");
+        let first_lock = InstanceLock::acquire(&temp.path)
+            .expect("acquire first")
+            .expect("slot 0");
+        let second_lock = InstanceLock::acquire(&temp.path)
+            .expect("acquire second")
+            .expect("slot 1");
+        let first = RecoveryStore::for_slot(temp.path.clone(), first_lock.slot());
+        let second = RecoveryStore::for_slot(temp.path.clone(), second_lock.slot());
+
+        first
+            .save(&document("First window"), None)
+            .expect("save first");
+        second
+            .save(&document("Second window"), None)
+            .expect("save second");
+        assert!(temp.path.join(snapshot_name(0)).is_file());
+        assert!(temp.path.join(snapshot_name(1)).is_file());
+
+        first.clear().expect("clear the first window");
+
+        assert!(!temp.path.join(snapshot_name(0)).exists());
+        assert!(
+            temp.path.join(snapshot_name(1)).is_file(),
+            "the other window's recovery data stays"
+        );
+    }
+
+    #[test]
+    fn recovery_picks_the_newest_abandoned_snapshot() {
+        let temp = TempDir::new("newest-abandoned");
+        fs::create_dir_all(&temp.path).expect("create autosave directory");
+        RecoveryStore::for_slot(temp.path.clone(), 1)
+            .save(&document("Older window"), None)
+            .expect("save older");
+        RecoveryStore::for_slot(temp.path.clone(), 2)
+            .save(&document("Newer window"), None)
+            .expect("save newer");
+        age(&temp.path.join(snapshot_name(1)), 120);
+        // Both locks are gone, so both snapshots were abandoned.
+
+        let recovered = RecoveryStore::new(temp.path.clone())
+            .load()
+            .expect("load recovery")
+            .expect("a snapshot is recovered");
+
+        assert_eq!(recovered.doc.name, "Newer window");
+        assert!(!temp.path.join(snapshot_name(1)).exists());
+        assert!(!temp.path.join(snapshot_name(2)).exists());
+    }
+
+    #[test]
+    fn recovery_leaves_a_live_instances_snapshot_alone() {
+        let temp = TempDir::new("live-snapshot");
+        fs::create_dir_all(&temp.path).expect("create autosave directory");
+        let _live = InstanceLock::acquire(&temp.path)
+            .expect("acquire")
+            .expect("slot 0");
+        RecoveryStore::for_slot(temp.path.clone(), 0)
+            .save(&document("Live window"), None)
+            .expect("save live snapshot");
+        // This instance owns slot 1 and found an abandoned snapshot in slot 2.
+        let _own = InstanceLock::acquire(&temp.path)
+            .expect("acquire own")
+            .expect("slot 1");
+        RecoveryStore::for_slot(temp.path.clone(), 2)
+            .save(&document("Crashed window"), None)
+            .expect("save abandoned snapshot");
+
+        let recovered = RecoveryStore::for_slot(temp.path.clone(), 1)
+            .load()
+            .expect("load recovery")
+            .expect("the abandoned snapshot is recovered");
+
+        assert_eq!(recovered.doc.name, "Crashed window");
+        assert!(
+            temp.path.join(snapshot_name(0)).is_file(),
+            "the live window keeps its snapshot"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_snapshot_does_not_hide_a_good_one() {
+        let temp = TempDir::new("corrupt-then-good");
+        fs::create_dir_all(&temp.path).expect("create autosave directory");
+        fs::write(temp.path.join(snapshot_name(2)), b"not an rpsd archive")
+            .expect("write corrupt snapshot");
+        RecoveryStore::for_slot(temp.path.clone(), 1)
+            .save(&document("Good window"), None)
+            .expect("save good snapshot");
+        age(&temp.path.join(snapshot_name(1)), 300);
+
+        let recovered = RecoveryStore::new(temp.path.clone())
+            .load()
+            .expect("load recovery")
+            .expect("the good snapshot is recovered");
+
+        assert_eq!(recovered.doc.name, "Good window");
+        assert!(
+            temp.path
+                .join(format!("{}.corrupt", snapshot_name(2)))
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn a_single_instance_snapshot_from_an_older_release_is_recovered() {
+        let temp = TempDir::new("legacy-snapshot");
+        fs::create_dir_all(&temp.path).expect("create autosave directory");
+        let legacy = RecoveryStore::new(temp.path.join("legacy"));
+        legacy
+            .save(&document("Older release"), None)
+            .expect("save legacy snapshot");
+        fs::rename(
+            temp.path.join("legacy").join(snapshot_name(0)),
+            temp.path.join(LEGACY_SNAPSHOT_FILE),
+        )
+        .expect("move to the legacy name");
+        fs::write(temp.path.join(LEGACY_SOURCE_FILE), b"/tmp/legacy.rpsd")
+            .expect("write legacy source");
+
+        let recovered = RecoveryStore::new(temp.path.clone())
+            .load()
+            .expect("load legacy recovery")
+            .expect("the legacy snapshot is recovered");
+
+        assert_eq!(recovered.doc.name, "Older release");
+        assert_eq!(
+            recovered.source_path.as_deref(),
+            Some(Path::new("/tmp/legacy.rpsd"))
+        );
+        assert!(!temp.path.join(LEGACY_SNAPSHOT_FILE).exists());
     }
 }

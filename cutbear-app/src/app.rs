@@ -184,6 +184,11 @@ impl CutBearApp {
             app.restore_recovery();
         }
         app.restore_send_queue();
+        // A window that could not claim an autosave slot still works; say so
+        // rather than leaving the operator to find out after a crash.
+        if let Some(reason) = app.autosave.disabled_reason() {
+            app.status = Some(reason.to_string());
+        }
         app
     }
 
@@ -1436,6 +1441,7 @@ impl eframe::App for CutBearApp {
         self.show_new_project_dialog(&ctx);
         self.show_raster_import_dialog(&ctx);
 
+        self.autosave.maintain();
         let autosave_result = self
             .doc
             .as_mut()
