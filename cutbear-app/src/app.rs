@@ -12,8 +12,8 @@ use cutbear_core::{
     load_pdf, machines_directory, polyline_length,
 };
 use cutbear_plotter::{
-    JobHandle, RasterTraceMode, RasterTraceSettings, SerialTransport, cut_layers, spawn_flow,
-    spawn_job_from, trace_layer_pixels,
+    JobHandle, RasterTraceMode, RasterTraceSettings, SerialTransport, cut_artwork_bounds,
+    cut_layers, spawn_flow, spawn_job_from, trace_layer_pixels,
 };
 use cutbear_ui::{
     CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, SavedQueue, show_cutbear_panel,
@@ -142,6 +142,7 @@ struct HeaderRequest {
     save_as: bool,
     add_artwork: bool,
     reload: bool,
+    trim: bool,
     export: bool,
 }
 
@@ -1231,6 +1232,39 @@ impl CutBearApp {
         Ok(())
     }
 
+    /// Crops the canvas around the artwork that will be cut, so a project with
+    /// wide margins becomes a sheet that matches its artwork. The cut geometry
+    /// is unchanged; only the canvas and every layer's offset move.
+    fn trim_canvas_to_artwork(&mut self) {
+        let Some(doc) = self.doc.as_mut() else {
+            self.status = Some("Open or create a project before trimming".to_string());
+            return;
+        };
+        let selected: Vec<LayerId> = cut_layers(doc)
+            .into_iter()
+            .filter(|layer| layer.visible && layer.cuttable)
+            .map(|layer| layer.id)
+            .collect();
+        let Some(rect) = cut_artwork_bounds(doc, &selected) else {
+            self.status = Some("There is no artwork on the cut layers to trim to".to_string());
+            return;
+        };
+        if rect.x == 0 && rect.y == 0 && rect.w == doc.width && rect.h == doc.height {
+            self.status = Some("The canvas already matches the artwork".to_string());
+            return;
+        }
+        let before_width = doc.width;
+        let before_height = doc.height;
+        if doc.crop_document(rect, false) {
+            self.status = Some(format!(
+                "Trimmed the canvas from {before_width}×{before_height} to {}×{} px",
+                doc.width, doc.height
+            ));
+        } else {
+            self.status = Some("The canvas could not be trimmed".to_string());
+        }
+    }
+
     fn handle_action(&mut self, action: CutBearAction) {
         match action {
             CutBearAction::None | CutBearAction::OpenInCutBear => {}
@@ -1283,6 +1317,7 @@ impl CutBearApp {
         let mut save_as_requested = false;
         let mut add_artwork_requested = false;
         let mut reload_requested = false;
+        let mut trim_requested = false;
         let mut export_requested = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new("CutBear").size(22.0).strong().color(ACCENT));
@@ -1343,6 +1378,15 @@ impl CutBearApp {
             if self.doc_path.is_some() && ui.button("Reload").clicked() {
                 reload_requested = true;
             }
+            if ui
+                .add_enabled(self.doc.is_some(), egui::Button::new("Trim to Artwork"))
+                .on_hover_text(
+                    "Crop the canvas around the artwork, so the sheet matches what is cut",
+                )
+                .clicked()
+            {
+                trim_requested = true;
+            }
             if self.cut.selected_job().is_some() && ui.button("Export HPGL...").clicked() {
                 export_requested = true;
             }
@@ -1378,6 +1422,7 @@ impl CutBearApp {
             save_as: save_as_requested,
             add_artwork: add_artwork_requested,
             reload: reload_requested,
+            trim: trim_requested,
             export: export_requested,
         }
     }
@@ -1509,6 +1554,7 @@ impl eframe::App for CutBearApp {
         let mut save_as_requested = false;
         let mut add_artwork_requested = false;
         let mut reload_requested = false;
+        let mut trim_requested = false;
         let mut export_requested = false;
         egui::Panel::top("cutbear_header")
             .frame(
@@ -1525,6 +1571,7 @@ impl eframe::App for CutBearApp {
                 save_as_requested |= header.save_as;
                 add_artwork_requested |= header.add_artwork;
                 reload_requested |= header.reload;
+                trim_requested |= header.trim;
                 export_requested |= header.export;
             });
         if new_requested {
@@ -1544,6 +1591,9 @@ impl eframe::App for CutBearApp {
         }
         if reload_requested {
             self.reload_document();
+        }
+        if trim_requested {
+            self.trim_canvas_to_artwork();
         }
         if export_requested {
             self.export_selected_job();
@@ -2784,6 +2834,43 @@ mod tests {
         assert!(app.cut.continue_batch().is_some());
         assert_eq!(app.cut.batch_resume_from(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trimming_aligns_the_canvas_to_the_artwork() {
+        let mut app = app_for_new_project("Trim", 4.0, 4.0, CutUnits::Inches);
+        app.create_new_project();
+        let doc = app.doc.as_mut().expect("new project");
+        assert!(doc.width > 60, "a 4 inch canvas is 102 px");
+        doc.add_vector_layer(
+            "Square",
+            VectorContent::Path {
+                path: VectorPath::rectangle(20.0, 30.0, 40.0, 25.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::from_rgba(20, 40, 60, 255)),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+
+        app.trim_canvas_to_artwork();
+
+        let doc = app.doc.as_ref().expect("trimmed project");
+        assert_eq!((doc.width, doc.height), (40, 25));
+        let status = app.status.as_deref().expect("a status");
+        assert!(status.contains("Trimmed the canvas"), "{status}");
+    }
+
+    #[test]
+    fn trimming_an_empty_canvas_says_what_is_missing() {
+        let mut app = app_for_new_project("Empty", 2.0, 2.0, CutUnits::Inches);
+        app.create_new_project();
+
+        app.trim_canvas_to_artwork();
+
+        let doc = app.doc.as_ref().expect("unchanged project");
+        assert_eq!((doc.width, doc.height), (51, 51));
+        let status = app.status.as_deref().expect("a status");
+        assert!(status.contains("no artwork"), "{status}");
     }
 
     /// A parked batch, optionally stamped with the slot that confirmed it.

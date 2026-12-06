@@ -13,7 +13,8 @@ use std::collections::HashMap;
 
 use cutbear_core::{Calibration, NestOptions, nest_copies};
 use editor_core::{
-    Affine2D, CanvasDoc, ColorRgba8, Layer, LayerId, LayerKind, VectorContent, VectorFill,
+    Affine2D, CanvasDoc, ColorRgba8, Layer, LayerId, LayerKind, PixelRect, VectorContent,
+    VectorFill,
 };
 use serde::{Deserialize, Serialize};
 
@@ -447,6 +448,56 @@ fn build_plan_for(
         mm_per_px * scale,
         warnings,
     )
+}
+
+/// The largest canvas edge the document model accepts.
+const MAX_CANVAS_PX: i32 = 16_384;
+
+/// The tight document-pixel rectangle around the cut artwork.
+///
+/// Flattens the selected layers exactly as a cut does — imported SVG, text
+/// glyph outlines, and layer transforms — and grows the result to whole pixels,
+/// so cropping the canvas to this rectangle keeps every cut line on the sheet.
+/// Returns `None` when nothing on those layers would cut.
+pub fn cut_artwork_bounds(doc: &CanvasDoc, selected: &[LayerId]) -> Option<PixelRect> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut found = false;
+    for info in cut_layers(doc) {
+        if !selected.contains(&info.id) || !info.visible || !info.cuttable {
+            continue;
+        }
+        let Some(polylines) = layer_polylines_px(doc, &info) else {
+            continue;
+        };
+        for polyline in &polylines {
+            for point in &polyline.points {
+                if !point.x.is_finite() || !point.y.is_finite() {
+                    continue;
+                }
+                min_x = min_x.min(point.x);
+                min_y = min_y.min(point.y);
+                max_x = max_x.max(point.x);
+                max_y = max_y.max(point.y);
+                found = true;
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    let x = min_x.floor() as i32;
+    let y = min_y.floor() as i32;
+    let right = max_x.ceil() as i32;
+    let bottom = max_y.ceil() as i32;
+    Some(PixelRect::new(
+        x,
+        y,
+        (right - x).clamp(1, MAX_CANVAS_PX) as u32,
+        (bottom - y).clamp(1, MAX_CANVAS_PX) as u32,
+    ))
 }
 
 /// Builds the outline and score jobs selected by the per-layer roles.
@@ -1321,6 +1372,37 @@ mod tests {
             },
             Affine2D::IDENTITY,
         )
+    }
+
+    #[test]
+    fn artwork_bounds_cover_every_selected_layer() {
+        let mut doc = path_doc(100, 80);
+        let red = ColorRgba8::from_rgba(255, 0, 0, 255);
+        let first = add_square(&mut doc, 10.0, 20.0, 30.0, 15.0, red);
+        let second = add_square(&mut doc, 50.0, 5.0, 10.0, 10.0, red);
+
+        let bounds = cut_artwork_bounds(&doc, &[first, second]).expect("both squares");
+
+        assert_eq!(bounds, PixelRect::new(10, 5, 50, 30));
+    }
+
+    #[test]
+    fn artwork_bounds_ignore_layers_that_are_not_selected() {
+        let mut doc = path_doc(100, 80);
+        let red = ColorRgba8::from_rgba(255, 0, 0, 255);
+        let kept = add_square(&mut doc, 10.0, 20.0, 30.0, 15.0, red);
+        let _other = add_square(&mut doc, 60.0, 60.0, 20.0, 15.0, red);
+
+        let bounds = cut_artwork_bounds(&doc, &[kept]).expect("the selected square");
+
+        assert_eq!(bounds, PixelRect::new(10, 20, 30, 15));
+    }
+
+    #[test]
+    fn artwork_bounds_are_empty_without_selected_geometry() {
+        let doc = path_doc(100, 80);
+
+        assert_eq!(cut_artwork_bounds(&doc, &[]), None);
     }
 
     #[test]

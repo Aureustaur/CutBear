@@ -164,8 +164,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operating-system file lock the autosave slots use, so two windows saving at
   the same instant cannot each read the queue before the other's write and
   then drop it, and a save that cannot get the lock in five seconds reports
-  that instead of hanging the window. A batch left by a crashed window still restores, and the
-  window that resumes it claims it.
+  that instead of hanging the window. A batch left by a crashed window still restores, and   the window that resumes it claims it.
+- One-click canvas trim. A project whose artwork sits inside wide margins can
+  be cropped around it with **Trim to Artwork**: the button measures the cut
+  geometry exactly as a cut flattens it — imported SVG, text glyph outlines,
+  layer transforms, stroke expansion — and crops the canvas to whole pixels
+  around that rectangle, moving every layer with it. Blade offset and overcut
+  stay inside the new sheet, undo restores the previous canvas, and a project
+  with no artwork says so instead of cropping to nothing.
 
 ### Changed
 
