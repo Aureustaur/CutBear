@@ -176,8 +176,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   colour groups the cutter panel can preview and send one at a time, or all
   together. Compound paths take the colour set before their `fill` — the way
   Illustrator writes a white background with knocked-out artwork — and a white
-  paint that covers the declared page is recognised as the page background and
-  skipped, so it neither cuts nor swallows a trim to the artwork.
+  paint that covers the page is recognised as the page background and skipped,
+  so it neither cuts nor swallows a trim to the artwork. A file with no
+  `%%BoundingBox` falls back to the painted artwork's own extent, so a
+  full-bleed background is still recognised without a declared page.
 - One-click canvas trim. A project whose artwork sits inside wide margins can
   be cropped around it with **Trim to Artwork**: the button measures the cut
   geometry exactly as a cut flattens it — imported SVG, text glyph outlines,

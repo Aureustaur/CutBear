@@ -21,7 +21,9 @@ EPS and PostScript are read by CutBear's own `cutbear-core` importer rather
 than the engine, so a vector file like `ohgeeze.eps` cuts its true cubic
 curves. Each paint colour becomes its own layer with that fill, so a file drawn
 with black letters and a red heart separates into a black job and a red job, and
-the white page background is recognised and left out instead of being cut. It does not bundle or launch the ImageBear application. The tagged
+a white paint that spans the page, or spans all of the painted artwork when the
+file declares no `%%BoundingBox`, is recognised as the background and left out
+instead of being cut. It does not bundle or launch the ImageBear application. The tagged
 engine is fetched by Cargo during a source build.
 
 ## Branding

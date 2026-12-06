@@ -84,7 +84,6 @@ pub fn import_eps_str(text: &str, name: &str) -> Result<EpsImport, String> {
     let page = page_bounds(text);
     let timer = ImportTimer::new("PostScript");
     let mut parser = Parser::new();
-    parser.page = page;
     parser.run(text, &timer)?;
     if parser.limit_hit {
         return Err(import_path_limit_error("PostScript"));
@@ -94,29 +93,31 @@ pub fn import_eps_str(text: &str, name: &str) -> Result<EpsImport, String> {
     }
     check_import_points(
         parser
-            .shapes
+            .paints
             .iter()
-            .map(|shape| shape.subpath.points.len())
+            .flat_map(|paint| &paint.parts)
+            .map(|part| part.points.len())
             .sum(),
         "PostScript",
     )?;
-    if parser.shapes.is_empty() {
+    if parser.paints.is_empty() {
         return Err(
             "the PostScript file contains no supported vector paths; outline text and flatten images first"
                 .to_string(),
         );
     }
-    if parser.shapes.is_empty() && parser.skipped_page_background {
+    let (shapes, skipped_page_background) = strip_page_background(parser.paints, page);
+    if shapes.is_empty() {
         return Err(
             "the PostScript file only paints its white page background, so there is no artwork to cut"
                 .to_string(),
         );
     }
     let mut warnings = parser.warnings;
-    if parser.skipped_page_background {
+    if skipped_page_background {
         warnings.push("The white page background was skipped; it is not cut".to_string());
     }
-    let doc = build_document(name, parser.shapes, page)?;
+    let doc = build_document(name, shapes, page)?;
     Ok(EpsImport { doc, warnings })
 }
 
@@ -149,6 +150,23 @@ struct PaintedShape {
     color: ColorRgba8,
 }
 
+/// The subpaths of one paint operation, all painted with the same colour.
+struct PaintGroup {
+    color: ColorRgba8,
+    parts: Vec<VectorSubpath>,
+}
+
+impl PaintGroup {
+    /// The group's subpaths as independently coloured shapes.
+    fn into_shapes(self) -> Vec<PaintedShape> {
+        let color = self.color;
+        self.parts
+            .into_iter()
+            .map(|subpath| PaintedShape { subpath, color })
+            .collect()
+    }
+}
+
 struct Parser {
     /// Current transformation matrix, applied to every point as it is added.
     ctm: Affine2D,
@@ -165,12 +183,8 @@ struct Parser {
     /// Subpaths of the path being built, painted by the next `fill` or
     /// `stroke` with whatever colour is set then.
     path_parts: Vec<VectorSubpath>,
-    /// Painted shapes with their colours, in file order.
-    shapes: Vec<PaintedShape>,
-    /// Declared page, used to recognise a white page background.
-    page: Option<[f32; 4]>,
-    /// Set when a white paint operation was recognised as the page background.
-    skipped_page_background: bool,
+    /// Paint operations with their colours, in file order.
+    paints: Vec<PaintGroup>,
     /// Set when the path ceiling stopped further shapes from being stored.
     limit_hit: bool,
     /// Set when one subpath reached the per-path point ceiling.
@@ -197,12 +211,10 @@ impl Parser {
             saved: Vec::new(),
             color: ColorRgba8::BLACK,
             path_parts: Vec::new(),
-            page: None,
-            skipped_page_background: false,
+            paints: Vec::new(),
             current: None,
             start: [0.0, 0.0],
             last: [0.0, 0.0],
-            shapes: Vec::new(),
             limit_hit: false,
             point_limit_hit: false,
             warnings: Vec::new(),
@@ -509,6 +521,8 @@ impl Parser {
             return;
         };
         let origin = self.last;
+        // `show` paints the glyphs immediately, with the colour set now.
+        let mut parts = Vec::new();
         for subpath in subpaths {
             let points = subpath
                 .points
@@ -527,13 +541,20 @@ impl Parser {
                     mapped
                 })
                 .collect();
-            self.push_shape(VectorSubpath {
+            parts.push(VectorSubpath {
                 points,
                 closed: subpath.closed,
             });
-            if self.limit_hit {
+        }
+        if !parts.is_empty() {
+            if self.paints.len() >= crate::limits::MAX_IMPORT_PATHS {
+                self.limit_hit = true;
                 return;
             }
+            self.paints.push(PaintGroup {
+                color: self.color,
+                parts,
+            });
         }
         // Text advances along its baseline in user space.
         self.last = [origin[0] + advance, origin[1]];
@@ -694,7 +715,7 @@ impl Parser {
         self.last = start;
     }
 
-    /// Paints the path built since the last `newpath`.
+    /// Paints the path built since the last `newpath` as one paint operation.
     ///
     /// The colour belongs to the paint operation, not to the path builders, so
     /// every subpath of one compound path joins the same colour layer even
@@ -704,46 +725,15 @@ impl Parser {
         if self.path_parts.is_empty() {
             return;
         }
-        let parts = std::mem::take(&mut self.path_parts);
-        if self.color_is_page_background(&parts) {
-            self.skipped_page_background = true;
+        if self.paints.len() >= crate::limits::MAX_IMPORT_PATHS {
+            self.limit_hit = true;
             return;
         }
-        for subpath in parts {
-            self.push_shape(subpath);
-        }
-    }
-
-    /// Whether this paint operation covers the declared page in white, which is
-    /// how print artwork draws its background.
-    fn color_is_page_background(&self, parts: &[VectorSubpath]) -> bool {
-        if !is_white(self.color) {
-            return false;
-        }
-        let Some([llx, lly, urx, ury]) = self.page else {
-            return false;
-        };
-        let page_width = urx - llx;
-        let page_height = ury - lly;
-        if page_width <= 0.0 || page_height <= 0.0 {
-            return false;
-        }
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for subpath in parts {
-            let Some([x0, y0, x1, y1]) = subpath_bounds(subpath) else {
-                continue;
-            };
-            min_x = min_x.min(x0);
-            min_y = min_y.min(y0);
-            max_x = max_x.max(x1);
-            max_y = max_y.max(y1);
-        }
-        min_x.is_finite()
-            && max_x - min_x >= page_width * 0.98
-            && max_y - min_y >= page_height * 0.98
+        let parts = std::mem::take(&mut self.path_parts);
+        self.paints.push(PaintGroup {
+            color: self.color,
+            parts,
+        });
     }
 
     fn finish_current(&mut self, close: bool) {
@@ -762,17 +752,6 @@ impl Parser {
             return;
         }
         self.path_parts.push(subpath);
-    }
-
-    fn push_shape(&mut self, shape: VectorSubpath) {
-        if self.shapes.len() >= crate::limits::MAX_IMPORT_PATHS {
-            self.limit_hit = true;
-            return;
-        }
-        self.shapes.push(PaintedShape {
-            subpath: shape,
-            color: self.color,
-        });
     }
 }
 
@@ -976,6 +955,72 @@ fn build_document(
     doc.history = HistoryStack::default();
     doc.dirty.mark_full();
     Ok(doc)
+}
+
+/// Splits the painted artwork into cut shapes, dropping a white paint that is
+/// the page background.
+///
+/// The page is the declared `%%BoundingBox` or, for a file that declares none,
+/// the extent of the painted artwork itself. Print artwork usually starts with
+/// a white background rectangle, and a cutter must not follow it: it would add
+/// a page-sized outline and its margins would swallow any trim to the artwork.
+/// Only a white paint that covers the reference almost entirely counts, so
+/// white shapes that are real artwork stay. The flag reports whether one was
+/// dropped.
+fn strip_page_background(
+    paints: Vec<PaintGroup>,
+    page: Option<[f32; 4]>,
+) -> (Vec<PaintedShape>, bool) {
+    let reference = page.or_else(|| union_bounds(paints.iter().filter_map(paint_bounds)));
+    let Some([llx, lly, urx, ury]) = reference else {
+        return (
+            paints
+                .into_iter()
+                .flat_map(PaintGroup::into_shapes)
+                .collect(),
+            false,
+        );
+    };
+    let width = urx - llx;
+    let height = ury - lly;
+    if width <= 0.0 || height <= 0.0 {
+        return (
+            paints
+                .into_iter()
+                .flat_map(PaintGroup::into_shapes)
+                .collect(),
+            false,
+        );
+    }
+    let mut skipped = false;
+    let mut shapes = Vec::new();
+    for paint in paints {
+        let covers = is_white(paint.color)
+            && paint_bounds(&paint).is_some_and(|[x0, y0, x1, y1]| {
+                x1 - x0 >= width * 0.98 && y1 - y0 >= height * 0.98
+            });
+        if covers {
+            skipped = true;
+            continue;
+        }
+        shapes.extend(paint.into_shapes());
+    }
+    (shapes, skipped)
+}
+
+fn paint_bounds(paint: &PaintGroup) -> Option<[f32; 4]> {
+    union_bounds(paint.parts.iter().filter_map(subpath_bounds))
+}
+
+fn union_bounds(mut bounds: impl Iterator<Item = [f32; 4]>) -> Option<[f32; 4]> {
+    let mut union = bounds.next()?;
+    for [x0, y0, x1, y1] in bounds {
+        union[0] = union[0].min(x0);
+        union[1] = union[1].min(y0);
+        union[2] = union[2].max(x1);
+        union[3] = union[3].max(y1);
+    }
+    Some(union)
 }
 
 fn is_white(color: ColorRgba8) -> bool {
@@ -1691,6 +1736,45 @@ newpath 60 10 moveto 90 10 lineto 90 40 lineto closepath
             2,
             "a white shape inside the page stays"
         );
+    }
+
+    #[test]
+    fn a_white_background_is_skipped_without_a_bounding_box() {
+        // No %%BoundingBox: the artwork's own extent is the reference.
+        let imported = import(
+            "%!PS\n0 0 moveto 100 0 lineto 100 100 lineto 0 100 lineto closepath\n1 1 1 setrgbcolor fill\n10 10 moveto 30 10 lineto 30 30 lineto closepath\n0 0 0 setrgbcolor fill\n",
+        );
+
+        assert_eq!(
+            layer_fills(&imported.doc),
+            vec![("EPS Black".to_string(), Some((0, 0, 0)))]
+        );
+        assert!(
+            imported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("white page background")),
+            "{:?}",
+            imported.warnings
+        );
+        assert!(
+            imported.doc.width < 30,
+            "the canvas is the artwork, not the page"
+        );
+    }
+
+    #[test]
+    fn a_white_shape_without_a_page_stays_when_the_artwork_extends_past_it() {
+        let imported = import(
+            "%!PS\n0 0 moveto 40 0 lineto 40 40 lineto 0 40 lineto closepath\n1 1 1 setrgbcolor fill\n60 0 moveto 100 0 lineto 100 40 lineto 60 40 lineto closepath\n0 0 0 setrgbcolor fill\n",
+        );
+
+        assert_eq!(
+            imported.doc.layers.len(),
+            2,
+            "the white shape is real artwork"
+        );
+        assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
     }
 
     #[test]
