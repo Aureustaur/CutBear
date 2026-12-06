@@ -14,6 +14,112 @@ pub const MAX_ROLL_LENGTH_MM: f32 = 200_000.0;
 
 const EPSILON_MM: f32 = 1.0e-4;
 
+/// Largest full vinyl width a stock accepts, in millimetres.
+pub const MAX_VINYL_STOCK_WIDTH_MM: f32 = 2_000.0;
+
+/// One vinyl stock: its full width, the edge margin reserved on each side, and
+/// whether the edges carry a pin feed.
+///
+/// Pin-feed vinyl grips the tractor pins in strips along both edges, so only the
+/// middle is cuttable: 15 in pin-feed paper with half an inch of pins on each
+/// side leaves 14 in for artwork.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VinylStock {
+    /// Full width across the vinyl, pin strips included, in millimetres.
+    pub full_width_mm: f32,
+    /// Width reserved on each edge, in millimetres.
+    pub edge_margin_mm: f32,
+    /// Whether the edges are a pin feed.
+    pub pin_feed: bool,
+}
+
+impl Default for VinylStock {
+    fn default() -> Self {
+        Self::plain(609.6)
+    }
+}
+
+impl VinylStock {
+    /// Plain vinyl or a sheet: the full width is usable.
+    pub const fn plain(full_width_mm: f32) -> Self {
+        Self {
+            full_width_mm,
+            edge_margin_mm: 0.0,
+            pin_feed: false,
+        }
+    }
+
+    /// Pin-feed vinyl with `edge_margin_mm` reserved on both edges.
+    pub const fn pin_feed(full_width_mm: f32, edge_margin_mm: f32) -> Self {
+        Self {
+            full_width_mm,
+            edge_margin_mm,
+            pin_feed: true,
+        }
+    }
+
+    /// Width the cutter may use between the edges, in millimetres.
+    pub fn usable_width_mm(&self) -> f32 {
+        (self.full_width_mm - 2.0 * self.edge_margin_mm).max(1.0)
+    }
+
+    /// The same stock with finite numbers, no margin on plain vinyl, and no more
+    /// margin than leaves a millimetre between the pins.
+    pub fn clamped(mut self) -> Self {
+        if !self.full_width_mm.is_finite() {
+            self.full_width_mm = 609.6;
+        }
+        self.full_width_mm = self.full_width_mm.clamp(1.0, MAX_VINYL_STOCK_WIDTH_MM);
+        if !self.pin_feed || !self.edge_margin_mm.is_finite() {
+            self.edge_margin_mm = 0.0;
+        }
+        self.edge_margin_mm = self
+            .edge_margin_mm
+            .clamp(0.0, (self.full_width_mm - 1.0).max(0.0) * 0.5);
+        self
+    }
+}
+
+/// A named vinyl stock offered by the cutter panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VinylPreset {
+    /// Stable key for settings and tests.
+    pub id: &'static str,
+    /// Label shown in the picker.
+    pub label: &'static str,
+    /// The stock it selects.
+    pub stock: VinylStock,
+}
+
+/// Vinyl stocks offered by the cutter panel, widest first.
+pub const VINYL_PRESETS: &[VinylPreset] = &[
+    VinylPreset {
+        id: "pin-15",
+        label: "15 in pin feed · 14 in usable",
+        stock: VinylStock::pin_feed(381.0, 12.7),
+    },
+    VinylPreset {
+        id: "pin-12",
+        label: "12 in pin feed · 11 in usable",
+        stock: VinylStock::pin_feed(304.8, 12.7),
+    },
+    VinylPreset {
+        id: "roll-24",
+        label: "24 in roll",
+        stock: VinylStock::plain(609.6),
+    },
+    VinylPreset {
+        id: "roll-15",
+        label: "15 in roll",
+        stock: VinylStock::plain(381.0),
+    },
+    VinylPreset {
+        id: "roll-12",
+        label: "12 in roll",
+        stock: VinylStock::plain(304.8),
+    },
+];
+
 /// One loaded vinyl roll.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RollStock {
@@ -188,6 +294,40 @@ impl std::error::Error for RollError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fifteen_inch_pin_feed_leaves_fourteen_inches_usable() {
+        let stock = VinylStock::pin_feed(381.0, 12.7);
+
+        assert!((stock.usable_width_mm() - 355.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn plain_vinyl_keeps_its_full_width_and_drops_any_margin() {
+        let stock = VinylStock::pin_feed(600.0, 12.7);
+
+        assert!((stock.usable_width_mm() - 574.6).abs() < 0.01);
+        assert!(VinylStock::plain(600.0).usable_width_mm() - 600.0 < 0.01);
+        assert!(VinylStock::plain(600.0).clamped().edge_margin_mm.abs() < 0.01);
+    }
+
+    #[test]
+    fn a_pin_margin_larger_than_the_sheet_is_clamped() {
+        let stock = VinylStock::pin_feed(100.0, 80.0).clamped();
+
+        assert!(stock.edge_margin_mm <= 49.5);
+        assert!(stock.usable_width_mm() >= 1.0);
+    }
+
+    #[test]
+    fn the_picker_offers_the_fifteen_inch_pin_feed() {
+        let preset = VINYL_PRESETS
+            .iter()
+            .find(|preset| preset.id == "pin-15")
+            .expect("the pin-feed preset");
+        assert!(preset.stock.pin_feed);
+        assert!((preset.stock.usable_width_mm() - 355.6).abs() < 0.01);
+    }
 
     #[test]
     fn a_job_deducts_its_length_and_reports_use() {

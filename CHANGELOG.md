@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Units** are chosen in **Settings** (millimetres or inches) and saved to
+  `ui.json`, so the cutter panel, every readout, speeds, and new projects open
+  in the chosen units on the next launch.
+- **Vinyl stock** entry in the Set up stage: a preset picker with 15 in pin feed
+  (14 in usable) and 12 in pin feed, plain 24/15/12 in rolls, or a custom stock
+  with its full width, feed type, and the pin margin reserved on each side. The
+  usable width feeds the roll and cut area, and the stock is saved with the app
+  settings.
+- **New Project** can fill the canvas from the vinyl cut area ("Match vinyl cut
+  area"), so a project is laid out on the sheet the cutter will use.
 - The Send sections name the colour they describe — **Summary · Colour 1 of 2 ·
   Red**, and the same suffix on Layout, Cut simulation and Preflight — and with
   a colour queue open the main button becomes **Send colour 2 of 2**, or

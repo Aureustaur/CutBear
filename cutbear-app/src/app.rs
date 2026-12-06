@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use cutbear_core::{
     CaptureFlow, CutJob, CutterCondition, CutterProfile, CutterSettings, Point, Polyline,
-    SessionCapture, check_import_file, encode_protocol, load_dxf, load_eps, load_machine_profiles,
-    load_pdf, machines_directory, polyline_length,
+    SessionCapture, VinylStock, check_import_file, encode_protocol, load_dxf, load_eps,
+    load_machine_profiles, load_pdf, machines_directory, polyline_length,
 };
 use cutbear_plotter::{
     CutLayout, JobHandle, RasterTraceMode, RasterTraceSettings, SerialTransport,
@@ -44,6 +44,12 @@ pub(crate) struct UiSettings {
     /// Interface scale, applied as egui's zoom factor.
     #[serde(default = "default_scale")]
     pub(crate) scale: f32,
+    /// Units for every measurement, speed, and new project.
+    #[serde(default)]
+    pub(crate) units: CutUnits,
+    /// The loaded vinyl stock, once one has been chosen in the cutter panel.
+    #[serde(default)]
+    pub(crate) vinyl: Option<VinylStock>,
 }
 
 fn default_scale() -> f32 {
@@ -55,6 +61,8 @@ impl Default for UiSettings {
         Self {
             palette: PaletteId::default(),
             scale: default_scale(),
+            units: CutUnits::default(),
+            vinyl: None,
         }
     }
 }
@@ -295,6 +303,10 @@ impl CutBearApp {
 
         let mut cut = CutBearState::default();
         cut.host_is_imagebear = false;
+        cut.set_units(settings.units);
+        if let Some(vinyl) = settings.vinyl {
+            cut.set_vinyl(vinyl);
+        }
         if let Some(directory) = machines_directory() {
             let (machines, warnings) = load_machine_profiles(&directory);
             let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
@@ -793,6 +805,8 @@ impl CutBearApp {
             .begin_new(self.doc.as_ref().expect("new project"));
         self.cut.reset_for_document();
         self.cut.host_is_imagebear = false;
+        let vinyl = self.cut.vinyl;
+        self.cut.set_vinyl(vinyl);
         self.new_project.open = false;
         self.new_project.error = None;
         let units = self.new_project.units;
@@ -864,6 +878,23 @@ impl CutBearApp {
                                 "Inches",
                             );
                         });
+                });
+                ui.horizontal(|ui| {
+                    let width_mm = self.cut.layout.media_width_mm;
+                    let height_mm = self.cut.layout.media_height_mm;
+                    if ui
+                        .button(format!(
+                            "Match vinyl cut area ({})",
+                            dialog.units.format_pair(width_mm, height_mm)
+                        ))
+                        .on_hover_text(
+                            "Fill the canvas with the vinyl cut area from the cutter panel, so artwork is arranged on the sheet itself",
+                        )
+                        .clicked()
+                    {
+                        dialog.width = dialog.units.from_mm(width_mm);
+                        dialog.height = dialog.units.from_mm(height_mm);
+                    }
                 });
                 if let Some(error) = &dialog.error {
                     ui.label(RichText::new(error).color(ERROR));
@@ -1680,6 +1711,27 @@ impl CutBearApp {
                         .color(look::muted(ui)),
                     );
                     ui.add_space(8.0);
+                    ui.label(RichText::new("Units").strong().color(look::text(ui)));
+                    ui.horizontal(|ui| {
+                        apply |= ui
+                            .selectable_value(
+                                &mut self.settings.units,
+                                CutUnits::Millimeters,
+                                "Millimetres",
+                            )
+                            .changed();
+                        apply |= ui
+                            .selectable_value(&mut self.settings.units, CutUnits::Inches, "Inches")
+                            .changed();
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Every measurement, speed, and new project uses these units; the cutter panel follows the choice.",
+                        )
+                        .small()
+                        .color(look::muted(ui)),
+                    );
+                    ui.add_space(8.0);
                     ui.label(RichText::new("Window").strong().color(look::text(ui)));
                     if ui
                         .button("Reset side panel widths")
@@ -1697,6 +1749,7 @@ impl CutBearApp {
             if apply {
                 self.settings.clamp();
                 apply_look(ctx, &self.settings);
+                self.cut.set_units(self.settings.units);
                 if let Err(error) = self.ui.save(&self.settings) {
                     self.status = Some(error);
                 }
@@ -1906,6 +1959,7 @@ impl eframe::App for CutBearApp {
         if new_requested {
             self.new_project.open = true;
             self.new_project.error = None;
+            self.new_project.units = self.settings.units;
         }
         if open_requested {
             self.open_project_dialog();
@@ -1988,6 +2042,14 @@ impl eframe::App for CutBearApp {
                     });
             }
             self.handle_action(action);
+            if self.cut.units != self.settings.units || self.settings.vinyl != Some(self.cut.vinyl)
+            {
+                self.settings.units = self.cut.units;
+                self.settings.vinyl = Some(self.cut.vinyl);
+                if let Err(error) = self.ui.save(&self.settings) {
+                    self.status = Some(error);
+                }
+            }
         }
 
         let mut welcome = WelcomeRequest::default();
@@ -2006,6 +2068,7 @@ impl eframe::App for CutBearApp {
         if welcome.new {
             self.new_project.open = true;
             self.new_project.error = None;
+            self.new_project.units = self.settings.units;
         }
         if welcome.image {
             self.load_image_dialog();

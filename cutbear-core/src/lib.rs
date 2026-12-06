@@ -63,7 +63,10 @@ pub use machine_file::{
     machines_directory,
 };
 pub use materials::{MATERIAL_PRESETS, MaterialPreset, material};
-pub use media::{MAX_ROLL_LENGTH_MM, RollError, RollStock, RollUse};
+pub use media::{
+    MAX_ROLL_LENGTH_MM, MAX_VINYL_STOCK_WIDTH_MM, RollError, RollStock, RollUse, VINYL_PRESETS,
+    VinylPreset, VinylStock,
+};
 pub use model::{CutJob, Point, Polyline};
 pub use nesting::{
     MAX_NEST_PARTS, MAX_NEST_POINTS, NestError, NestOptions, NestResult, NestedPart, nest_copies,

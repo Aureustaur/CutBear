@@ -13,8 +13,9 @@ use cutbear_core::{
     CustomCutter, CutJob, CutterCondition, CutterProfile, CutterSelection, CutterSettings,
     MATERIAL_PRESETS, MachineProfile, MaterialPreset, PlotterError, Point, Polyline,
     PreflightOptions, PreflightReport, PrintCutCorrection, ProductionSettings, Protocol, RollStock,
-    SerialFlowControl, SerialParity, Severity, UsbDevice, apply_production, color_label,
-    cutter_profile, discover_usb_serial_ports, inspect, material, polyline_length,
+    SerialFlowControl, SerialParity, Severity, UsbDevice, VINYL_PRESETS, VinylStock,
+    apply_production, color_label, cutter_profile, discover_usb_serial_ports, inspect, material,
+    polyline_length,
 };
 use cutbear_plotter::{
     CutFlow, CutLayerInfo, CutLayout, CutPlan, JobEvent, JobHandle, JobProgress, LayerRole,
@@ -570,6 +571,8 @@ pub struct CutBearState {
     pub roll: RollStock,
     /// Units used by the linear controls and readouts.
     pub units: CutUnits,
+    /// The loaded vinyl: full width, feed type, and the margin its pins take.
+    pub vinyl: VinylStock,
     /// Blade, pass, cleanup, and weeding settings for the next job.
     pub production: ProductionSettings,
     /// Selected material preset id, or empty for a custom setup.
@@ -696,6 +699,7 @@ impl Default for CutBearState {
                 used_mm: 0.0,
             },
             units: CutUnits::Millimeters,
+            vinyl: VinylStock::plain(selection.profile().max_media_width_mm),
             production: ProductionSettings::default(),
             material_id: String::new(),
             preflight: None,
@@ -762,6 +766,7 @@ impl CutBearState {
         let dirty = self.queue_dirty;
         let checkpoint = self.last_queue_checkpoint;
         let roll = self.roll;
+        let vinyl = self.vinyl;
         *self = Self::default();
         if let Some(mut batch) = batch {
             if let Some(position) = batch.current.take()
@@ -775,6 +780,8 @@ impl CutBearState {
         self.queue_dirty = dirty;
         self.last_queue_checkpoint = checkpoint;
         self.roll = roll;
+        self.vinyl = vinyl;
+        self.roll.width_mm = self.vinyl.usable_width_mm();
         self.resume_attempts.clear();
         self.auto_resume = None;
     }
@@ -1016,6 +1023,17 @@ impl CutBearState {
     /// Sets the display units used by the linear controls.
     pub fn set_units(&mut self, units: CutUnits) {
         self.units = units;
+    }
+
+    /// Sets the loaded vinyl and keeps the roll and cut area inside its usable
+    /// width, so pin-feed margins are never treated as cuttable.
+    pub fn set_vinyl(&mut self, vinyl: VinylStock) {
+        self.vinyl = vinyl.clamped();
+        let usable = self.vinyl.usable_width_mm();
+        self.roll.width_mm = usable;
+        self.layout.media_width_mm = self.layout.media_width_mm.min(usable);
+        self.clamp_layout_to_profile();
+        self.preview_dirty = true;
     }
 
     /// Stores the current layout under the typed name, replacing a matching
@@ -5215,6 +5233,47 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
         );
     });
 
+    let mut vinyl = state.vinyl;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Vinyl");
+        let preset_label = VINYL_PRESETS
+            .iter()
+            .find(|preset| preset.stock == vinyl)
+            .map_or("Custom", |preset| preset.label);
+        egui::ComboBox::from_id_salt("cutbear_vinyl_preset")
+            .selected_text(preset_label)
+            .width(190.0)
+            .show_ui(ui, |ui| {
+                for preset in VINYL_PRESETS {
+                    if ui
+                        .selectable_label(vinyl == preset.stock, preset.label)
+                        .clicked()
+                    {
+                        vinyl = preset.stock;
+                    }
+                }
+            });
+        let mut pin_feed = vinyl.pin_feed;
+        ui.selectable_value(&mut pin_feed, true, "Pin feed");
+        ui.selectable_value(&mut pin_feed, false, "Plain");
+        if pin_feed != vinyl.pin_feed {
+            vinyl.pin_feed = pin_feed;
+            if pin_feed && vinyl.edge_margin_mm <= 0.0 {
+                vinyl.edge_margin_mm = 12.7;
+            }
+        }
+        if vinyl.pin_feed && ui.small_button("1/2 in each side").clicked() {
+            vinyl.edge_margin_mm = 12.7;
+        }
+    });
+    ui.label(
+        RichText::new(
+            "Pin-feed vinyl keeps a strip on each edge for the tractor pins; only the middle is cut.",
+        )
+        .small()
+        .color(muted(ui)),
+    );
+
     let previous_roll = state.roll;
     let mut length_mm = state.roll.total_mm();
     let mut length_changed = false;
@@ -5222,10 +5281,10 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
         .num_columns(2)
         .spacing([6.0, 3.0])
         .show(ui, |ui| {
-            ui.label("Vinyl width");
+            ui.label("Full width");
             if dimension_drag(
                 ui,
-                &mut state.roll.width_mm,
+                &mut vinyl.full_width_mm,
                 1.0..=MAX_VINYL_WIDTH_MM,
                 1.0,
                 units,
@@ -5235,6 +5294,15 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
                 changed = true;
             }
             ui.end_row();
+
+            if vinyl.pin_feed {
+                ui.label("Pin margin each side");
+                if dimension_drag(ui, &mut vinyl.edge_margin_mm, 0.0..=50.0, 0.5, units).changed()
+                {
+                    changed = true;
+                }
+                ui.end_row();
+            }
 
             ui.label("Vinyl length");
             length_changed =
@@ -5271,9 +5339,24 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
     if length_changed {
         let _ = state.roll.set_length_mm(length_mm);
     }
+    if vinyl != state.vinyl {
+        state.set_vinyl(vinyl);
+        changed = true;
+    }
     if state.roll != previous_roll {
         state.clamp_layout_to_profile();
         changed = true;
+    }
+    if state.vinyl.pin_feed {
+        ui.label(
+            RichText::new(format!(
+                "Usable width {}, with {} reserved for the pins on each side.",
+                format_dimension(state.vinyl.usable_width_mm(), units),
+                format_dimension(state.vinyl.edge_margin_mm, units)
+            ))
+            .small()
+            .color(muted(ui)),
+        );
     }
     let max_cut_width = profile.max_media_width_mm.min(state.roll.width_mm).max(1.0);
     let max_cut_length = profile
@@ -7102,6 +7185,21 @@ mod tests {
             point_along(std::slice::from_ref(&path), 11.0).expect("head on the closing edge");
         assert!((head.x - 0.8).abs() < 1e-4, "{head:?}");
         assert!((head.y - 0.6).abs() < 1e-4, "{head:?}");
+    }
+
+    #[test]
+    fn pin_feed_vinyl_keeps_the_cut_area_inside_the_usable_width() {
+        let mut state = CutBearState::default();
+        state.layout.media_width_mm = 900.0;
+
+        state.set_vinyl(VinylStock::pin_feed(381.0, 12.7));
+        assert!((state.roll.width_mm - 355.6).abs() < 0.01);
+        assert!(state.layout.media_width_mm <= 355.6 + 0.01);
+        assert_eq!(state.vinyl, VinylStock::pin_feed(381.0, 12.7));
+
+        state.set_vinyl(VinylStock::plain(304.8));
+        assert!((state.roll.width_mm - 304.8).abs() < 0.01);
+        assert!(state.layout.media_width_mm <= 304.8 + 0.01);
     }
 
     #[test]
