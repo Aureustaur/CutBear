@@ -135,6 +135,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and cancelled jobs with path counts and messages. The ledger is restored
   with the queue and survives a project switch.
 
+### Fixed
+
+- A one-station send with fold lines but no through cut now sends its score
+  job instead of doing nothing. The tool-change queue and its label appear
+  only when the artwork has both a score and an outline, and a score-only job
+  is labelled "Send Score".
+
 ## [0.1.5] - 2026-12-05
 
 ### Added

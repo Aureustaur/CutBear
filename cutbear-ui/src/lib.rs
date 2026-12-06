@@ -410,6 +410,19 @@ enum BatchOutcome {
     Cancelled,
 }
 
+/// What the Send button does with the current layer roles and machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendPath {
+    /// One sheet of a tiled job, sent on its own.
+    TiledSheet,
+    /// Score first, then wait for the operator to change the tool.
+    ToolQueue,
+    /// Score and outline in one stream with automatic tool stations.
+    AutomaticTools,
+    /// A score-only or plain outline job, sent directly.
+    Direct,
+}
+
 /// Persistent cutter setup, layer selection, preview, and active job state.
 pub struct CutBearState {
     /// Ports reported by the operating system and USB discovery.
@@ -1301,7 +1314,8 @@ impl CutBearState {
     ///
     /// The score job and the outline job are captured together. After the
     /// score finishes, the queue waits for the operator to change the blade or
-    /// tool before the outline is sent from the same origin.
+    /// tool before the outline is sent from the same origin. Returns
+    /// `Ok(None)` when the artwork has no score or no through cut to pair.
     pub fn start_flow_batch(&mut self, doc: &CanvasDoc) -> Result<Option<CutJob>, PlotterError> {
         if self.is_running() || self.batch.is_some() {
             return Ok(None);
@@ -1760,6 +1774,55 @@ impl CutBearState {
             })
             .map(|layer| layer.id)
             .collect()
+    }
+
+    /// Whether a visible, cuttable layer is set to score.
+    fn has_score_geometry(&self, doc: &CanvasDoc) -> bool {
+        cut_layers(doc).into_iter().any(|layer| {
+            layer.visible && layer.cuttable && self.layer_role(layer.id) == LayerRole::Score
+        })
+    }
+
+    /// Whether a visible, cuttable layer is cut through.
+    fn has_through_geometry(&self, doc: &CanvasDoc) -> bool {
+        !self.selected_ids(doc).is_empty()
+    }
+
+    /// How the Send button delivers the current roles on this machine. The
+    /// tool change is queued only when there is both a score and an outline
+    /// to send and the machine cannot change tools on its own.
+    fn send_path(&self, doc: &CanvasDoc) -> SendPath {
+        if self.tiling.is_some() {
+            return SendPath::TiledSheet;
+        }
+        if !self.has_score_geometry(doc) || !self.has_through_geometry(doc) {
+            return SendPath::Direct;
+        }
+        if self.profile().tool_stations >= 2 {
+            SendPath::AutomaticTools
+        } else {
+            SendPath::ToolQueue
+        }
+    }
+
+    /// Label for the Send button, matching what a click will send.
+    fn send_label(&self, doc: &CanvasDoc) -> String {
+        match self.send_path(doc) {
+            SendPath::TiledSheet => self.tiling.as_ref().map_or_else(
+                || "Send Cut".to_string(),
+                |tiling| {
+                    format!(
+                        "Send sheet {} of {}",
+                        self.sheet_index.min(tiling.sheets.len().saturating_sub(1)) + 1,
+                        tiling.sheets.len()
+                    )
+                },
+            ),
+            SendPath::AutomaticTools => "Score + Cut (auto tool)".to_string(),
+            SendPath::ToolQueue => "Score, then change tool...".to_string(),
+            SendPath::Direct if self.has_score_geometry(doc) => "Send Score".to_string(),
+            SendPath::Direct => "Send Cut".to_string(),
+        }
     }
 
     fn layer_role(&self, id: LayerId) -> LayerRole {
@@ -4737,24 +4800,10 @@ fn show_job(
                 .preflight
                 .as_ref()
                 .is_some_and(PreflightReport::has_errors);
-        let has_score = state
-            .layer_roles
-            .values()
-            .any(|role| *role == LayerRole::Score);
-        let automatic_tool = state.profile().tool_stations >= 2;
-        let send_label = if let Some(tiling) = &state.tiling {
-            format!(
-                "Send sheet {} of {}",
-                state.sheet_index.min(tiling.sheets.len().saturating_sub(1)) + 1,
-                tiling.sheets.len()
-            )
-        } else if has_score && automatic_tool {
-            "Score + Cut (auto tool)".to_string()
-        } else if has_score {
-            "Score, then change tool...".to_string()
-        } else {
-            "Send Cut".to_string()
-        };
+        let has_score = state.has_score_geometry(doc);
+        let has_through = state.has_through_geometry(doc);
+        let send_path = state.send_path(doc);
+        let send_label = state.send_label(doc);
         if state.host_is_imagebear
             && ui
                 .button("Open in CutBear")
@@ -4765,7 +4814,6 @@ fn show_job(
         {
             *action = CutBearAction::OpenInCutBear;
         }
-        let has_through = !state.selected_ids(doc).is_empty();
         let can_queue_tools = has_score
             && has_through
             && state.tiling.is_none()
@@ -4807,7 +4855,7 @@ fn show_job(
                             job,
                         };
                     }
-                } else if has_score && !automatic_tool {
+                } else if send_path == SendPath::ToolQueue {
                     match state.start_flow_batch(doc) {
                         Ok(Some(job)) => {
                             *action = CutBearAction::Resume {
@@ -6054,6 +6102,9 @@ mod tests {
         let mut state = CutBearState::default();
         state.set_layer_role(fold, LayerRole::Score);
 
+        assert_eq!(state.send_path(&doc), SendPath::ToolQueue);
+        assert_eq!(state.send_label(&doc), "Score, then change tool...");
+
         let first = state
             .start_flow_batch(&doc)
             .expect("the tool queue should build")
@@ -6069,6 +6120,74 @@ mod tests {
             .continue_batch()
             .expect("the cut should wait for the tool change");
         assert_eq!(second.settings.force_gf, state.settings.force_gf);
+    }
+
+    #[test]
+    fn a_one_station_profile_sends_a_score_only_job_directly() {
+        let mut doc = CanvasDoc::new_blank("Fold only", 20, 20, None);
+        let fold = doc.add_vector_layer(
+            "Fold",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState::default();
+        state.set_layer_role(fold, LayerRole::Score);
+
+        assert!(state.has_score_geometry(&doc));
+        assert!(!state.has_through_geometry(&doc));
+        assert_eq!(state.send_path(&doc), SendPath::Direct);
+        assert_eq!(state.send_label(&doc), "Send Score");
+        assert!(
+            state
+                .start_flow_batch(&doc)
+                .expect("no error is reported")
+                .is_none(),
+            "a score-only job has no tool change to queue"
+        );
+
+        let flow = state
+            .build_flow_for_layout(&doc, state.layout)
+            .expect("the score job should build");
+        assert!(flow.cut.is_none());
+        assert_eq!(flow.jobs().len(), 1);
+        assert_eq!(
+            flow.score.expect("a score plan").job.settings.force_gf,
+            state.score_settings.force_gf
+        );
+    }
+
+    #[test]
+    fn a_hidden_score_layer_does_not_start_a_tool_change() {
+        let mut doc = CanvasDoc::new_blank("Hidden fold", 20, 20, None);
+        doc.add_vector_layer(
+            "Outline",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let fold = doc.add_vector_layer(
+            "Fold",
+            VectorContent::Path {
+                path: VectorPath::rectangle(10.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        doc.layer_mut(fold).expect("layer").visible = false;
+        let mut state = CutBearState::default();
+        state.set_layer_role(fold, LayerRole::Score);
+
+        assert!(!state.has_score_geometry(&doc));
+        assert_eq!(state.send_path(&doc), SendPath::Direct);
+        assert_eq!(state.send_label(&doc), "Send Cut");
     }
 
     #[test]
