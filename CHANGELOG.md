@@ -174,9 +174,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   points: declared LWPOLYLINE and SPLINE counts are checked before the
   vertices are collected, and the accumulated points are capped as well,
   including bulge arcs. A compact file that declares millions is rejected
-  before the path-count check sees the path. DXF, PDF, and PostScript also
-  have a 20-second parser deadline, checked between chunks of work. SVG and PSD have no cooperative
-  hook, so they run in a child CutBear process that converts them to native
+  before the path-count check sees the path. Every importer now caps points
+  two ways: 250,000 in one path and 2,000,000 for the whole file, because the
+  path ceiling alone still allowed billions of points across 50,000 paths.
+  DXF, PDF, PostScript, and the direct SVG cut share a 20-second parser
+  deadline checked between chunks of work; the SVG cut also checks the
+  document size before it is parsed and counts the contours it collects.
+  SVG and PSD have no cooperative hook inside the parser, so importing them
+  as artwork runs in a child CutBear process that converts them to native
   RPSD. A 20-second deadline kills and reaps that child, which leaves no
   parser running after the app gives up. The desktop app and the CLI apply
   the file limit to SVG, PSD, raster, and the vector importers; native
@@ -186,7 +191,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   256 seeded mutations into every vector import entry point: DXF, PDF,
   PostScript, SVG, and PSD. SVG and PSD cases are written to temporary
   files for their loaders. A parser must return a result or an error,
-  never panic.
+  never panic. The direct SVG cut has its own seeded harness: 1,000
+  corrupted and 300 generated documents must return a result or an error,
+  stay inside the caps, and finish in bounded time, and hand-built documents
+  that exceed one path's points, the contour count, or deep nesting are
+  stopped by the cap that owns them.
 - The CutBear panel shows a recent-job ledger of up to 50 finished, failed,
   and cancelled jobs with path counts and messages. The ledger is restored
   with the queue and survives a project switch.

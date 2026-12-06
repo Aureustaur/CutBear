@@ -86,6 +86,14 @@ No release has been cut for these yet, so they are in `main` and covered by
   its rectangle. A clip or mask the cut cannot intersect is reported and cut
   unclipped. An external stylesheet is out of scope by design and reported,
   because the import is local and has no base path to resolve one against.
+- A direct SVG cut is bounded like every other import. A document above the
+  64 MiB limit is refused before it is parsed, the deadline is rechecked for
+  every visited group, one path is capped at 250,000 points, and the whole
+  cut at 50,000 contours and 2,000,000 points. The same overall point ceiling
+  now covers DXF, PDF, and PostScript, and PostScript also caps one subpath's
+  points. The extractor keeps a deterministic seeded harness: corrupted and
+  generated documents must return a result or an error, stay inside the caps,
+  and finish in bounded time.
 
 ## Shipped in 0.1.5
 
@@ -118,8 +126,12 @@ No release has been cut for these yet, so they are in `main` and covered by
   speed, multi-pass, score/through, and stop-on-disconnect behavior. This is
   hardware-gated and cannot be closed by automated tests alone.
 - Camera or scan-assisted print-and-cut instead of measuring two marks by hand.
-- Untrusted-file limits and fuzzing for SVG/PDF/EPS/DXF/AI import: file size,
-  path and segment caps, parse timeouts, and isolated parsing.
+- Preemptible SVG parsing and coverage-guided fuzzing. Every importer is now
+  bounded by size, path, point, and deadline caps, but usvg's own parse has no
+  cooperative hook, so it is stopped by the size cap and the child worker's
+  kill instead of being interrupted mid-document. The SVG harness is
+  deterministic and seeded; a coverage-guided fuzzer needs a toolchain the
+  offline build does not carry.
 - Font resolution from CSS for SVG text. Geometry styles from an external
   stylesheet are out of scope by design and reported instead; fonts a text run
   names only in CSS remain the open part.

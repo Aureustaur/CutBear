@@ -11,7 +11,10 @@
 //! instead of guessed at.
 //! Missing fonts and unsupported features are reported once each.
 
-use cutbear_core::{BooleanOp, boolean};
+use cutbear_core::{
+    BooleanOp, ImportTimer, MAX_IMPORT_PATHS, MAX_IMPORT_POINTS, boolean, check_import_byte_len,
+    check_import_path_points, import_path_limit_error, import_point_limit_error,
+};
 use editor_core::{Affine2D, AnchorPoint, VectorPath, VectorSubpath};
 use resvg::{tiny_skia, usvg};
 
@@ -117,6 +120,29 @@ fn svg_cut_geometry_with_options(
     opts: &usvg::Options<'_>,
     missing_text_font: bool,
 ) -> Result<SvgCutGeometry, String> {
+    svg_cut_geometry_limited(
+        raw_svg,
+        opts,
+        missing_text_font,
+        SvgCutBudget::import(),
+        ImportTimer::new("SVG"),
+    )
+}
+
+/// The extraction itself, with the caps and deadline it must respect.
+///
+/// The document is checked against the import byte limit before it is parsed,
+/// every visited group re-checks the deadline, and geometry is counted as it is
+/// collected, so a hostile file fails with a clear error instead of exhausting
+/// memory.
+fn svg_cut_geometry_limited(
+    raw_svg: &str,
+    opts: &usvg::Options<'_>,
+    missing_text_font: bool,
+    mut budget: SvgCutBudget,
+    timer: ImportTimer,
+) -> Result<SvgCutGeometry, String> {
+    check_import_byte_len(raw_svg.len(), "SVG")?;
     let tree = usvg::Tree::from_str(raw_svg, opts).map_err(|e| format!("SVG parse error: {e}"))?;
     let mut geometry = SvgCutGeometry::default();
     if missing_text_font {
@@ -125,8 +151,50 @@ fn svg_cut_geometry_with_options(
     if has_external_stylesheet(raw_svg) {
         note_svg_feature(&mut geometry, SvgCutFeature::ExternalStyles);
     }
-    collect_svg_group(tree.root(), &mut geometry, &[]);
+    collect_svg_group(tree.root(), &mut geometry, &[], &mut budget, &timer)?;
     Ok(geometry)
+}
+
+/// Running totals that stop one import from producing unbounded geometry.
+///
+/// A file can stay under the byte limit and still describe millions of cut
+/// paths, so the collected contours and their points are counted as they are
+/// added and refused before the next one is kept.
+struct SvgCutBudget {
+    max_paths: usize,
+    max_points: usize,
+    paths: usize,
+    points: usize,
+}
+
+impl SvgCutBudget {
+    fn import() -> Self {
+        Self::new(MAX_IMPORT_PATHS, MAX_IMPORT_POINTS)
+    }
+
+    fn new(max_paths: usize, max_points: usize) -> Self {
+        Self {
+            max_paths,
+            max_points,
+            paths: 0,
+            points: 0,
+        }
+    }
+
+    fn add(&mut self, subpaths: &[VectorSubpath]) -> Result<(), String> {
+        self.paths += subpaths.len();
+        if self.paths > self.max_paths {
+            return Err(import_path_limit_error("SVG"));
+        }
+        self.points += subpaths
+            .iter()
+            .map(|subpath| subpath.points.len())
+            .sum::<usize>();
+        if self.points > self.max_points {
+            return Err(import_point_limit_error("SVG"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,9 +446,16 @@ fn svg_cut_geometry_with_test_font(raw_svg: &str) -> Result<SvgCutGeometry, Stri
     svg_cut_geometry_with_options(raw_svg, &opts, missing_text_font)
 }
 
-fn collect_svg_group(group: &usvg::Group, out: &mut SvgCutGeometry, clips: &[ClipRegion]) {
+fn collect_svg_group(
+    group: &usvg::Group,
+    out: &mut SvgCutGeometry,
+    clips: &[ClipRegion],
+    budget: &mut SvgCutBudget,
+    timer: &ImportTimer,
+) -> Result<(), String> {
+    timer.check()?;
     if group.opacity().get() <= 0.0 {
-        return;
+        return Ok(());
     }
     let mut clips: Vec<ClipRegion> = clips.to_vec();
     if let Some(clip) = group.clip_path() {
@@ -400,7 +475,7 @@ fn collect_svg_group(group: &usvg::Group, out: &mut SvgCutGeometry, clips: &[Cli
     }
     for node in group.children() {
         match node {
-            usvg::Node::Group(child) => collect_svg_group(child, out, &clips),
+            usvg::Node::Group(child) => collect_svg_group(child, out, &clips, budget, timer)?,
             usvg::Node::Path(path) => {
                 let fill_visible = path.fill().is_some_and(|fill| fill.opacity().get() > 0.0);
                 let stroke = path
@@ -409,6 +484,9 @@ fn collect_svg_group(group: &usvg::Group, out: &mut SvgCutGeometry, clips: &[Cli
                 if !path.is_visible() || (!fill_visible && stroke.is_none()) {
                     continue;
                 }
+                // Counted before the Bezier path is built, so a path that
+                // alone exceeds the per-path ceiling never allocates.
+                check_import_path_points(path.data().segments().count(), "SVG")?;
                 let mut extracted = if fill_visible {
                     // A filled path is cut at its fill; a stroke on the same
                     // path only thickens the drawn edge, it is not the piece.
@@ -431,12 +509,13 @@ fn collect_svg_group(group: &usvg::Group, out: &mut SvgCutGeometry, clips: &[Cli
                 if extracted.subpaths.is_empty() {
                     continue;
                 }
+                budget.add(&extracted.subpaths)?;
                 out.path_count += 1;
                 out.path.subpaths.extend(extracted.subpaths);
             }
             usvg::Node::Text(text) => {
                 let before = out.path_count;
-                collect_svg_group(text.flattened(), out, &clips);
+                collect_svg_group(text.flattened(), out, &clips, budget, timer)?;
                 if out.path_count == before {
                     note_svg_feature(out, SvgCutFeature::MissingTextFont);
                 }
@@ -444,6 +523,7 @@ fn collect_svg_group(group: &usvg::Group, out: &mut SvgCutGeometry, clips: &[Cli
             usvg::Node::Image(_) => note_svg_feature(out, SvgCutFeature::Images),
         }
     }
+    Ok(())
 }
 
 /// A clip region flattened to closed contours, in absolute SVG user units.
@@ -1645,6 +1725,276 @@ mod tests {
         assert!((max_x - 20.0).abs() < 0.01, "{max_x}");
         assert!((min_y + 1.0).abs() < 0.01, "{min_y}");
         assert!((max_y - 1.0).abs() < 0.01, "{max_y}");
+    }
+
+    /// Imports with a chosen budget, so the ceilings are reachable in a test.
+    fn limited(
+        raw_svg: &str,
+        max_paths: usize,
+        max_points: usize,
+    ) -> Result<SvgCutGeometry, String> {
+        svg_cut_geometry_limited(
+            raw_svg,
+            &usvg::Options::default(),
+            false,
+            SvgCutBudget::new(max_paths, max_points),
+            ImportTimer::new("SVG"),
+        )
+    }
+
+    #[test]
+    fn an_svg_over_the_path_ceiling_is_refused() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5" fill="#000"/><rect x="5" y="5" width="5" height="5" fill="#000"/></svg>"##;
+        let paths = limited(svg, 100, 100_000)
+            .expect("the control import succeeds")
+            .path
+            .subpaths
+            .len();
+        assert!(paths >= 2, "{paths}");
+
+        let error = limited(svg, paths - 1, 100_000).expect_err("one path is over the ceiling");
+
+        assert!(error.contains("path import limit"), "{error}");
+        assert!(limited(svg, paths, 100_000).is_ok());
+    }
+
+    #[test]
+    fn an_svg_over_the_total_point_ceiling_is_refused() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5" fill="#000"/></svg>"##;
+        let points: usize = limited(svg, 100, 100_000)
+            .expect("the control import succeeds")
+            .path
+            .subpaths
+            .iter()
+            .map(|subpath| subpath.points.len())
+            .sum();
+        assert!(points >= 4, "{points}");
+
+        let error = limited(svg, 100, points - 1).expect_err("the path is over the ceiling");
+
+        assert!(error.contains("point import limit"), "{error}");
+        assert!(limited(svg, 100, points).is_ok());
+    }
+
+    #[test]
+    fn an_svg_past_its_deadline_is_refused() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5" fill="#000"/></svg>"##;
+
+        let error = svg_cut_geometry_limited(
+            svg,
+            &usvg::Options::default(),
+            false,
+            SvgCutBudget::import(),
+            ImportTimer::with_timeout("SVG", std::time::Duration::ZERO),
+        )
+        .expect_err("the deadline has already passed");
+
+        assert!(error.contains("longer than"), "{error}");
+    }
+
+    #[test]
+    fn an_oversized_svg_is_refused_before_it_is_parsed() {
+        let raw = " ".repeat(cutbear_core::MAX_IMPORT_BYTES as usize + 1);
+
+        let error = svg_cut_geometry(&raw).expect_err("the document is above the import limit");
+
+        assert!(error.contains("import limit"), "{error}");
+    }
+
+    const FUZZ_CORPUS: &[&str] = &[
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M0 0 L10 0 L10 10 Z" fill="#000"/></svg>"##,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><defs><clipPath id="c"><rect x="5" y="5" width="10" height="10"/></clipPath></defs><path d="M0 0 H20 V20 H0 Z" fill="#000" clip-path="url(#c)"/>"##,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><line x1="0" y1="10" x2="20" y2="10" stroke="#000" stroke-width="3" fill="none"/></svg>"##,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><defs><mask id="m"><rect width="10" height="10" fill="#fff"/></mask></defs><rect width="20" height="20" fill="#000" mask="url(#m)"/></svg>"##,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><style>.a { fill: #000; }</style><path class="a" d="M0 0 L20 0 L20 20 Z"/></svg>"##,
+        r##"<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 L"##,
+        r##"<svg"##,
+        "",
+    ];
+
+    const FUZZ_SPLICES: &[&str] = &[
+        r##"<use href="#a"/>"##,
+        r##"<g transform="scale(0)">"##,
+        "</svg>",
+        r##"<style>@import url(x)</style>"##,
+        r##"<path d="M0 0 L1e38 1e38"/>"##,
+        r##"<mask id="m"><rect fill="url(#g)"/></mask>"##,
+        "\u{0}",
+    ];
+
+    /// A well-formed document with a random number of odd shapes.
+    fn generated_svg(state: &mut u64) -> String {
+        let mut body = String::new();
+        for _ in 0..next_random(state) % 6 {
+            match next_random(state) % 3 {
+                0 => {
+                    let x = next_random(state) % 200;
+                    body.push_str(&format!(
+                        r##"<rect x="{x}" y="0" width="30" height="30" fill="#000"/>"##
+                    ));
+                }
+                1 => {
+                    let width = next_random(state) % 20;
+                    body.push_str(&format!(
+                        r##"<line x1="0" y1="10" x2="40" y2="10" stroke="#000" stroke-width="{width}" fill="none"/>"##
+                    ));
+                }
+                _ => {
+                    let mut path = String::from("M0 0");
+                    for _ in 0..next_random(state) % 40 {
+                        let x = (next_random(state) % 200) as i64 - 100;
+                        let y = (next_random(state) % 200) as i64 - 100;
+                        path.push_str(&format!(" L{x} {y}"));
+                    }
+                    path.push_str(" Z");
+                    body.push_str(&format!(r##"<path d="{path}" fill="#000"/>"##));
+                }
+            }
+        }
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">{body}</svg>"##
+        )
+    }
+
+    /// xorshift64*, so a failing case is reproducible from its seed.
+    fn next_random(state: &mut u64) -> u64 {
+        let mut value = *state;
+        value ^= value >> 12;
+        value ^= value << 25;
+        value ^= value >> 27;
+        *state = value;
+        value.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn mutate(seed: &str, state: &mut u64) -> Vec<u8> {
+        let mut bytes = seed.as_bytes().to_vec();
+        if bytes.is_empty() {
+            bytes.extend_from_slice(b"<svg/>");
+        }
+        for _ in 0..1 + (next_random(state) % 8) {
+            match next_random(state) % 4 {
+                0 => {
+                    let index = (next_random(state) as usize) % bytes.len();
+                    bytes[index] = (next_random(state) & 0xff) as u8;
+                }
+                1 => {
+                    let index = (next_random(state) as usize) % bytes.len();
+                    bytes.truncate(index.max(1));
+                }
+                2 => {
+                    let splice = FUZZ_SPLICES[(next_random(state) as usize) % FUZZ_SPLICES.len()];
+                    let index = (next_random(state) as usize) % (bytes.len() + 1);
+                    let tail = bytes.split_off(index);
+                    bytes.extend_from_slice(splice.as_bytes());
+                    bytes.extend_from_slice(&tail);
+                }
+                _ => {
+                    let index = (next_random(state) as usize) % bytes.len();
+                    let length = 1 + (next_random(state) as usize) % 32;
+                    let end = (index + length).min(bytes.len());
+                    let copy = bytes[index..end].to_vec();
+                    bytes.extend_from_slice(&copy);
+                }
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn mutated_svg_documents_never_panic_and_stay_within_the_caps() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut refused = 0usize;
+        for _ in 0..1_000 {
+            let seed = FUZZ_CORPUS[(next_random(&mut state) as usize) % FUZZ_CORPUS.len()];
+            let text = String::from_utf8_lossy(&mutate(seed, &mut state)).into_owned();
+            let started = std::time::Instant::now();
+            match svg_cut_geometry_with_test_font(&text) {
+                Ok(geometry) => {
+                    assert!(geometry.path.subpaths.len() <= MAX_IMPORT_PATHS);
+                    let points: usize = geometry
+                        .path
+                        .subpaths
+                        .iter()
+                        .map(|subpath| subpath.points.len())
+                        .sum();
+                    assert!(points <= MAX_IMPORT_POINTS);
+                }
+                Err(error) => {
+                    refused += 1;
+                    assert!(!error.is_empty());
+                }
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "one import must stay bounded"
+            );
+        }
+        assert!(refused > 0, "corrupted documents must be refused");
+    }
+
+    #[test]
+    fn generated_svg_documents_import_within_the_caps() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut accepted = 0usize;
+        for _ in 0..300 {
+            let svg = generated_svg(&mut state);
+            let started = std::time::Instant::now();
+            match svg_cut_geometry_with_test_font(&svg) {
+                Ok(geometry) => {
+                    accepted += 1;
+                    assert!(geometry.path.subpaths.len() <= MAX_IMPORT_PATHS);
+                    let points: usize = geometry
+                        .path
+                        .subpaths
+                        .iter()
+                        .map(|subpath| subpath.points.len())
+                        .sum();
+                    assert!(points <= MAX_IMPORT_POINTS);
+                }
+                Err(error) => assert!(!error.is_empty()),
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "one import must stay bounded"
+            );
+        }
+        assert!(accepted > 0, "generated documents must import");
+    }
+
+    #[test]
+    fn hostile_svg_documents_are_stopped_by_the_caps() {
+        let mut path = String::from("M0 0");
+        for index in 0..300_000 {
+            path.push_str(&format!(" L{} {}", index % 1_000, index / 1_000));
+        }
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"><path d="{path}" fill="#000"/></svg>"##
+        );
+        let error = svg_cut_geometry_with_test_font(&svg)
+            .expect_err("one path is over the per-path ceiling");
+        assert!(error.contains("point per path import limit"), "{error}");
+
+        let mut path = String::new();
+        for index in 0..60_000 {
+            path.push_str(&format!("M{} 0 h1 v1 h-1 Z", index % 1_000));
+        }
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"><path d="{path}" fill="#000"/></svg>"##
+        );
+        let error =
+            svg_cut_geometry_with_test_font(&svg).expect_err("the contours are over the ceiling");
+        assert!(error.contains("path import limit"), "{error}");
+
+        // Deep nesting and a self-referencing instance stay finite.
+        let nested = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">{}<rect width="20" height="20" fill="#000"/>{}<use href="#a" id="a"/></svg>"##,
+            "<g>".repeat(200),
+            "</g>".repeat(200)
+        );
+        let started = std::time::Instant::now();
+        let geometry = svg_cut_geometry_with_test_font(&nested).expect("the drawing still imports");
+        assert!(!geometry.path.subpaths.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     fn masked_svg(mask: &str, element: &str) -> String {

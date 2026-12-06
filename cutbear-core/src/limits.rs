@@ -26,6 +26,13 @@ pub const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
 /// into an equally enormous cut plan while it is being parsed.
 pub const MAX_IMPORT_PATHS: usize = 50_000;
 
+/// Largest number of points accepted from one import: 2,000,000.
+///
+/// The path and per-path caps still allow 50,000 paths of 250,000 points each,
+/// which would exhaust memory long before it cut anything. This total is the
+/// real ceiling on the geometry one untrusted file may produce.
+pub const MAX_IMPORT_POINTS: usize = 2_000_000;
+
 /// Largest number of points accepted in one imported path: 250,000.
 ///
 /// A single DXF spline or polyline can otherwise expand into millions of
@@ -77,6 +84,21 @@ pub fn import_path_limit_error(format: &str) -> String {
     format!(
         "the {format} file has more than {MAX_IMPORT_PATHS} paths, above the {MAX_IMPORT_PATHS} path import limit"
     )
+}
+
+/// The error for an import that reached the total point ceiling.
+pub fn import_point_limit_error(format: &str) -> String {
+    format!(
+        "the {format} file has more than {MAX_IMPORT_POINTS} points, above the {MAX_IMPORT_POINTS} point import limit"
+    )
+}
+
+/// Refuses an import whose geometry passed the total point ceiling.
+pub fn check_import_points(count: usize, format: &str) -> Result<(), String> {
+    if count > MAX_IMPORT_POINTS {
+        return Err(import_point_limit_error(format));
+    }
+    Ok(())
 }
 
 /// The error for one path that reached the point ceiling while collecting.
@@ -215,6 +237,16 @@ mod tests {
             .expect_err("the point list is at its limit");
 
         assert!(error.contains("point per path import limit"), "{error}");
+    }
+
+    #[test]
+    fn total_point_lists_stop_at_the_overall_ceiling() {
+        assert!(check_import_points(MAX_IMPORT_POINTS, "SVG").is_ok());
+
+        let error = check_import_points(MAX_IMPORT_POINTS + 1, "SVG")
+            .expect_err("the total point list is at its limit");
+
+        assert!(error.contains("point import limit"), "{error}");
     }
 
     #[test]

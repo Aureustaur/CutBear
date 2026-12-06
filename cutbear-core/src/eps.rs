@@ -28,7 +28,8 @@ use editor_core::{
 };
 
 use crate::limits::{
-    ImportTimer, check_import_byte_len, check_import_size, import_path_limit_error,
+    ImportTimer, MAX_IMPORT_POINTS_PER_PATH, check_import_byte_len, check_import_points,
+    check_import_size, import_path_limit_error, import_path_point_limit_error,
 };
 
 /// PostScript points per millimetre: the format measures in 1/72 inch.
@@ -86,6 +87,13 @@ pub fn import_eps_str(text: &str, name: &str) -> Result<EpsImport, String> {
     if parser.limit_hit {
         return Err(import_path_limit_error("PostScript"));
     }
+    if parser.point_limit_hit {
+        return Err(import_path_point_limit_error("PostScript"));
+    }
+    check_import_points(
+        parser.shapes.iter().map(|shape| shape.points.len()).sum(),
+        "PostScript",
+    )?;
     if parser.shapes.is_empty() {
         return Err(
             "the PostScript file contains no supported vector paths; outline text and flatten images first"
@@ -137,6 +145,8 @@ struct Parser {
     shapes: Vec<VectorSubpath>,
     /// Set when the path ceiling stopped further shapes from being stored.
     limit_hit: bool,
+    /// Set when one subpath reached the per-path point ceiling.
+    point_limit_hit: bool,
     warnings: Vec<String>,
     /// Single-operator procedure names from the file's own prolog.
     aliases: HashMap<String, String>,
@@ -162,6 +172,7 @@ impl Parser {
             last: [0.0, 0.0],
             shapes: Vec::new(),
             limit_hit: false,
+            point_limit_hit: false,
             warnings: Vec::new(),
             aliases: HashMap::new(),
             names: Vec::new(),
@@ -507,6 +518,10 @@ impl Parser {
             points: vec![AnchorPoint::corner(last[0], last[1])],
             closed: false,
         });
+        if subpath.points.len() >= MAX_IMPORT_POINTS_PER_PATH {
+            self.point_limit_hit = true;
+            return;
+        }
         subpath.points.push(AnchorPoint::corner(point[0], point[1]));
         self.last = point;
     }
@@ -520,6 +535,10 @@ impl Parser {
             points: vec![AnchorPoint::corner(last[0], last[1])],
             closed: false,
         });
+        if subpath.points.len() >= MAX_IMPORT_POINTS_PER_PATH {
+            self.point_limit_hit = true;
+            return;
+        }
         if let Some(anchor) = subpath.points.last_mut() {
             anchor.handle_out = control1;
         }
@@ -1215,6 +1234,23 @@ fn parse_number(text: &str) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_subpath_stops_at_the_per_path_point_ceiling() {
+        let mut parser = Parser::new();
+        parser.move_to([0.0, 0.0]);
+        for index in 0..MAX_IMPORT_POINTS_PER_PATH + 8 {
+            parser.line_to([index as f32, index as f32]);
+        }
+
+        assert!(parser.point_limit_hit, "the ceiling is reported");
+        let points = parser
+            .current
+            .as_ref()
+            .map(|subpath| subpath.points.len())
+            .unwrap_or(0);
+        assert_eq!(points, MAX_IMPORT_POINTS_PER_PATH);
+    }
 
     fn import(source: &str) -> EpsImport {
         import_eps_str(source, "Test.eps").expect("the PostScript parses")

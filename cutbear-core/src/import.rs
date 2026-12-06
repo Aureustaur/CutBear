@@ -13,7 +13,8 @@ use flate2::read::{DeflateDecoder, ZlibDecoder};
 
 use crate::limits::{
     ImportTimer, MAX_IMPORT_POINTS_PER_PATH, check_import_byte_len, check_import_path_points,
-    check_import_size, import_path_limit_error, import_path_point_limit_error, push_import_path,
+    check_import_points, check_import_size, import_path_limit_error, import_path_point_limit_error,
+    push_import_path,
 };
 
 use editor_core::{
@@ -134,7 +135,7 @@ pub fn import_pdf_bytes(bytes: &[u8], name: &str) -> Result<PdfImport, String> {
     if paths.is_empty() {
         return Err("the PDF contains no supported vector paths".to_string());
     }
-    let doc = build_vector_document(name, "PDF Artwork", paths, 25.4 / 72.0)?;
+    let doc = build_vector_document(name, "PDF Artwork", paths, 25.4 / 72.0, "PDF")?;
     Ok(PdfImport { doc, warnings })
 }
 
@@ -297,7 +298,7 @@ pub fn import_dxf_str(text: &str, name: &str) -> Result<DxfImport, String> {
     if paths.is_empty() {
         return Err("the DXF contains no supported cut paths".to_string());
     }
-    let doc = build_vector_document(name, "DXF Artwork", paths, unit_scale)?;
+    let doc = build_vector_document(name, "DXF Artwork", paths, unit_scale, "DXF")?;
     Ok(DxfImport { doc, warnings })
 }
 
@@ -346,7 +347,9 @@ fn build_vector_document(
     layer_name: &str,
     paths: Vec<PathShape>,
     unit_scale: f32,
+    format: &str,
 ) -> Result<CanvasDoc, String> {
+    check_import_points(paths.iter().map(|path| path.points.len()).sum(), format)?;
     let mut bounds = Bounds2::new();
     for path in &paths {
         for point in &path.points {
