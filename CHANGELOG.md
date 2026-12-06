@@ -517,8 +517,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A paged copy grid now says why.** When copies move to another sheet, the
   sheet pager explains the width the copies need and the cutter's cut width. If a
   weeding aid is in the cut it adds the weed margin that would bring them back
-  onto one sheet (2.09 mm for six 4 in copies on a CM-24); with weeding off it
-  says to reduce the copies or the gap instead, rather than inventing a margin.
+  onto one sheet (2.08 mm for six 4 in copies on a CM-24) as a clickable value
+  that sets the margin and rebuilds; with weeding off it says to reduce the
+  copies or the gap instead, rather than inventing a margin.
 - **The last copy was sliced at the sheet edge.** A repeated grid that runs past
   the cut area was tiled like one oversized drawing, so the copy crossing the edge
   was cut through and left half on each sheet. Copies now page whole: as many as

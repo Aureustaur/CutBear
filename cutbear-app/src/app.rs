@@ -2578,13 +2578,7 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
                 cut.sheet_index = (cut.sheet_index + 1).min(sheet_count - 1);
             }
         });
-        if let Some(note) = cut.paging_note() {
-            ui.label(
-                RichText::new(note)
-                    .small()
-                    .color(Color32::from_rgb(225, 160, 80)),
-            );
-        }
+        cutbear_ui::paging_note_widget(ui, doc, cut);
     }
 
     let fit_error = if cut.preview.is_none() && cut.tiling.is_none() {
