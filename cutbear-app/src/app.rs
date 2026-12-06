@@ -341,6 +341,23 @@ impl CutBearApp {
         self.open_path(&path);
     }
 
+    /// Opens an image as a project of its own, for a fast start from a photo
+    /// or a scan without filling in the New Project form first.
+    fn load_image_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Images",
+                &[
+                    "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "bmp", "tga", "ico",
+                ],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        self.open_path(&path);
+    }
+
     fn add_artwork_dialog(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter(
@@ -1433,9 +1450,10 @@ impl CutBearApp {
         }
     }
 
-    fn show_welcome(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
+    fn show_welcome(&mut self, ui: &mut egui::Ui) -> (bool, bool, bool) {
         let mut open_requested = false;
         let mut new_requested = false;
+        let mut image_requested = false;
         // Scrolls only when the window is shorter than the welcome content,
         // which now carries the About details as well.
         egui::ScrollArea::vertical()
@@ -1469,6 +1487,19 @@ impl CutBearApp {
                 .clicked()
             {
                 open_requested = true;
+            }
+            ui.add_space(8.0);
+            if ui
+                .add_sized(
+                    [230.0, 30.0],
+                    egui::Button::new(RichText::new("Load Image...").size(14.0)),
+                )
+                .on_hover_text(
+                    "Open a PNG, JPEG, or other image as a new project; trace it from the CutBear panel",
+                )
+                .clicked()
+            {
+                image_requested = true;
             }
             ui.add_space(12.0);
             ui.label(
@@ -1524,7 +1555,7 @@ impl CutBearApp {
             ui.add_space(18.0);
         });
             });
-        (open_requested, new_requested)
+        (open_requested, new_requested, image_requested)
     }
 }
 
@@ -1673,13 +1704,14 @@ impl eframe::App for CutBearApp {
 
         let mut welcome_open = false;
         let mut welcome_new = false;
+        let mut welcome_image = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(CANVAS_BG))
             .show(ui, |ui| {
                 if let Some(doc) = self.doc.as_ref() {
                     paint_document(ui, doc, &self.cut);
                 } else {
-                    (welcome_open, welcome_new) = self.show_welcome(ui);
+                    (welcome_open, welcome_new, welcome_image) = self.show_welcome(ui);
                 }
             });
         if welcome_open {
@@ -1688,6 +1720,9 @@ impl eframe::App for CutBearApp {
         if welcome_new {
             self.new_project.open = true;
             self.new_project.error = None;
+        }
+        if welcome_image {
+            self.load_image_dialog();
         }
         self.show_new_project_dialog(&ctx);
         self.show_raster_import_dialog(&ctx);

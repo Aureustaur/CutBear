@@ -349,6 +349,8 @@ Implemented in this repository:
   into a waiting sheet, and resumes after the flushed paths instead of
   re-cutting the sheet. A corrupt queue is quarantined for diagnosis so it
   cannot block launch.
+- A **Load Image...** button on the standalone welcome screen, opening an
+  image as a fresh project ready to trace.
 - An About section at the bottom of the CutBear panel showing the running
   version, the git commit and build time of the binary, license, host, cutter
   language, supported imports, and the project link. The standalone welcome
