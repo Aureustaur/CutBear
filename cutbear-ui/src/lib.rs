@@ -9,10 +9,10 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use cutbear_core::{
-    Bounds, CUSTOM_CUTTER_ID, CUTTER_PROFILES, Calibration as CutBearCalibration, CustomCutter,
-    CutJob, CutterCondition, CutterProfile, CutterSelection, CutterSettings, MATERIAL_PRESETS,
-    MachineProfile, MaterialPreset, PlotterError, Point, Polyline, PreflightOptions,
-    PreflightReport, PrintCutCorrection, ProductionSettings, Protocol, RollStock,
+    BladeOffset, Bounds, CUSTOM_CUTTER_ID, CUTTER_PROFILES, Calibration as CutBearCalibration,
+    CustomCutter, CutJob, CutterCondition, CutterProfile, CutterSelection, CutterSettings,
+    MATERIAL_PRESETS, MachineProfile, MaterialPreset, PlotterError, Point, Polyline,
+    PreflightOptions, PreflightReport, PrintCutCorrection, ProductionSettings, Protocol, RollStock,
     SerialFlowControl, SerialParity, Severity, UsbDevice, apply_production, color_label,
     cutter_profile, discover_usb_serial_ports, inspect, material, polyline_length,
 };
@@ -4065,6 +4065,32 @@ fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
                 });
                 ui.end_row();
 
+                ui.label("Blade offset");
+                let hpgl = custom.protocol == Protocol::Hpgl;
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(hpgl, |ui| {
+                        changed |= ui
+                            .selectable_value(
+                                &mut custom.blade_offset,
+                                BladeOffset::Firmware,
+                                "Cutter",
+                            )
+                            .on_hover_text(
+                                "The cutter compensates for its own blade; no offset command is sent.",
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(&mut custom.blade_offset, BladeOffset::Host, "Host")
+                            .on_hover_text(
+                                "The host compensates the path, so each job turns the cutter's own compensation off with !ZO 0. Only third-party CM-24 notes document !ZO.",
+                            )
+                            .changed();
+                    })
+                    .response
+                    .on_disabled_hover_text("Only an HP-GL stream carries !ZO");
+                });
+                ui.end_row();
+
                 ui.label("Tool stations");
                 changed |= ui
                     .add_enabled(
@@ -6525,6 +6551,21 @@ mod tests {
         assert_eq!(state.layout.media_width_mm, 250.0);
         assert_eq!(state.settings, CutterSettings::new(100, 200));
         assert!(state.preview_dirty);
+    }
+
+    #[test]
+    fn the_custom_cutter_can_hand_the_blade_offset_to_the_host() {
+        let mut state = CutBearState::default();
+        state.select_custom();
+        state.custom_mut().blade_offset = cutbear_core::BladeOffset::Host;
+
+        state.apply_custom_edits();
+
+        assert_eq!(state.profile().blade_offset_command(), Some(&b"!ZO0;"[..]));
+
+        state.custom_mut().blade_offset = cutbear_core::BladeOffset::Firmware;
+        state.apply_custom_edits();
+        assert_eq!(state.profile().blade_offset_command(), None);
     }
 
     #[test]

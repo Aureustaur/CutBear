@@ -37,7 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has no `!ZO` and the CAMM-GL II manual names no offset command, while only a
   third-party CM-24 guide documents it — and every other profile, and every
   non-HP-GL stream, never sends it. The cut settings name the command while
-  such a profile is active, next to the motor-hold note.
+  such a profile is active, next to the motor-hold note, and the custom cutter
+  panel sets it without hand-editing a machine file.
 - An optional `motor_hold` machine-profile setting: a CAMM-GL III job that
   asks for it starts with `!MC`, releases the motors with `!MC 0` when its
   last path is buffered, and releases them on cancel as well. It is off
