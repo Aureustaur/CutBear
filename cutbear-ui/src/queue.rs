@@ -137,6 +137,10 @@ pub struct SavedBatch {
     pub cancelled: bool,
     pub profile: SavedProfile,
     pub port: Option<PathBuf>,
+    /// The instance slot that confirmed this batch, when a window claimed it.
+    /// A queue written before instance slots existed has no owner.
+    #[serde(default)]
+    pub owner: Option<usize>,
 }
 
 impl CutBatch {
@@ -161,6 +165,7 @@ impl CutBatch {
             cancelled: self.cancelled,
             profile: self.profile.into(),
             port: self.port.clone(),
+            owner: None,
         }
     }
 }
@@ -190,6 +195,39 @@ impl SavedBatch {
             cancelled: self.cancelled,
             profile: self.profile.into_profile(),
             port: self.port,
+        }
+    }
+}
+
+impl SavedQueue {
+    /// Merges this window's snapshot into the queue another window left on
+    /// disk, so neither window erases the other's work on a shared machine.
+    ///
+    /// A batch belongs to the window that confirmed it. This window writes its
+    /// own batch whenever it has one; otherwise a batch owned by another slot
+    /// stays where it is, because only that window can finish or cancel it, and
+    /// a batch with no live owner stays too so a crash checkpoint survives. A
+    /// batch this window owns and has finished is dropped, which is how a
+    /// cleared batch leaves the file. The ledger is the union of both windows,
+    /// newest first, and a tracked roll wins over an untracked one.
+    pub fn merged_with(self, disk: SavedQueue, own_slot: Option<usize>) -> SavedQueue {
+        let disk_batch = match disk.batch {
+            Some(batch) if batch.owner.is_none() || batch.owner != own_slot => Some(batch),
+            _ => None,
+        };
+        let batch = self.batch.or(disk_batch);
+        let mut ledger = self.ledger;
+        for entry in disk.ledger {
+            if !ledger.contains(&entry) {
+                ledger.push(entry);
+            }
+        }
+        ledger.truncate(MAX_LEDGER_ENTRIES);
+        SavedQueue {
+            version: SEND_QUEUE_VERSION,
+            batch,
+            ledger,
+            roll: self.roll.or(disk.roll),
         }
     }
 }
@@ -254,5 +292,117 @@ impl JobLedgerEntry {
                 .map_or(0, |duration| duration.as_secs()),
             message,
         }
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+    use cutbear_core::{CAMM1_CM24, CutJob, CutterSettings, Point, Polyline};
+
+    fn queue_with_batch(owner: Option<usize>) -> SavedQueue {
+        let job = CutJob::new(
+            vec![Polyline {
+                points: vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0)],
+                closed: false,
+            }],
+            CutterSettings::new(80, 100),
+        );
+        SavedQueue {
+            version: SEND_QUEUE_VERSION,
+            batch: Some(SavedBatch {
+                sheets: vec![SavedSheet {
+                    index: 1,
+                    column: 1,
+                    row: 1,
+                    label: String::new(),
+                    job,
+                    height_mm: 10.0,
+                    status: BatchSheetStatus::Pending,
+                    completed_paths: 0,
+                }],
+                current: None,
+                cancelled: false,
+                profile: CAMM1_CM24.into(),
+                port: None,
+                owner,
+            }),
+            ledger: Vec::new(),
+            roll: None,
+        }
+    }
+
+    fn entry(label: &str) -> JobLedgerEntry {
+        JobLedgerEntry::new(
+            label,
+            "Roland CAMM-1 CM-24",
+            LedgerStatus::Finished,
+            2,
+            2,
+            None,
+        )
+    }
+
+    #[test]
+    fn another_windows_batch_survives_this_window_saving_without_one() {
+        let disk = queue_with_batch(Some(1));
+
+        let merged = SavedQueue::default().merged_with(disk, Some(0));
+
+        assert_eq!(merged.batch.and_then(|batch| batch.owner), Some(1));
+    }
+
+    #[test]
+    fn a_batch_with_no_owner_stays_until_a_window_resumes_it() {
+        let disk = queue_with_batch(None);
+
+        let merged = SavedQueue::default().merged_with(disk.clone(), Some(2));
+
+        assert_eq!(merged.batch, disk.batch);
+    }
+
+    #[test]
+    fn a_window_that_finishes_its_batch_clears_it() {
+        let disk = queue_with_batch(Some(3));
+
+        let merged = SavedQueue::default().merged_with(disk, Some(3));
+
+        assert!(merged.batch.is_none(), "our own finished batch leaves");
+    }
+
+    #[test]
+    fn this_windows_batch_wins_and_the_ledger_is_a_union() {
+        let sheet_two = entry("Sheet 2");
+        let mut ours = queue_with_batch(Some(0));
+        ours.ledger = vec![sheet_two.clone()];
+        let mut disk = queue_with_batch(Some(1));
+        disk.ledger = vec![entry("Sheet 1"), sheet_two];
+
+        let merged = ours.merged_with(disk, Some(0));
+
+        assert_eq!(merged.batch.and_then(|batch| batch.owner), Some(0));
+        let labels: Vec<&str> = merged
+            .ledger
+            .iter()
+            .map(|entry| entry.label.as_str())
+            .collect();
+        assert_eq!(labels, ["Sheet 2", "Sheet 1"]);
+    }
+
+    #[test]
+    fn the_ledger_stays_bounded_and_a_tracked_roll_wins() {
+        let ours = SavedQueue::default();
+        let disk = SavedQueue {
+            ledger: (0..MAX_LEDGER_ENTRIES + 5)
+                .map(|index| entry(&format!("Job {index}")))
+                .collect(),
+            roll: Some(RollStock::with_used(600.0, 500.0, 100.0).expect("a valid roll")),
+            ..SavedQueue::default()
+        };
+
+        let merged = ours.merged_with(disk.clone(), Some(0));
+
+        assert_eq!(merged.ledger.len(), MAX_LEDGER_ENTRIES);
+        assert_eq!(merged.roll, disk.roll);
     }
 }

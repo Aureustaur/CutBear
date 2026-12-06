@@ -15,7 +15,9 @@ use cutbear_plotter::{
     JobHandle, RasterTraceMode, RasterTraceSettings, SerialTransport, cut_layers, spawn_flow,
     spawn_job_from, trace_layer_pixels,
 };
-use cutbear_ui::{CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, show_cutbear_panel};
+use cutbear_ui::{
+    CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, SavedQueue, show_cutbear_panel,
+};
 
 use crate::autosave::AutosaveState;
 use crate::design_tools::DesignTools;
@@ -257,12 +259,41 @@ impl CutBearApp {
     /// point the next send resumes from.
     fn restore_send_queue(&mut self) {
         match self.queue.load() {
-            Ok(Some(saved)) => {
-                self.cut.restore_queue(saved);
+            Ok(Some(mut saved)) => {
+                if let Some(owner) = saved.batch.as_ref().and_then(|batch| batch.owner)
+                    && self.autosave.foreign_slot_is_live(owner)
+                {
+                    // Another window confirmed this batch and is still open, so
+                    // it keeps the batch; restoring it here would send it twice.
+                    saved.batch = None;
+                    self.status = Some(
+                        "Another CutBear window owns the unfinished send queue, so it stays with that window."
+                            .to_string(),
+                    );
+                }
+                let restored = self.cut.restore_queue(saved).is_some();
+                if restored {
+                    // Claim the batch now, so a second window that opens while
+                    // this one is still running does not restore it too.
+                    let snapshot = self.queue_snapshot();
+                    if let Err(error) = self.queue.save(&snapshot, self.autosave.slot()) {
+                        self.status = Some(error);
+                    }
+                }
             }
             Ok(None) => {}
             Err(error) => self.status = Some(error),
         }
+    }
+
+    /// The queue snapshot this window would write, stamped with the slot that
+    /// owns its unfinished batch so another window can tell whose it is.
+    fn queue_snapshot(&self) -> SavedQueue {
+        let mut snapshot = self.cut.queue_snapshot();
+        if let (Some(batch), Some(slot)) = (snapshot.batch.as_mut(), self.autosave.slot()) {
+            batch.owner = Some(slot);
+        }
+        snapshot
     }
 
     /// Restores an autosave left by an unclean shutdown.
@@ -1448,7 +1479,9 @@ impl eframe::App for CutBearApp {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         if self.cut.take_queue_dirty()
-            && let Err(error) = self.queue.save(&self.cut.queue_snapshot())
+            && let Err(error) = self
+                .queue
+                .save(&self.queue_snapshot(), self.autosave.slot())
         {
             self.status = Some(error);
         }
@@ -1606,8 +1639,10 @@ impl eframe::App for CutBearApp {
     }
 
     fn on_exit(&mut self) {
+        let snapshot = self.queue_snapshot();
+        let slot = self.autosave.slot();
         self.autosave.shutdown();
-        self.queue.save_quietly(&self.cut.queue_snapshot());
+        self.queue.save_quietly(&snapshot, slot);
     }
 }
 
@@ -2712,6 +2747,7 @@ mod tests {
                 }],
                 current: Some(0),
                 cancelled: false,
+                owner: None,
                 profile: cutbear_core::CAMM1_CM24.into(),
                 port: Some(PathBuf::from("/dev/ttyUSB0")),
             }),
@@ -2727,7 +2763,7 @@ mod tests {
                 cutbear_core::RollStock::with_used(584.0, 750.0, 250.0).expect("saved roll"),
             ),
         };
-        store.save(&saved).expect("save the queue");
+        store.save(&saved, Some(0)).expect("save the queue");
 
         let mut app = app_for_new_project("Queue", 2.0, 2.0, CutUnits::Inches);
         app.queue = store;
@@ -2747,6 +2783,104 @@ mod tests {
         );
         assert!(app.cut.continue_batch().is_some());
         assert_eq!(app.cut.batch_resume_from(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A parked batch, optionally stamped with the slot that confirmed it.
+    fn shared_queue(owner: Option<usize>) -> SavedQueue {
+        let job = CutJob::new(
+            vec![Polyline {
+                points: vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0)],
+                closed: false,
+            }],
+            CutterSettings::new(80, 100),
+        );
+        SavedQueue {
+            version: cutbear_ui::SEND_QUEUE_VERSION,
+            batch: Some(cutbear_ui::SavedBatch {
+                sheets: vec![cutbear_ui::SavedSheet {
+                    index: 1,
+                    column: 1,
+                    row: 1,
+                    label: "Sheet 1".to_string(),
+                    job,
+                    height_mm: 10.0,
+                    status: cutbear_ui::BatchSheetStatus::Sending,
+                    completed_paths: 1,
+                }],
+                current: Some(0),
+                cancelled: false,
+                owner,
+                profile: cutbear_core::CAMM1_CM24.into(),
+                port: None,
+            }),
+            ledger: Vec::new(),
+            roll: None,
+        }
+    }
+
+    #[test]
+    fn a_batch_owned_by_another_live_window_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("cutbear-shared-owner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Two windows on one machine: the first holds slot 0 while this one
+        // takes the next free slot.
+        let first = AutosaveState::for_root(dir.join("autosave"), Duration::ZERO);
+        assert_eq!(first.slot(), Some(0));
+        let second = AutosaveState::for_root(dir.join("autosave"), Duration::ZERO);
+        assert_eq!(second.slot(), Some(1));
+
+        let store = QueueStore::new(dir.join("send"));
+        store
+            .save(&shared_queue(Some(0)), Some(0))
+            .expect("save the first window's batch");
+
+        let mut app = app_for_new_project("Shared", 2.0, 2.0, CutUnits::Inches);
+        app.queue = store.clone();
+        app.autosave = second;
+        app.restore_send_queue();
+
+        assert!(
+            app.cut.batch.is_none(),
+            "a live window keeps its unfinished batch"
+        );
+        let status = app.status.as_deref().expect("the panel says why");
+        assert!(status.contains("Another CutBear window"), "{status}");
+        let owner = store
+            .load()
+            .expect("the queue loads")
+            .and_then(|queue| queue.batch)
+            .and_then(|batch| batch.owner);
+        assert_eq!(owner, Some(0), "the batch stays with its owner");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restored_batch_is_claimed_for_this_window() {
+        let dir = std::env::temp_dir().join(format!("cutbear-claim-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let autosave = AutosaveState::for_root(dir.join("autosave"), Duration::ZERO);
+        let slot = autosave.slot().expect("a slot");
+        let store = QueueStore::new(dir.join("send"));
+        store
+            .save(&shared_queue(None), Some(0))
+            .expect("save a queue with no owner");
+
+        let mut app = app_for_new_project("Claim", 2.0, 2.0, CutUnits::Inches);
+        app.queue = store.clone();
+        app.autosave = autosave;
+        app.restore_send_queue();
+
+        assert!(
+            app.cut.batch.is_some(),
+            "no live window owns it, so this one restores it"
+        );
+        let owner = store
+            .load()
+            .expect("the queue loads")
+            .and_then(|queue| queue.batch)
+            .and_then(|batch| batch.owner);
+        assert_eq!(owner, Some(slot), "the batch now belongs to this window");
         let _ = fs::remove_dir_all(&dir);
     }
 

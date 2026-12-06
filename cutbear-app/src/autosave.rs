@@ -516,6 +516,25 @@ impl AutosaveState {
         self.disabled_reason.as_deref()
     }
 
+    /// The instance slot this window holds, when autosave claimed one.
+    pub(crate) fn slot(&self) -> Option<usize> {
+        self.store.as_ref().map(|store| store.slot)
+    }
+
+    /// Whether another window holds `slot` right now.
+    ///
+    /// Used by the shared send queue: a batch another live window confirmed is
+    /// that window's to finish, so this one leaves it alone.
+    pub(crate) fn foreign_slot_is_live(&self, slot: usize) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        if store.slot == slot {
+            return false;
+        }
+        slot_is_held(&store.root, slot)
+    }
+
     /// A project just opened from disk has no pending changes.
     pub(crate) fn begin_saved(&mut self, doc: &mut CanvasDoc) {
         self.discard_recovery();

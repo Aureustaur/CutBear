@@ -70,8 +70,20 @@ impl QueueStore {
     }
 
     /// Replaces the queue atomically enough that a crash keeps the previous
-    /// readable file.
-    pub(crate) fn save(&self, saved: &SavedQueue) -> Result<(), String> {
+    /// readable file, merging with whatever another window left there so a
+    /// shared machine never loses a batch, ledger entry, or roll.
+    ///
+    /// `own_slot` is this window's autosave slot, so a batch it finished leaves
+    /// the file while another window's unfinished batch stays.
+    pub(crate) fn save(&self, saved: &SavedQueue, own_slot: Option<usize>) -> Result<(), String> {
+        let merged = match self.load()? {
+            Some(disk) => saved.clone().merged_with(disk, own_slot),
+            None => saved.clone(),
+        };
+        self.write(&merged)
+    }
+
+    fn write(&self, saved: &SavedQueue) -> Result<(), String> {
         fs::create_dir_all(&self.root)
             .map_err(|error| format!("could not create the send queue directory: {error}"))?;
         let path = self.queue_path();
@@ -91,8 +103,8 @@ impl QueueStore {
     }
 
     /// Writes a snapshot during shutdown, ignoring a missing queue directory.
-    pub(crate) fn save_quietly(&self, saved: &SavedQueue) {
-        let _ = self.save(saved);
+    pub(crate) fn save_quietly(&self, saved: &SavedQueue, own_slot: Option<usize>) {
+        let _ = self.save(saved, own_slot);
     }
 }
 
@@ -147,6 +159,7 @@ mod tests {
                 cancelled: false,
                 profile: cutbear_core::CAMM1_CM24.into(),
                 port: Some(PathBuf::from("/dev/ttyUSB0")),
+                owner: Some(0),
             }),
             ledger: vec![JobLedgerEntry::new(
                 "Sheet 1 of 2",
@@ -173,7 +186,7 @@ mod tests {
         let store = QueueStore::new(root.clone());
         let expected = saved_queue();
 
-        store.save(&expected).expect("queue should save");
+        store.save(&expected, Some(0)).expect("queue should save");
         let loaded = store.load().expect("queue should load");
 
         assert_eq!(loaded, Some(expected));
@@ -197,7 +210,7 @@ mod tests {
         tool.label = tool_label.to_string();
         batch.sheets.push(tool);
 
-        store.save(&expected).expect("queue should save");
+        store.save(&expected, Some(0)).expect("queue should save");
         let loaded = store
             .load()
             .expect("queue should load")
@@ -209,6 +222,44 @@ mod tests {
         assert_eq!(batch.sheets[1].display_label(), tool_label);
         assert_ne!(batch.sheets[0].display_label(), "Sheet 1");
         assert_ne!(batch.sheets[1].display_label(), "Sheet 2");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_second_window_does_not_erase_the_unfinished_batch() {
+        let root = temp_root("shared-batch");
+        let first = QueueStore::new(root.clone());
+        let second = QueueStore::new(root.clone());
+
+        first
+            .save(&saved_queue(), Some(0))
+            .expect("first window saves its batch");
+        // A window that never restored the batch writes its empty queue and
+        // exits; the parked batch must still be there for the window that owns
+        // it and for the next launch after a crash.
+        second
+            .save(&SavedQueue::default(), Some(1))
+            .expect("second window saves");
+
+        let loaded = second.load().expect("queue should load");
+        assert_eq!(loaded.and_then(|queue| queue.batch), saved_queue().batch);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_window_that_finished_the_batch_clears_it() {
+        let root = temp_root("shared-clear");
+        let store = QueueStore::new(root.clone());
+
+        store
+            .save(&saved_queue(), Some(0))
+            .expect("the owning window saves its batch");
+        store
+            .save(&SavedQueue::default(), Some(0))
+            .expect("a finished batch leaves");
+
+        let loaded = store.load().expect("queue should load");
+        assert!(loaded.is_some_and(|queue| queue.batch.is_none()));
         let _ = fs::remove_dir_all(root);
     }
 

@@ -154,6 +154,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already buffered cutting, and still stops on cancel. The standalone app also
   gains Save and Save As for the open project, which releases that instance's
   recovery snapshot.
+- A send queue that is safe on a shared machine. The parked batch records the
+  instance slot that confirmed it, so a second window neither restores nor
+  clears a batch another open window is still sending, and says whose it is
+  instead of cutting the same sheet twice. Saving merges with the queue on
+  disk rather than replacing it: another window's batch, ledger entries, and
+  roll survive this window's save, and only the window that owns a finished
+  batch clears it. A batch left by a crashed window still restores, and the
+  window that resumes it claims it.
 
 ### Changed
 
