@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Colour **checkboxes** in the Send panel and under Set up choose which colours
+  the colour queue sends; the footer button then names how many of them it will
+  cut. When a colour job finishes, a **Next colour** dialog asks for the vinyl
+  swap and sends the next job from the same origin, or waits.
 - A **Colours** section in the Send panel listing the colour jobs and their
   copies, with a line saying so when every cut layer shares one colour, and a
   **Cut all N colours** button beside Send instead of only inside the More…

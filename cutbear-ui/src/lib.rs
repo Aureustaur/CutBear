@@ -4,7 +4,7 @@
 pub mod theme;
 pub use theme::PaletteId;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
@@ -603,6 +603,10 @@ pub struct CutBearState {
     pub score_settings: CutterSettings,
     /// Copies requested for each colour before its job is queued.
     color_quantities: HashMap<Option<(u8, u8, u8)>, u32>,
+    /// Colours unticked in the Send panel, left out of the colour queue.
+    color_excluded: HashSet<Option<(u8, u8, u8)>>,
+    /// The pending colour whose "next colour" prompt was closed for now.
+    batch_prompt_hidden: Option<usize>,
     /// Colour currently shown in the large preview, if a colour preview is active.
     pub color_preview: Option<Option<(u8, u8, u8)>>,
     /// Machines loaded from the machines directory, in file order.
@@ -707,6 +711,8 @@ impl Default for CutBearState {
             trace_inside_selection: true,
             layer_roles: HashMap::new(),
             color_quantities: HashMap::new(),
+            color_excluded: HashSet::new(),
+            batch_prompt_hidden: None,
             color_preview: None,
             score_settings: CutterSettings::new(30, 60),
             machines: Vec::new(),
@@ -1442,9 +1448,18 @@ impl CutBearState {
         if self.is_running() || self.batch.is_some() {
             return Ok(None);
         }
-        let groups = color_groups(doc, &self.layer_roles);
-        if groups.is_empty() {
+        let all_groups = color_groups(doc, &self.layer_roles);
+        if all_groups.is_empty() {
             return Err(PlotterError::NoCutLayers);
+        }
+        let groups: Vec<_> = all_groups
+            .into_iter()
+            .filter(|group| {
+                self.color_selected(group.color.map(|color| (color.r, color.g, color.b)))
+            })
+            .collect();
+        if groups.is_empty() {
+            return Ok(None);
         }
         let total = groups.len();
         let mut sheets = Vec::with_capacity(total);
@@ -1485,6 +1500,7 @@ impl CutBearState {
             port: self.effective_port(),
         });
         self.batch_confirm = false;
+        self.batch_prompt_hidden = None;
         self.resume_attempts.clear();
         self.auto_resume = None;
         self.queue_dirty = true;
@@ -1917,6 +1933,8 @@ impl CutBearState {
             self.last_doc = Some(tab_id);
             self.layer_roles.clear();
             self.color_quantities.clear();
+            self.color_excluded.clear();
+            self.batch_prompt_hidden = None;
             self.color_preview = None;
             let profile = self.profile();
             self.layout = CutLayout::for_document(doc, profile);
@@ -2056,6 +2074,30 @@ impl CutBearState {
             self.color_quantities.insert(color, copies);
         }
         self.preview_dirty = true;
+    }
+
+    /// Whether a colour is ticked for the colour queue.
+    pub fn color_selected(&self, color: Option<(u8, u8, u8)>) -> bool {
+        !self.color_excluded.contains(&color)
+    }
+
+    /// Ticks or unticks one colour in the colour queue.
+    pub fn set_color_selected(&mut self, color: Option<(u8, u8, u8)>, selected: bool) {
+        if selected {
+            self.color_excluded.remove(&color);
+        } else {
+            self.color_excluded.insert(color);
+        }
+    }
+
+    /// How many colours the colour queue would send with the current ticks.
+    fn selected_color_count(&self, doc: &CanvasDoc) -> usize {
+        color_groups(doc, &self.layer_roles)
+            .iter()
+            .filter(|group| {
+                self.color_selected(group.color.map(|color| (color.r, color.g, color.b)))
+            })
+            .count()
     }
 
     /// Previews one colour with its requested copies in the large canvas.
@@ -2510,6 +2552,8 @@ pub fn show_cutbear_panel(
         });
     });
 
+    show_next_colour_prompt(ui.ctx(), state, &mut action);
+
     action
 }
 
@@ -2797,6 +2841,12 @@ fn show_panel_footer(
     let send_path = state.send_path(doc);
     let send_label = state.send_label(doc);
     let color_count = color_groups(doc, &state.layer_roles).len();
+    let selected_colors = state.selected_color_count(doc);
+    let colour_button = if selected_colors < color_count {
+        format!("Cut {selected_colors} of {color_count} colours")
+    } else {
+        format!("Cut all {color_count} colours")
+    };
     let can_queue_tools = state.has_score_geometry(doc)
         && state.has_through_geometry(doc)
         && state.tiling.is_none()
@@ -2888,11 +2938,12 @@ fn show_panel_footer(
                     }
                 }
             }
-            if color_count > 1
+            if selected_colors > 0
+                && color_count > 1
                 && ui
                     .add_enabled(
                         !running && state.batch.is_none() && state.tiling.is_none() && has_port,
-                        egui::Button::new(format!("Cut all {color_count} colours")),
+                        egui::Button::new(&colour_button),
                     )
                     .on_hover_text(
                         "Send one job per colour in colour order, waiting after each so you can swap vinyl",
@@ -4520,7 +4571,7 @@ fn color_job_label(
 /// The colour split the footer's "Cut all colours" button works through: one
 /// job per fill or stroke colour, in cut order. The Send stage reads it without
 /// changing anything; copies and colour previews stay under Set up.
-fn show_color_split(ui: &mut egui::Ui, doc: &CanvasDoc, state: &CutBearState) {
+fn show_color_split(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) {
     let groups = color_groups(doc, &state.layer_roles);
     section(ui, "Colours");
     if groups.is_empty() {
@@ -4531,10 +4582,24 @@ fn show_color_split(ui: &mut egui::Ui, doc: &CanvasDoc, state: &CutBearState) {
         );
         return;
     }
+    let mut ticked = 0usize;
     for (position, group) in groups.iter().enumerate() {
         let color = group.color.map(|color| (color.r, color.g, color.b));
         let copies = state.color_quantity(color);
         ui.horizontal_wrapped(|ui| {
+            if groups.len() > 1 {
+                let mut selected = state.color_selected(color);
+                if ui
+                    .checkbox(&mut selected, "")
+                    .on_hover_text("Cut this colour; unticked colours stay out of the queue")
+                    .changed()
+                {
+                    state.set_color_selected(color, selected);
+                }
+            }
+            if state.color_selected(color) {
+                ticked += 1;
+            }
             draw_swatch(ui, group.color);
             ui.label(
                 RichText::new(color_job_label(
@@ -4555,12 +4620,17 @@ fn show_color_split(ui: &mut egui::Ui, doc: &CanvasDoc, state: &CutBearState) {
                 .small()
                 .color(muted(ui)),
         );
+    } else if ticked == 0 {
+        ui.label(
+            RichText::new("No colour is ticked, so nothing would be queued.")
+                .small()
+                .color(Color32::from_rgb(225, 160, 80)),
+        );
     } else {
         ui.label(
-            RichText::new(format!(
-                "Cut all {} colours sends each colour as its own job from the same origin; copies are set under Set up.",
-                groups.len()
-            ))
+            RichText::new(
+                "Tick the colours to cut and send them in this order, one job each from the same origin. Copies are set under Set up.",
+            )
             .small()
             .color(muted(ui)),
         );
@@ -4586,6 +4656,14 @@ fn show_colors(
         let color = group.color.map(|color| (color.r, color.g, color.b));
         let copies = state.color_quantity(color);
         ui.horizontal(|ui| {
+            let mut selected = state.color_selected(color);
+            if ui
+                .checkbox(&mut selected, "")
+                .on_hover_text("Cut this colour; unticked colours stay out of the queue")
+                .changed()
+            {
+                state.set_color_selected(color, selected);
+            }
             draw_swatch(ui, group.color);
             ui.label(color_job_label(
                 group.color,
@@ -4620,7 +4698,7 @@ fn show_colors(
     }
     ui.label(
         RichText::new(
-            "Set copies per colour, or preview one colour at a time; Cut all colours runs the whole order.",
+            "Ticked colours go into the colour queue, in this order; set copies per colour, or preview one colour at a time.",
         )
             .small()
             .color(muted(ui)),
@@ -5949,6 +6027,94 @@ fn show_job(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) {
     show_simulation(ui, state);
 }
 
+/// Offers the next colour in its own dialog once a colour job finishes. The
+/// operator has to change vinyl in between, so the next send is deliberate
+/// rather than automatic; "Not now" leaves the queue's own button in place.
+fn show_next_colour_prompt(
+    ctx: &egui::Context,
+    state: &mut CutBearState,
+    action: &mut CutBearAction,
+) {
+    let prompt = {
+        let Some(batch) = state.batch.as_ref() else {
+            return;
+        };
+        let failed = batch
+            .sheets
+            .iter()
+            .any(|sheet| sheet.status == BatchSheetStatus::Failed);
+        if batch.kind != BatchKind::Colours || batch.cancelled || failed || state.is_running() {
+            return;
+        }
+        let Some(next) = batch.next_pending() else {
+            return;
+        };
+        if state.batch_prompt_hidden == Some(next) {
+            return;
+        }
+        let Some(sheet) = batch.sheets.get(next) else {
+            return;
+        };
+        let Some(port) = batch.port.clone() else {
+            return;
+        };
+        (
+            next,
+            sheet.display_label(),
+            batch.sent_count(),
+            batch.sheets.len(),
+            port,
+            batch.profile,
+        )
+    };
+    let (next, label, sent, total, port, profile) = prompt;
+
+    let mut send = false;
+    let mut later = false;
+    egui::Modal::new(egui::Id::unique("cutbear_next_colour")).show(ctx, |ui| {
+        ui.set_width(280.0);
+        ui.heading(RichText::new("Next colour").color(text(ui)));
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(format!("{sent} of {total} colours cut."))
+                .small()
+                .color(muted(ui)),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Load the vinyl for {label}, then send it from the same origin."
+            ))
+            .color(text(ui)),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            send = ui
+                .button("Send next")
+                .on_hover_text("Send the next colour without changing any settings")
+                .clicked();
+            later = ui
+                .button("Not now")
+                .on_hover_text("Keep the colour queue open; send it from the queue when ready")
+                .clicked();
+        });
+    });
+
+    if later {
+        state.batch_prompt_hidden = Some(next);
+    }
+    if send {
+        state.batch_prompt_hidden = None;
+        if let Some(job) = state.continue_batch() {
+            *action = CutBearAction::Resume {
+                port,
+                profile,
+                job,
+                completed_paths: state.batch_resume_from(),
+            };
+        }
+    }
+}
+
 fn show_ledger(ui: &mut egui::Ui, state: &CutBearState) {
     if state.ledger.is_empty() {
         return;
@@ -7160,6 +7326,52 @@ mod tests {
             color_job_label(None, 1, 1, 1, 1),
             "Colour 1 of 1 · uncoloured · 1 layer(s)"
         );
+    }
+
+    #[test]
+    fn unticked_colours_stay_out_of_the_colour_queue() {
+        let mut doc = CanvasDoc::new_blank("Colour ticks", 60, 20, None);
+        doc.add_vector_layer(
+            "Black",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        doc.add_vector_layer(
+            "White",
+            VectorContent::Path {
+                path: VectorPath::rectangle(20.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::WHITE),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let black = Some((0, 0, 0));
+        let white = Some((255, 255, 255));
+
+        let mut state = CutBearState::default();
+        assert!(state.color_selected(black));
+        state.set_color_selected(black, false);
+        assert!(!state.color_selected(black));
+        assert_eq!(state.selected_color_count(&doc), 1);
+
+        state
+            .start_color_batch(&doc)
+            .expect("the colour queue should build")
+            .expect("the ticked colour should be ready");
+        let batch = state.batch.as_ref().expect("a colour batch");
+        assert_eq!(batch.sheets.len(), 1);
+        assert!(batch.sheets[0].display_label().contains("White"));
+
+        let mut none = CutBearState::default();
+        none.set_color_selected(black, false);
+        none.set_color_selected(white, false);
+        assert_eq!(none.selected_color_count(&doc), 0);
+        assert_eq!(none.start_color_batch(&doc), Ok(None));
+        assert!(none.batch.is_none());
     }
 
     #[test]
