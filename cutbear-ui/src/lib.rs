@@ -2602,7 +2602,9 @@ impl CutBearState {
         }
     }
 
-    fn ensure_preview(&mut self, doc: &CanvasDoc) {
+    /// Rebuilds the cut preview when the document, layout, or settings changed,
+    /// so a canvas shown without the cutter panel still paints the current job.
+    pub fn ensure_preview(&mut self, doc: &CanvasDoc) {
         if self.preview_dirty
             || self.preview.is_none() && self.tiling.is_none() && self.preview_error.is_none()
         {

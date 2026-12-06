@@ -438,7 +438,7 @@ impl CutBearApp {
         };
         self.doc = Some(snapshot.doc);
         self.doc_path = snapshot.source_path;
-        self.view = AppView::Layout;
+        self.view = AppView::Design;
         self.doc_sequence = self.doc_sequence.saturating_add(1);
         self.cut.reset_for_document();
         self.cut.host_is_imagebear = false;
@@ -825,7 +825,7 @@ impl CutBearApp {
         self.doc = Some(doc);
         self.doc_path = None;
         self.doc_sequence = self.doc_sequence.saturating_add(1);
-        self.view = AppView::Layout;
+        self.view = AppView::Design;
         self.autosave
             .begin_new(self.doc.as_ref().expect("new project"));
         self.cut.reset_for_document();
@@ -1000,7 +1000,7 @@ impl CutBearApp {
                 self.doc = Some(doc);
                 self.doc_path = Some(path.to_path_buf());
                 self.doc_sequence = self.doc_sequence.saturating_add(1);
-                self.view = AppView::Layout;
+                self.view = AppView::Design;
                 self.autosave
                     .begin_saved(self.doc.as_mut().expect("opened document"));
                 self.cut.reset_for_document();
@@ -1558,6 +1558,13 @@ impl CutBearApp {
             ui.separator();
             if self.doc.is_some() {
                 if ui
+                    .selectable_label(self.view == AppView::Design, "Design")
+                    .on_hover_text("Edit the artwork")
+                    .clicked()
+                {
+                    self.view = AppView::Design;
+                }
+                if ui
                     .selectable_label(
                         self.view == AppView::Layout,
                         RichText::new("Layout & cut").strong(),
@@ -1566,13 +1573,6 @@ impl CutBearApp {
                     .clicked()
                 {
                     self.view = AppView::Layout;
-                }
-                if ui
-                    .selectable_label(self.view == AppView::Design, "Design")
-                    .on_hover_text("Edit the artwork")
-                    .clicked()
-                {
-                    self.view = AppView::Design;
                 }
                 ui.separator();
             }
@@ -2050,7 +2050,7 @@ impl eframe::App for CutBearApp {
         let cutter_id = format!("cutbear_panel{}", self.panel_epoch);
         let design_scroll = format!("cutbear_design_scroll{}", self.panel_epoch);
 
-        if self.doc.is_some() {
+        if self.doc.is_some() && self.view == AppView::Design {
             egui::Panel::left(design_id)
                 .default_size(design_default)
                 .min_size(DESIGN_PANEL_MIN_WIDTH)
@@ -2069,7 +2069,7 @@ impl eframe::App for CutBearApp {
                 });
         }
 
-        if self.doc.is_some() {
+        if self.doc.is_some() && (self.view == AppView::Layout || self.cut.is_running()) {
             let doc_sequence = self.doc_sequence;
             let mut action = CutBearAction::None;
             {
@@ -2099,6 +2099,13 @@ impl eframe::App for CutBearApp {
                     self.status = Some(error);
                 }
             }
+        }
+
+        if self.view == AppView::Design
+            && let Some(doc) = self.doc.as_ref()
+        {
+            let cut = &mut self.cut;
+            cut.ensure_preview(doc);
         }
 
         let mut welcome = WelcomeRequest::default();
@@ -2634,22 +2641,6 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
             cut_rect.max.y - cut_rect.height() * (y / sheet_height),
         )
     };
-
-    for fill in preview_fills(doc, cut) {
-        let color = Color32::from_rgba_unmultiplied(fill.color.r, fill.color.g, fill.color.b, 150);
-        for polygon in &fill.polygons {
-            let points: Vec<[f32; 2]> = polygon
-                .iter()
-                .map(|[x, y]| {
-                    let point = project(*x, *y);
-                    [point.x, point.y]
-                })
-                .collect();
-            if let Some(mesh) = fill_mesh(&points, color) {
-                painter.add(egui::Shape::mesh(mesh));
-            }
-        }
-    }
 
     if let Some(plan) = cut.preview.as_ref() {
         for path in &plan.job.polylines {

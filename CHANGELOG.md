@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Design and Layout are separate screens.** A project opens in the Design
+  editing area with its design tools and no cutter panel; **Layout & cut** shows
+  the sheet and the cutter panel, with the vinyl and machine settings as the
+  secondary side panel. The switch is in the header bar.
+- The Layout & cut sheet paints the blade paths themselves, not a resampled fill
+  of the artwork, so the sheet shows the exact geometry that will cut.
 - **Layout & cut** screen: a **Layout & cut / Design** switch in the header bar,
   and a new project or opened file starts on Layout & cut. It draws the whole vinyl
   sheet at true proportions, with the pin strips, the cut-area border, and the
