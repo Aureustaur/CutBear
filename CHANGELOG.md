@@ -518,8 +518,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sheet pager explains the width the copies need and the cutter's cut width. If a
   weeding aid is in the cut it adds the weed margin that would bring them back
   onto one sheet (2.08 mm for six 4 in copies on a CM-24) as a clickable value
-  that sets the margin and rebuilds; with weeding off it says to reduce the
-  copies or the gap instead, rather than inventing a margin.
+  that sets the margin and rebuilds; with weeding off, or when the margin never
+  reaches the cut's width (a vertical weed split alone, or a split skipped for
+  lack of an empty band), it says to reduce the copies or the gap instead. A
+  suggestion is only shown after rebuilding at it fits every copy on one sheet.
 - **The last copy was sliced at the sheet edge.** A repeated grid that runs past
   the cut area was tiled like one oversized drawing, so the copy crossing the edge
   was cut through and left half on each sheet. Copies now page whole: as many as

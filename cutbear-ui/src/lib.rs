@@ -2539,7 +2539,7 @@ impl CutBearState {
         let full = self.build_for_layout(doc, probe)?;
         // A repeated grid pages whole copies; only artwork wider than a sheet is
         // split through its geometry.
-        if let Some(paged) = self.paginate_copies(&full) {
+        if let Some(paged) = self.paginate_copies(doc, &full) {
             return Ok(paged);
         }
         // Each tiled sheet is a fresh piece of vinyl, so the single-sheet origin
@@ -2564,7 +2564,7 @@ impl CutBearState {
     /// sheet edge: as many whole copies as fit go on each sheet and the rest move
     /// to the next one. Returns `None` when a single copy is already wider than
     /// the sheet, where splitting the artwork is the only option.
-    fn paginate_copies(&self, full: &CutPlan) -> Option<TiledCutPlan> {
+    fn paginate_copies(&self, doc: &CanvasDoc, full: &CutPlan) -> Option<TiledCutPlan> {
         let layout = self.layout;
         let across = layout.copies_x.max(1);
         let along = layout.copies_y.max(1);
@@ -2610,30 +2610,29 @@ impl CutBearState {
         }
         let columns = across.div_ceil(across_per_sheet);
         let rows = along.div_ceil(along_per_sheet);
-        // A weed margin is only in the cut when a weeding aid is on, so only then
-        // can lowering it bring the copies back onto one sheet.
-        let weeding_on = self.production.weed_box
-            || self.production.weed_split_horizontal
-            || self.production.weed_split_vertical
-            || self.production.weed_sections;
+        // Guess the margin from the copy cell, then rebuild at it: a suggestion
+        // is kept only when that build fits every copy on one sheet. This also
+        // covers aids that do not widen the cut (a vertical split) or are
+        // skipped (no empty band), so no margin is offered that is not in it.
+        let margin_to_fit_mm = (across_per_sheet < across)
+            .then(|| {
+                let cell_width_mm = (full.width_mm - (across - 1) as f32 * gap_mm) / across as f32;
+                let base_width_mm = cell_width_mm - 2.0 * self.production.weed_margin_mm;
+                (((media_width_mm
+                    - origin_x_mm
+                    - across as f32 * base_width_mm
+                    - (across - 1) as f32 * gap_mm)
+                    / (2.0 * across as f32))
+                    - 0.01)
+                    .max(0.0)
+            })
+            .filter(|margin| {
+                *margin > 0.0
+                    && *margin + 1.0e-4 < self.production.weed_margin_mm
+                    && self.margin_fits_one_sheet(doc, *margin)
+            });
         let paging = (across_per_sheet < across).then(|| {
             let needed_width_mm = origin_x_mm + full.width_mm;
-            let lost_mm = full.width_mm
-                - (across - 1) as f32 * gap_mm
-                - across as f32 * (self.production.weed_margin_mm * 2.0);
-            let margin_to_fit_mm = if weeding_on {
-                // A hair under the exact fit, so rounding cannot push the last
-                // box a micrometre past the sheet edge.
-                let fits_mm =
-                    (((media_width_mm - origin_x_mm - lost_mm - (across - 1) as f32 * gap_mm)
-                        / (2.0 * across as f32))
-                        - 0.01)
-                        .max(0.0);
-                (fits_mm > 0.0 && fits_mm + 1.0e-4 < self.production.weed_margin_mm)
-                    .then_some(fits_mm)
-            } else {
-                None
-            };
             CopyPaging {
                 copies_across: across,
                 needed_width_mm,
@@ -2709,26 +2708,37 @@ impl CutBearState {
         })
     }
 
-    /// Explains why a repeated copy grid needed another sheet, in the job's
-    /// units: the width it needs, the cutter's width, and the weed margin that
-    /// would bring it back onto one sheet.
-    pub fn paging_note(&self) -> Option<String> {
+    /// Whether rebuilding the job at `margin_mm` keeps every copy on the sheet.
+    fn margin_fits_one_sheet(&self, doc: &CanvasDoc, margin_mm: f32) -> bool {
+        let mut layout = self.build_layout();
+        layout.weeding.margin_mm = margin_mm;
+        self.build_for_layout(doc, layout).is_ok()
+    }
+
+    /// The paging explanation, if a repeated grid needed another sheet. The
+    /// margin is present only when rebuilding at it fits every copy on one
+    /// sheet.
+    pub fn paging_note_parts(&self) -> Option<PagingNote> {
         let paging = self.tiling.as_ref()?.paging?;
         let units = self.units;
-        let mut note = format!(
-            "{} copies need {} across; this cutter cuts {}. ",
+        let lead = format!(
+            "{} copies need {} across; this cutter cuts {}.",
             paging.copies_across,
             units.format_length(paging.needed_width_mm),
             units.format_length(paging.available_width_mm)
         );
-        match paging.margin_to_fit_mm {
-            Some(margin) => note.push_str(&format!(
-                "A weed margin of {} or less fits them on one sheet.",
-                units.format_length(margin)
-            )),
-            None => note.push_str("Reduce the copies or the gap to fit them on one sheet."),
-        }
-        Some(note)
+        Some(match paging.margin_to_fit_mm {
+            Some(margin) => PagingNote {
+                lead: format!("{lead} A weed margin of"),
+                margin_mm: Some(margin),
+                tail: "or less fits them on one sheet.".to_string(),
+            },
+            None => PagingNote {
+                lead: format!("{lead} Reduce the copies or the gap to fit them on one sheet."),
+                margin_mm: None,
+                tail: String::new(),
+            },
+        })
     }
 
     /// The paging explanation, if a repeated grid needed another sheet.
@@ -5374,57 +5384,41 @@ fn rotated_artwork_size(state: &CutBearState, width_mm: f32, height_mm: f32) -> 
     }
 }
 
+/// The paging explanation split around its clickable margin.
+#[derive(Clone, Debug)]
+pub struct PagingNote {
+    /// Text before the margin; when there is none it carries the advice.
+    pub lead: String,
+    /// The verified weed margin that fits on one sheet, if there is one.
+    pub margin_mm: Option<f32>,
+    /// Text after the margin.
+    pub tail: String,
+}
+
 /// Draws the paging explanation with its suggested weed margin as a link. A
 /// click applies that margin and rebuilds, returning the copies to one sheet.
-/// Returns whether a margin was applied.
-pub fn paging_note_widget(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> bool {
-    let Some(paging) = state.copy_paging() else {
-        return false;
+pub fn paging_note_widget(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) {
+    let Some(note) = state.paging_note_parts() else {
+        return;
     };
     let units = state.units;
     let color = Color32::from_rgb(225, 160, 80);
     let mut apply = None;
     ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(format!(
-                "{} copies need {} across; this cutter cuts {}.",
-                paging.copies_across,
-                units.format_length(paging.needed_width_mm),
-                units.format_length(paging.available_width_mm)
-            ))
-            .small()
-            .color(color),
-        );
-        match paging.margin_to_fit_mm {
-            Some(margin) => {
-                ui.label(RichText::new("A weed margin of").small().color(color));
-                if ui
-                    .link(RichText::new(units.format_length(margin)).small())
-                    .on_hover_text("Set this weed margin and fit the copies on one sheet")
-                    .clicked()
-                {
-                    apply = Some(margin);
-                }
-                ui.label(
-                    RichText::new("or less fits them on one sheet.")
-                        .small()
-                        .color(color),
-                );
+        ui.label(RichText::new(&note.lead).small().color(color));
+        if let Some(margin) = note.margin_mm {
+            if ui
+                .link(RichText::new(units.format_length(margin)).small())
+                .on_hover_text("Set this weed margin and fit the copies on one sheet")
+                .clicked()
+            {
+                apply = Some(margin);
             }
-            None => {
-                ui.label(
-                    RichText::new("Reduce the copies or the gap to fit them on one sheet.")
-                        .small()
-                        .color(color),
-                );
-            }
+            ui.label(RichText::new(&note.tail).small().color(color));
         }
     });
     if let Some(margin) = apply {
         state.set_weed_margin(doc, margin);
-        true
-    } else {
-        false
     }
 }
 
@@ -8457,14 +8451,64 @@ mod tests {
             paging.margin_to_fit_mm, None,
             "no weed margin is in the cut"
         );
-        let note = state.paging_note().expect("a note");
-        assert!(note.contains("Reduce the copies or the gap"), "{note}");
-        assert!(!note.contains("weed margin"), "{note}");
+        let note = state.paging_note_parts().expect("a note");
+        assert!(note.margin_mm.is_none());
+        assert!(
+            note.lead.contains("Reduce the copies or the gap"),
+            "{}",
+            note.lead
+        );
+        assert!(!note.lead.contains("weed margin"), "{}", note.lead);
 
         state.layout.copies_x = 6;
         state.refresh_preview(&doc);
         assert!(state.tiling.is_none(), "six copies fit without weeding");
-        assert!(state.paging_note().is_none());
+        assert!(state.paging_note_parts().is_none());
+    }
+
+    #[test]
+    fn a_vertical_split_does_not_suggest_a_weed_margin() {
+        let mut doc = CanvasDoc::new_blank("Split", 96, 48, None);
+        doc.add_vector_layer(
+            "Outline",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 96.0, 48.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState {
+            fit_cut_area_to_job: false,
+            ..CutBearState::default()
+        };
+        state.layout.tile_oversized = true;
+        state.layout.copies_x = 6;
+        state.layout.copies_y = 1;
+        state.layout.gap_mm = 2.0;
+        state.layout.origin_x_mm = 1.0;
+        state.layout.origin_y_mm = 1.0;
+        state.production.weed_split_vertical = true;
+        state.production.weed_margin_mm = 5.0;
+        let (art_width_mm, art_height_mm) = document_size_mm(&doc);
+        // Wide enough for five copies plus the margin's height, not six copies.
+        state.layout.media_width_mm = 6.0 * art_width_mm + 5.0;
+        state.layout.media_height_mm = art_height_mm + 12.0;
+
+        state.refresh_preview(&doc);
+
+        let paging = state.copy_paging().expect("six copies should page");
+        assert_eq!(
+            paging.margin_to_fit_mm, None,
+            "a vertical split widens the cut only in height"
+        );
+        let note = state.paging_note_parts().expect("a note");
+        assert!(note.margin_mm.is_none());
+        assert!(
+            note.lead.contains("Reduce the copies or the gap"),
+            "{}",
+            note.lead
+        );
     }
 
     #[test]
@@ -8518,8 +8562,9 @@ mod tests {
             (margin - (11.0 / 12.0 - 0.01)).abs() < 0.005,
             "margin {margin}"
         );
-        let note = state.paging_note().expect("a note");
-        assert!(note.contains("6 copies"), "{note}");
+        let note = state.paging_note_parts().expect("a note");
+        assert_eq!(note.margin_mm, Some(margin));
+        assert!(note.lead.contains("6 copies"), "{}", note.lead);
 
         for sheet in &tiled.sheets {
             for polyline in &sheet.job.polylines {

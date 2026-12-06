@@ -300,7 +300,7 @@ pub struct CopyPaging {
     pub needed_width_mm: f32,
     /// Width the cutter can cut on one sheet, in millimetres.
     pub available_width_mm: f32,
-    /// Largest weed margin that would fit every copy on one sheet, if any.
+    /// Largest weed margin whose rebuild fits every copy on one sheet, if any.
     pub margin_to_fit_mm: Option<f32>,
 }
 
