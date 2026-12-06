@@ -2664,20 +2664,51 @@ pub fn show_about_facts(ui: &mut egui::Ui, host_is_imagebear: bool) {
         .small()
         .color(THEME_TEXT_MUTED),
     );
-    egui::Grid::new("cutbear_about_facts")
-        .num_columns(2)
-        .spacing([12.0, 2.0])
-        .show(ui, |ui| {
-            for (label, value) in about_facts(host_is_imagebear) {
-                ui.label(RichText::new(label).small().color(THEME_TEXT_MUTED));
-                ui.label(RichText::new(value).small().color(THEME_TEXT));
-                ui.end_row();
-            }
-        });
+    let facts = about_facts(host_is_imagebear);
+    // The grid lays itself out from the left edge of the space it is given, so
+    // on the centred welcome screen it needs an offset to sit under the title.
+    // Measure the widest row to find one, which also keeps the two columns
+    // lined up on every row.
+    let font_id = egui::TextStyle::Small.resolve(ui.style());
+    let spacing = 12.0;
+    let width = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font_id.clone(), THEME_TEXT)
+            .size()
+            .x
+    };
+    let label_width = facts
+        .iter()
+        .map(|(label, _)| width(label))
+        .fold(0.0f32, f32::max);
+    let value_width = facts
+        .iter()
+        .map(|(_, value)| width(value))
+        .fold(0.0f32, f32::max);
+    let offset = centered_offset(ui.available_width(), label_width + spacing + value_width);
+    ui.horizontal(|ui| {
+        ui.add_space(offset);
+        egui::Grid::new("cutbear_about_facts")
+            .num_columns(2)
+            .spacing([spacing, 2.0])
+            .show(ui, |ui| {
+                for (label, value) in facts {
+                    ui.label(RichText::new(label).small().color(THEME_TEXT_MUTED));
+                    ui.label(RichText::new(value).small().color(THEME_TEXT));
+                    ui.end_row();
+                }
+            });
+    });
     ui.hyperlink_to(
         RichText::new("github.com/morganlowe/CutBear").small(),
         "https://github.com/morganlowe/CutBear",
     );
+}
+
+/// The left padding that centres a row `row_width` wide in `available` space,
+/// clamped at zero so a narrow panel keeps its rows against the left edge.
+fn centered_offset(available: f32, row_width: f32) -> f32 {
+    ((available - row_width) * 0.5).max(0.0)
 }
 
 /// The commit and build time stamped when this crate was compiled.
@@ -7073,6 +7104,23 @@ mod unit_display_tests {
         );
         assert!(parse_dimension("1 in", CutUnits::Inches).is_some_and(|value| close(value, 25.4)));
         assert!(parse_dimension("2", CutUnits::Millimeters).is_some_and(|value| close(value, 2.0)));
+    }
+}
+
+#[cfg(test)]
+mod about_layout_tests {
+    use super::centered_offset;
+
+    #[test]
+    fn wide_space_centres_the_about_rows() {
+        assert_eq!(centered_offset(1000.0, 300.0), 350.0);
+        assert_eq!(centered_offset(600.0, 300.0), 150.0);
+    }
+
+    #[test]
+    fn a_narrow_panel_keeps_the_about_rows_at_the_left_edge() {
+        assert_eq!(centered_offset(280.0, 380.0), 0.0);
+        assert_eq!(centered_offset(380.0, 380.0), 0.0);
     }
 }
 

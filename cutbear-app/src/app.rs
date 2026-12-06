@@ -350,9 +350,10 @@ impl CutBearApp {
     fn load_image_dialog(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter(
-                "Images",
+                "Images and artwork",
                 &[
-                    "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "bmp", "tga", "ico",
+                    "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "bmp", "tga", "ico", "svg",
+                    "pdf", "ai", "dxf", "eps", "ps", "psd", "rpsd",
                 ],
             )
             .pick_file()
@@ -1545,7 +1546,7 @@ impl CutBearApp {
                     egui::Button::new(RichText::new("Load Image...").size(14.0)),
                 )
                 .on_hover_text(
-                    "Open a PNG, JPEG, or other image as a new project; trace it from the CutBear panel",
+                    "Open an image, or a vector file such as SVG or EPS, as a new project; images can be traced straight away",
                 )
                 .clicked()
             {

@@ -11,7 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A **Load Image...** button on the standalone welcome screen. It opens a PNG,
   JPEG, or other image as a project of its own, so a photo or scan can be
-  traced and cut without filling in the New Project form first.
+  traced and cut without filling in the New Project form first, and its file
+  dialog also offers the vector formats (SVG, PDF, AI, DXF, EPS, PS) and
+  layered documents (PSD, RPSD), which open as projects of their own.
   A loaded image then offers the same trace-or-keep-raster choice as Add
   Artwork, tracing the layer already in the project instead of placing a copy.
 - An About section at the bottom of the CutBear panel. It names the running
@@ -290,6 +292,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the queue and survives a project switch.
 
 ### Fixed
+
+- The About facts on the welcome screen sat against the left edge of the
+  window instead of under the centred title, which pushed the labels and
+  values far apart. They now sit in a centred two-column block, and the side
+  panel keeps them at its own left edge.
 
 - A one-station send with fold lines but no through cut now sends its score
   job instead of doing nothing. The tool-change queue and its label appear
