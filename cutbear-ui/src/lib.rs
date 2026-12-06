@@ -3553,7 +3553,7 @@ fn show_setup_stage(
     }
 
     let mut saved_changed = false;
-    collapsible_section(ui, "cutbear_saved_section", "Saved Jobs", false, |ui| {
+    collapsible_section(ui, "cutbear_saved_section", "Saved Layouts", false, |ui| {
         saved_changed = show_saved_jobs(ui, state);
     });
     if saved_changed {
@@ -5996,8 +5996,8 @@ fn show_saved_jobs(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         );
         let can_save = !state.job_name.trim().is_empty();
         if ui
-            .add_enabled(can_save, egui::Button::new("Save job"))
-            .on_hover_text("Save the current machine, vinyl size, placement, force, and speed")
+            .add_enabled(can_save, egui::Button::new("Save layout"))
+            .on_hover_text("Save the current layout, vinyl size, machine, force, and speed for the next launch")
             .clicked()
         {
             state.save_current_job();
@@ -6006,7 +6006,7 @@ fn show_saved_jobs(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
     if state.saved_jobs.is_empty() {
         ui.label(
             RichText::new(
-                "Save a layout to reuse it for repeat cuts without re-entering the setup.",
+                "Save a layout to reuse it for repeat cuts; saved layouts are kept between launches.",
             )
             .small()
             .color(muted(ui)),
@@ -6052,9 +6052,11 @@ fn show_saved_jobs(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
     });
     state.selected_saved_job = selected;
     ui.label(
-        RichText::new("Saved jobs store the layout, vinyl size, cutter, force, and speed.")
-            .small()
-            .color(muted(ui)),
+        RichText::new(
+            "Saved layouts store the copies, placement, vinyl size, cutter, force, and speed.",
+        )
+        .small()
+        .color(muted(ui)),
     );
     loaded
 }

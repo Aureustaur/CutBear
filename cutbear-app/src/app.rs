@@ -17,7 +17,7 @@ use cutbear_plotter::{
 };
 use cutbear_ui::theme as look;
 use cutbear_ui::{
-    CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, PaletteId, SavedQueue,
+    CutBearAction, CutBearState, CutJobPreset, CutUnits, MAX_VINYL_WIDTH_MM, PaletteId, SavedQueue,
     show_cutbear_panel,
 };
 
@@ -53,6 +53,9 @@ pub(crate) struct UiSettings {
     /// Vinyl sizes saved from the cutter panel, kept in its picker.
     #[serde(default)]
     pub(crate) saved_vinyl: Vec<SavedVinyl>,
+    /// Named layouts saved from the cutter panel, kept across launches.
+    #[serde(default)]
+    pub(crate) saved_jobs: Vec<CutJobPreset>,
 }
 
 fn default_scale() -> f32 {
@@ -67,6 +70,7 @@ impl Default for UiSettings {
             units: CutUnits::default(),
             vinyl: None,
             saved_vinyl: Vec::new(),
+            saved_jobs: Vec::new(),
         }
     }
 }
@@ -329,6 +333,7 @@ impl CutBearApp {
             .filter_map(|saved| SavedVinyl::sanitized(&saved.name, saved.stock))
             .take(MAX_SAVED_VINYL)
             .collect();
+        cut.set_saved_jobs(settings.saved_jobs.clone());
         if let Some(directory) = machines_directory() {
             let (machines, warnings) = load_machine_profiles(&directory);
             let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
@@ -2085,10 +2090,12 @@ impl eframe::App for CutBearApp {
             if self.cut.units != self.settings.units
                 || self.settings.vinyl != Some(self.cut.vinyl)
                 || self.settings.saved_vinyl != self.cut.saved_vinyl
+                || self.settings.saved_jobs.as_slice() != self.cut.saved_jobs()
             {
                 self.settings.units = self.cut.units;
                 self.settings.vinyl = Some(self.cut.vinyl);
                 self.settings.saved_vinyl = self.cut.saved_vinyl.clone();
+                self.settings.saved_jobs = self.cut.saved_jobs().to_vec();
                 if let Err(error) = self.ui.save(&self.settings) {
                     self.status = Some(error);
                 }

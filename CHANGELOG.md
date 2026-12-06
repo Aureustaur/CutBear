@@ -148,6 +148,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the job's speed, and the current status, with the outcome staying there once
   the job stops. The Job section keeps the job details and no longer repeats
   the progress bar or the status line.
+- **Saved layouts survive a restart.** The Saved Layouts section keeps its named
+  layouts (copies, gap, origin, rotation, cut area, weeding, vinyl size, cutter,
+  force, and speed) in the app's settings file, so Save layout followed by Load
+  still works after quitting and reopening CutBear.
 
 ### Changed
 

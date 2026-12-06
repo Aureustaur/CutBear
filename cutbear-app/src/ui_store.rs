@@ -90,7 +90,7 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cutbear_ui::PaletteId;
+    use cutbear_ui::{CutJobPreset, PaletteId};
 
     fn temp_root(label: &str) -> PathBuf {
         let root =
@@ -113,6 +113,18 @@ mod tests {
             saved_vinyl: vec![cutbear_core::SavedVinyl {
                 name: "Shop pin".to_string(),
                 stock: cutbear_core::VinylStock::pin_feed(381.0, 12.7),
+            }],
+            saved_jobs: vec![CutJobPreset {
+                name: "Six across".to_string(),
+                profile_id: "cm-24".to_string(),
+                layout: Default::default(),
+                settings: cutbear_core::CutterSettings::new(300, 300),
+                vinyl_width_mm: 609.6,
+                vinyl_length_mm: 3_000.0,
+                lock_cut_ratio: true,
+                fit_cut_area_to_job: true,
+                production: Default::default(),
+                material_id: String::new(),
             }],
         };
         store.save(&settings).expect("save");
