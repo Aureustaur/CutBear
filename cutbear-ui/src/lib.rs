@@ -25,7 +25,7 @@ use editor_core::{CanvasDoc, ColorRgba8, Layer, LayerId};
 use egui::{Color32, CornerRadius, RichText, Sense, Stroke, vec2};
 use serde::{Deserialize, Serialize};
 
-use crate::theme::{CS6_BORDER, CS6_TEXT, CS6_TEXT_MUTED, CS6_WELL_BG};
+use crate::theme::{THEME_BORDER, THEME_TEXT, THEME_TEXT_MUTED, THEME_WELL_BG};
 
 mod queue;
 pub use queue::{
@@ -225,7 +225,7 @@ impl CutterStatusReading {
         match self {
             Self::Ready => Color32::from_rgb(130, 205, 135),
             Self::Fault(_) => Color32::from_rgb(225, 120, 120),
-            Self::Querying | Self::Cutting | Self::Unknown => CS6_TEXT_MUTED,
+            Self::Querying | Self::Cutting | Self::Unknown => THEME_TEXT_MUTED,
         }
     }
 }
@@ -2300,7 +2300,7 @@ pub fn show_cutbear_panel(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("CutBear").heading().color(CS6_TEXT));
+                ui.label(RichText::new("CutBear").heading().color(THEME_TEXT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if state.host_is_imagebear && ui.small_button("Essentials").clicked() {
                         action = CutBearAction::ShowEssentials;
@@ -2310,7 +2310,7 @@ pub fn show_cutbear_panel(
             ui.label(
                 RichText::new(state.machine_name())
                     .small()
-                    .color(CS6_TEXT_MUTED),
+                    .color(THEME_TEXT_MUTED),
             );
             let profile = state.profile();
             ui.horizontal_wrapped(|ui| {
@@ -2320,7 +2320,7 @@ pub fn show_cutbear_panel(
                             "Cutter status: no supported status query for this machine",
                         )
                         .small()
-                        .color(CS6_TEXT_MUTED),
+                        .color(THEME_TEXT_MUTED),
                     );
                 } else {
                     ui.label(
@@ -2393,14 +2393,14 @@ pub fn show_cutbear_panel(
                         "Click artwork to select it; Shift-click adds and Ctrl-click subtracts. Select area drags a rectangle. Move or Free Transform can position and size the artwork.",
                     )
                     .small()
-                    .color(CS6_TEXT_MUTED),
+                    .color(THEME_TEXT_MUTED),
                 );
                 ui.label(
                     RichText::new(
                         "Turn off Contiguous in the options bar to select every matching piece of artwork in one click.",
                     )
                     .small()
-                    .color(CS6_TEXT_MUTED),
+                    .color(THEME_TEXT_MUTED),
                 );
             } else {
                 ui.label(
@@ -2408,7 +2408,7 @@ pub fn show_cutbear_panel(
                         "Standalone CutBear cuts the visible vector layers. To limit a cut to selected artwork, select it in ImageBear and use File > Open in CutBear.",
                     )
                     .small()
-                    .color(CS6_TEXT_MUTED),
+                    .color(THEME_TEXT_MUTED),
                 );
             }
             if state.host_is_imagebear {
@@ -2417,14 +2417,14 @@ pub fn show_cutbear_panel(
                         "Orange lines on the canvas are the cutter path; when tiling, they show the full artwork and the sheet preview shows the selected cut.",
                     )
                         .small()
-                        .color(CS6_TEXT_MUTED),
+                        .color(THEME_TEXT_MUTED),
                 );
                 ui.label(
                     RichText::new(
                         "Selected artwork is cut across all visible layers by default; clear the selection to cut the whole source.",
                     )
                     .small()
-                    .color(CS6_TEXT_MUTED),
+                    .color(THEME_TEXT_MUTED),
                 );
             } else {
                 ui.label(
@@ -2432,7 +2432,7 @@ pub fn show_cutbear_panel(
                         "The large preview shows the cutter path on the vinyl sheet; tiled jobs preview one sheet at a time.",
                     )
                     .small()
-                    .color(CS6_TEXT_MUTED),
+                    .color(THEME_TEXT_MUTED),
                 );
             }
             match state.source {
@@ -2507,7 +2507,7 @@ pub fn show_cutbear_panel(
 
 fn section(ui: &mut egui::Ui, label: &str) {
     ui.add_space(5.0);
-    ui.label(RichText::new(label).strong().color(CS6_TEXT));
+    ui.label(RichText::new(label).strong().color(THEME_TEXT));
     ui.separator();
 }
 
@@ -2549,7 +2549,7 @@ fn show_source(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> 
                             layer.name
                         ))
                         .small()
-                        .color(CS6_TEXT_MUTED),
+                        .color(THEME_TEXT_MUTED),
                     );
                 } else {
                     let count = cut_layers(doc)
@@ -2566,7 +2566,7 @@ fn show_source(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> 
                             )
                         })
                         .small()
-                        .color(CS6_TEXT_MUTED),
+                        .color(THEME_TEXT_MUTED),
                     );
                 }
             } else {
@@ -2577,7 +2577,7 @@ fn show_source(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> 
                         bounds.w, bounds.h
                     ))
                     .small()
-                    .color(CS6_TEXT_MUTED),
+                    .color(THEME_TEXT_MUTED),
                 );
             }
         }
@@ -2593,7 +2593,7 @@ fn show_source(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> 
                     format!("{count} path layer(s) available")
                 })
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
             );
         }
         CutSourceMode::RasterTrace => {
@@ -2610,7 +2610,7 @@ fn show_source(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> 
                     }
                 })
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
             );
         }
         CutSourceMode::Selection => {
@@ -2620,7 +2620,7 @@ fn show_source(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> 
                 let bounds = doc.selection.bounds();
                 format!("Selection: {} x {} px", bounds.w, bounds.h)
             };
-            ui.label(RichText::new(message).small().color(CS6_TEXT_MUTED));
+            ui.label(RichText::new(message).small().color(THEME_TEXT_MUTED));
         }
     }
     changed
@@ -2643,7 +2643,7 @@ fn show_print_cut(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
                 "Print the artwork, load the sheet, then measure two marks. Add the marks from Design > Print marks in the standalone app.",
             )
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
         );
         return changed;
     }
@@ -2675,7 +2675,7 @@ fn show_print_cut(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
             "The marks are the crosses at the corners of the cut artwork; the two bottom ones set the rotation and scale.",
         )
         .small()
-        .color(CS6_TEXT_MUTED),
+        .color(THEME_TEXT_MUTED),
     );
 
     egui::Grid::new("cutbear_print_cut_marks")
@@ -2707,7 +2707,7 @@ fn show_print_cut(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
             "Jog the blade to each cross and type the cutter's position; a scan in Design > Printed sheet check tests the print but cannot place it on the cutter.",
         )
         .small()
-        .color(CS6_TEXT_MUTED),
+        .color(THEME_TEXT_MUTED),
     );
     if let Some(error) = &state.print_cut_error {
         ui.label(
@@ -2719,7 +2719,7 @@ fn show_print_cut(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         ui.label(
             RichText::new(state.print_cut.describe())
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
     }
     changed
@@ -2763,13 +2763,13 @@ fn show_raster_trace(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearStat
         ui.label(
             RichText::new("Select an area to cut only the artwork inside it.")
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
     } else {
         ui.label(
             RichText::new("No active selection; the whole active layer will be traced.")
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
     }
     ui.label(
@@ -2785,7 +2785,7 @@ fn show_raster_trace(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearStat
             }
         })
         .small()
-        .color(CS6_TEXT_MUTED),
+        .color(THEME_TEXT_MUTED),
     );
     if !doc.active_layer().is_some_and(layer_is_traceable) {
         ui.label(
@@ -2799,7 +2799,7 @@ fn show_raster_trace(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearStat
             "Tracing samples the active layer at document resolution; everything else is ignored.",
         )
         .small()
-        .color(CS6_TEXT_MUTED),
+        .color(THEME_TEXT_MUTED),
     );
     changed
 }
@@ -2809,7 +2809,7 @@ fn show_selection_source(ui: &mut egui::Ui, doc: &CanvasDoc) {
         ui.label(
             RichText::new("Make a selection with a marquee or lasso to cut its boundary.")
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
         return;
     }
@@ -2818,7 +2818,7 @@ fn show_selection_source(ui: &mut egui::Ui, doc: &CanvasDoc) {
     ui.label(
         RichText::new("The cutter follows the selection edge, including holes.")
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
     );
 }
 
@@ -2847,7 +2847,7 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
                     ui.label(
                         RichText::new("Installed profiles")
                             .small()
-                            .color(CS6_TEXT_MUTED),
+                            .color(THEME_TEXT_MUTED),
                     );
                     for (index, machine) in state.machines.iter().enumerate() {
                         if ui
@@ -2896,7 +2896,7 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
             profile.serial.baud_rate
         ))
         .small()
-        .color(CS6_TEXT_MUTED),
+        .color(THEME_TEXT_MUTED),
     );
     if !profile.setup_note.is_empty() {
         ui.label(
@@ -2911,7 +2911,7 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
                 "Changes apply to the next cut; the running job keeps its captured settings.",
             )
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
         );
     }
     if let Some(warning) = &state.machines_warning {
@@ -2930,7 +2930,7 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
                 directory.display()
             ))
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
         );
     }
     if state.is_custom() && show_custom_cutter(ui, state) {
@@ -2978,7 +2978,7 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
             ui.label(
                 RichText::new(device.details())
                     .small()
-                    .color(CS6_TEXT_MUTED),
+                    .color(THEME_TEXT_MUTED),
             );
         }
     }
@@ -3038,7 +3038,7 @@ fn show_setup(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
             format_dimension(10.0, units)
         ))
         .small()
-        .color(CS6_TEXT_MUTED),
+        .color(THEME_TEXT_MUTED),
     );
     show_dialect_tool_note(ui, active.protocol);
     changed
@@ -3068,7 +3068,7 @@ fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
     ui.label(
         RichText::new("Editable limits and command dialect for a machine that is not built in.")
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
     );
 
     {
@@ -3268,7 +3268,7 @@ fn show_custom_cutter(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
             "Serial always uses 8 data bits; parity, stop bits, and flow control are configurable.",
         )
         .small()
-        .color(CS6_TEXT_MUTED),
+        .color(THEME_TEXT_MUTED),
     );
     show_dialect_tool_note(ui, state.custom().protocol);
     if changed {
@@ -3285,7 +3285,7 @@ fn show_layers(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> 
                 "No vector path layers. Import an SVG or choose Active layer trace for raster artwork.",
             )
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
         if doc.active_layer().is_some_and(layer_is_traceable)
             && ui.button("Trace active layer").clicked()
@@ -3311,13 +3311,13 @@ fn show_layers(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> 
         ui.label(
             RichText::new(format!("{selected} selected"))
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
     });
     ui.label(
         RichText::new("Cut order follows bottom-to-top layer order.")
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
     );
     ui.add_space(2.0);
 
@@ -3329,13 +3329,13 @@ fn show_layers(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> 
         .any(|layer| state.layer_role(layer.id) == LayerRole::Score)
     {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Score force").small().color(CS6_TEXT_MUTED));
+            ui.label(RichText::new("Score force").small().color(THEME_TEXT_MUTED));
             ui.add(
                 egui::DragValue::new(&mut state.score_settings.force_gf)
                     .range(1..=500)
                     .suffix(" gf"),
             );
-            ui.label(RichText::new("Speed").small().color(CS6_TEXT_MUTED));
+            ui.label(RichText::new("Speed").small().color(THEME_TEXT_MUTED));
             ui.add(
                 egui::DragValue::new(&mut state.score_settings.speed_mm_s)
                     .range(10..=500)
@@ -3358,7 +3358,7 @@ fn show_layer_row(
         ui.label(
             RichText::new(format!("{order:02}"))
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
         let mut role = state.layer_role(layer.id);
         ui.add_enabled_ui(layer.visible && layer.cuttable, |ui| {
@@ -3379,24 +3379,24 @@ fn show_layer_row(
         });
         draw_swatch(ui, layer.color);
         ui.label(RichText::new(&layer.name).color(if layer.visible {
-            CS6_TEXT
+            THEME_TEXT
         } else {
-            CS6_TEXT_MUTED
+            THEME_TEXT_MUTED
         }));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !layer.cuttable {
-                ui.label(RichText::new("unsupported").small().color(CS6_TEXT_MUTED));
+                ui.label(RichText::new("unsupported").small().color(THEME_TEXT_MUTED));
             } else if !layer.visible {
-                ui.label(RichText::new("hidden").small().color(CS6_TEXT_MUTED));
+                ui.label(RichText::new("hidden").small().color(THEME_TEXT_MUTED));
             } else if layer.is_svg {
-                ui.label(RichText::new("SVG").small().color(CS6_TEXT_MUTED));
+                ui.label(RichText::new("SVG").small().color(THEME_TEXT_MUTED));
             } else if layer.is_text {
-                ui.label(RichText::new("text").small().color(CS6_TEXT_MUTED));
+                ui.label(RichText::new("text").small().color(THEME_TEXT_MUTED));
             } else {
                 ui.label(
                     RichText::new(format!("{} paths", layer.path_count))
                         .small()
-                        .color(CS6_TEXT_MUTED),
+                        .color(THEME_TEXT_MUTED),
                 );
             }
         });
@@ -3407,13 +3407,13 @@ fn show_layer_row(
                 "Imported SVG paths cut directly; text, clips, masks, filters, and images are reported as warnings.",
             )
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
         );
     } else if !layer.cuttable {
         ui.label(
             RichText::new("This layer cannot be cut directly.")
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
     }
 }
@@ -3426,7 +3426,7 @@ fn show_calibration(ui: &mut egui::Ui, state: &mut CutBearState, changed: &mut b
     ui.label(
         RichText::new("Machine calibration")
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
     );
     let units = state.units;
     egui::Grid::new("cutbear_calibration")
@@ -3511,14 +3511,14 @@ fn show_calibration(ui: &mut egui::Ui, state: &mut CutBearState, changed: &mut b
             format_dimension(100.0, units)
         ))
         .small()
-        .color(CS6_TEXT_MUTED),
+        .color(THEME_TEXT_MUTED),
     );
 }
 
 fn draw_swatch(ui: &mut egui::Ui, color: Option<ColorRgba8>) {
     let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(2), CS6_WELL_BG);
+        .rect_filled(rect, CornerRadius::same(2), THEME_WELL_BG);
     if let Some(color) = color {
         ui.painter().rect_filled(
             rect.shrink(2.0),
@@ -3529,7 +3529,7 @@ fn draw_swatch(ui: &mut egui::Ui, color: Option<ColorRgba8>) {
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(2),
-        Stroke::new(1.0, CS6_BORDER),
+        Stroke::new(1.0, THEME_BORDER),
         egui::StrokeKind::Inside,
     );
 }
@@ -3557,7 +3557,7 @@ fn show_colors(
         ui.label(
             RichText::new("Cut paths have no fill or stroke colour.")
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
         return;
     }
@@ -3594,7 +3594,7 @@ fn show_colors(
     ui.label(
         RichText::new("Set copies per colour and preview it before queueing the next job.")
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
     );
     if groups.len() > 1 {
         let port = state.effective_port();
@@ -3637,7 +3637,7 @@ fn show_colors(
             ui.label(
                 RichText::new("Select a port before queueing colour jobs.")
                     .small()
-                    .color(CS6_TEXT_MUTED),
+                    .color(THEME_TEXT_MUTED),
             );
         }
     }
@@ -3740,7 +3740,7 @@ fn show_production(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
         changed = true;
     }
     if let Some(preset) = material(&state.material_id) {
-        ui.label(RichText::new(preset.note).small().color(CS6_TEXT_MUTED));
+        ui.label(RichText::new(preset.note).small().color(THEME_TEXT_MUTED));
     }
 
     let units = state.units;
@@ -3777,7 +3777,7 @@ fn show_production(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
     ui.label(
         RichText::new("Blade offset compensates for the pivot-to-tip distance; overcut releases closed paths cleanly.")
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
     );
 
     changed |= ui
@@ -3871,7 +3871,7 @@ fn show_preflight(ui: &mut egui::Ui, state: &CutBearState) {
         ui.label(
             RichText::new("No prepared job to inspect.")
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
         return;
     };
@@ -3886,7 +3886,7 @@ fn show_preflight(ui: &mut egui::Ui, state: &CutBearState) {
             state.units.format_speed(f32::from(report.speed_mm_s))
         ))
         .small()
-        .color(CS6_TEXT_MUTED),
+        .color(THEME_TEXT_MUTED),
     );
     if report.issues.is_empty() {
         ui.label(
@@ -3900,7 +3900,7 @@ fn show_preflight(ui: &mut egui::Ui, state: &CutBearState) {
         let color = match issue.severity {
             Severity::Error => Color32::from_rgb(225, 120, 120),
             Severity::Warning => Color32::from_rgb(225, 160, 80),
-            Severity::Info => CS6_TEXT_MUTED,
+            Severity::Info => THEME_TEXT_MUTED,
         };
         ui.label(RichText::new(&issue.message).small().color(color));
     }
@@ -3911,7 +3911,7 @@ fn show_preflight(ui: &mut egui::Ui, state: &CutBearState) {
                 report.issues.len() - 8
             ))
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
         );
     }
 }
@@ -3941,7 +3941,7 @@ fn show_saved_jobs(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
                 "Save a layout to reuse it for repeat cuts without re-entering the setup.",
             )
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
         );
         return false;
     }
@@ -3986,7 +3986,7 @@ fn show_saved_jobs(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
     ui.label(
         RichText::new("Saved jobs store the layout, vinyl size, cutter, force, and speed.")
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
     );
     loaded
 }
@@ -4002,7 +4002,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
         ui.label(
             RichText::new("Applies to every measurement, including speeds.")
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
     });
 
@@ -4086,7 +4086,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
                 format_dimension(state.roll.remaining_mm, units)
             ))
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
         );
     }
     ui.label(
@@ -4095,7 +4095,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
             units.format_pair(state.layout.media_width_mm, state.layout.media_height_mm)
         ))
         .small()
-        .color(CS6_TEXT_MUTED),
+        .color(THEME_TEXT_MUTED),
     );
     if state.roll.width_mm > profile.max_media_width_mm + 0.05 {
         ui.label(
@@ -4323,12 +4323,12 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
         ui.label(
             RichText::new("Copies repeat the whole cut job across the sheet.")
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
         ui.label(
             RichText::new("Canvas shows one copy; the vinyl layout shows the repeat.")
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
     }
     if state.preview.is_none()
@@ -4501,12 +4501,12 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
             state.units.format_pair(sheet_width, sheet_height)
         ))
         .small()
-        .color(CS6_TEXT_MUTED),
+        .color(THEME_TEXT_MUTED),
     );
     ui.label(
         RichText::new("Origin is lower-left; length grows up the sheet.")
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
     );
     if let Some(tiling) = tiled {
         ui.label(
@@ -4518,7 +4518,7 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
                 format_dimension(tiling.overlap_mm, state.units)
             ))
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
         );
         if let Some(sheet) = selected_sheet {
             ui.label(
@@ -4530,7 +4530,7 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
                     sheet.row
                 ))
                 .small()
-                .color(CS6_TEXT),
+                .color(THEME_TEXT),
             );
             ui.label(
                 RichText::new(format!(
@@ -4542,18 +4542,18 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
                     format_dimension(sheet.cut_length_mm, state.units)
                 ))
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
             );
         }
         ui.label(
             RichText::new("Registration crosses are inset from the four sheet corners.")
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
         ui.label(
             RichText::new("Canvas shows the full artwork; this preview shows the selected sheet.")
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
     } else if let Some(plan) = &state.preview {
         ui.label(
@@ -4563,7 +4563,7 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
                 plan.path_count
             ))
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
         );
         if plan.width_mm > sheet_width || plan.height_mm > sheet_height {
             ui.label(
@@ -4605,7 +4605,7 @@ fn show_simulation(ui: &mut egui::Ui, state: &mut CutBearState) {
         ui.label(
             RichText::new(format!("{elapsed:.0} / {total_seconds:.0} s"))
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
     });
     let slider = egui::Slider::new(&mut state.simulation_mm, 0.0..=total)
@@ -4631,7 +4631,7 @@ fn show_job(
     if let Some(sheet) = selected_sheet {
         let sheet_count = tiled.map_or(1, |tiling| tiling.sheets.len());
         ui.label(
-            RichText::new(format!("Sheet {} of {}", sheet.index, sheet_count)).color(CS6_TEXT),
+            RichText::new(format!("Sheet {} of {}", sheet.index, sheet_count)).color(THEME_TEXT),
         );
         ui.label(
             RichText::new(format!(
@@ -4641,7 +4641,7 @@ fn show_job(
                 format_dimension(sheet.cut_length_mm, state.units)
             ))
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
         );
         ui.label(
             RichText::new(format!(
@@ -4652,7 +4652,7 @@ fn show_job(
                     .format_speed(f32::from(state.settings.speed_mm_s))
             ))
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
         );
         if let Some(tiling) = tiled {
             ui.label(
@@ -4664,7 +4664,7 @@ fn show_job(
                     format_dimension(tiling.overlap_mm, state.units)
                 ))
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
             );
         }
     } else if let Some(plan) = &state.preview {
@@ -4673,7 +4673,7 @@ fn show_job(
                 "{} layer(s), {} path(s)",
                 plan.layer_count, plan.path_count
             ))
-            .color(CS6_TEXT),
+            .color(THEME_TEXT),
         );
         ui.label(
             RichText::new(format!(
@@ -4683,7 +4683,7 @@ fn show_job(
                 format_dimension(plan.cut_length_mm, state.units)
             ))
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
         );
         ui.label(
             RichText::new(format!(
@@ -4694,7 +4694,7 @@ fn show_job(
                     .format_speed(f32::from(state.settings.speed_mm_s))
             ))
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
         );
     } else if let Some(error) = &state.preview_error {
         ui.label(RichText::new(error).color(Color32::from_rgb(225, 120, 120)));
@@ -4748,7 +4748,7 @@ fn show_job(
                 format_dimension(state.layout.gap_mm, state.units)
             ))
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
         );
     }
 
@@ -4770,7 +4770,7 @@ fn show_job(
     } else if state.status.is_finished() {
         Color32::from_rgb(130, 205, 135)
     } else {
-        CS6_TEXT_MUTED
+        THEME_TEXT_MUTED
     };
     ui.label(
         RichText::new(state.status.label())
@@ -4960,13 +4960,13 @@ fn show_job(
         ui.label(
             RichText::new("Select a port or enter a manual device path to send.")
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
         );
     }
     ui.label(
         RichText::new("Hardware output is unverified until tested on the selected cutter.")
             .small()
-            .color(CS6_TEXT_MUTED),
+            .color(THEME_TEXT_MUTED),
     );
 }
 
@@ -4982,10 +4982,10 @@ fn show_ledger(ui: &mut egui::Ui, state: &CutBearState) {
                 let color = match entry.status {
                     LedgerStatus::Finished => Color32::from_rgb(130, 205, 135),
                     LedgerStatus::Failed => Color32::from_rgb(225, 120, 120),
-                    LedgerStatus::Cancelled => CS6_TEXT_MUTED,
+                    LedgerStatus::Cancelled => THEME_TEXT_MUTED,
                 };
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&entry.label).small().color(CS6_TEXT));
+                    ui.label(RichText::new(&entry.label).small().color(THEME_TEXT));
                     ui.label(RichText::new(entry.status.label()).small().color(color));
                     ui.label(
                         RichText::new(format!(
@@ -4993,7 +4993,7 @@ fn show_ledger(ui: &mut egui::Ui, state: &CutBearState) {
                             entry.completed_paths, entry.total_paths
                         ))
                         .small()
-                        .color(CS6_TEXT_MUTED),
+                        .color(THEME_TEXT_MUTED),
                     );
                 });
                 if let Some(message) = &entry.message {
@@ -5008,7 +5008,7 @@ fn show_ledger(ui: &mut egui::Ui, state: &CutBearState) {
                 ui.label(
                     RichText::new(format!("...and {} more", state.ledger.len() - 8))
                         .small()
-                        .color(CS6_TEXT_MUTED),
+                        .color(THEME_TEXT_MUTED),
                 );
             }
         });
@@ -5032,7 +5032,7 @@ fn batch_status_color(status: BatchSheetStatus) -> Color32 {
         BatchSheetStatus::Sent => Color32::from_rgb(130, 205, 135),
         BatchSheetStatus::Failed => Color32::from_rgb(225, 120, 120),
         BatchSheetStatus::Sending => Color32::from_rgb(225, 160, 80),
-        BatchSheetStatus::Pending | BatchSheetStatus::Cancelled => CS6_TEXT_MUTED,
+        BatchSheetStatus::Pending | BatchSheetStatus::Cancelled => THEME_TEXT_MUTED,
     }
 }
 
@@ -5074,7 +5074,7 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
                     "Cut {sheet_count} jobs one at a time. Load new media or change the tool, then confirm before the next job is sent."
                 ))
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
             );
             ui.horizontal_wrapped(|ui| {
                 let can_start = !state.is_running() && port.is_some();
@@ -5104,7 +5104,7 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
                     "Send every tiled sheet from one list, confirming each sheet after loading media.",
                 )
                 .small()
-                .color(CS6_TEXT_MUTED),
+                .color(THEME_TEXT_MUTED),
             );
             if ui
                 .add_enabled(
@@ -5120,7 +5120,9 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
     };
 
     section(ui, "Batch");
-    ui.label(RichText::new(format!("{} of {} jobs sent", batch.sent, batch.total)).color(CS6_TEXT));
+    ui.label(
+        RichText::new(format!("{} of {} jobs sent", batch.sent, batch.total)).color(THEME_TEXT),
+    );
     if batch.cancelled {
         ui.label(
             RichText::new("Queue cancelled; no further jobs will be sent.")
@@ -5134,7 +5136,7 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
         .spacing([8.0, 2.0])
         .show(ui, |ui| {
             for (position, (label, status)) in batch.rows.iter().enumerate() {
-                ui.label(RichText::new(label).small().color(CS6_TEXT));
+                ui.label(RichText::new(label).small().color(THEME_TEXT));
                 ui.label(
                     RichText::new(status.label())
                         .small()
@@ -5226,7 +5228,7 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
             "Each sheet waits for confirmation. The queue keeps the sheets, machine, port, and cut settings captured when it started; start a new batch to pick up changes.",
         )
         .small()
-        .color(CS6_TEXT_MUTED),
+        .color(THEME_TEXT_MUTED),
     );
 }
 

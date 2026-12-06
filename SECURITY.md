@@ -15,7 +15,7 @@ vulnerability.
 
 ## Scope
 
-CutBear is local-first. It has no account system, telemetry, update service, or
+CutBear is completely local. It has no account system, telemetry, update service, or
 cloud API. The highest-risk surfaces are:
 
 - RPSD, PSD, SVG, PDF, DXF, and image parsers.

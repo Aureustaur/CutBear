@@ -44,7 +44,7 @@ Architecture: amd64
 Maintainer: Aureus K'Tharr <space-bear-taur@proton.me>
 Depends: libc6, libxkbcommon0, libwayland-client0, libx11-6, libxcursor1, libxrandr2, libxi6, libgl1
 Description: $package desktop application
- A local-first, pure-Rust desktop application.
+ A completely local, pure-Rust desktop application.
 CONTROL
 
 # Normalize every archive member so repeated builds from the same commit

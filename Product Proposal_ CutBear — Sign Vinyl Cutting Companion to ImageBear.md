@@ -1,20 +1,20 @@
-# **Product Proposal: CutBear — Local-First Sign Vinyl Cutting Companion to ImageBear**
+# **Product Proposal: CutBear — Completely Local Sign Vinyl Cutting Companion to ImageBear**
 
 # **1\. Executive Summary**
 
 Modern sign shops and independent fabricators are stuck with a fragmented software landscape: either clunky, legacy Windows-only production suites locked behind expensive subscriptions and hardware dongles, or general-purpose vector drawing apps that lack real plotter intelligence.
 
-**CutBear** is the dedicated, local-first sign vinyl cutting companion to **ImageBear**. Building on the cutter workspace already pioneered inside ImageBear, CutBear graduates vinyl production into a standalone, pure-Rust desktop and CLI suite—sharing ImageBear's deterministic, zero-AI, zero-cloud philosophy, Apache-2.0 open-source license, and native egui/eframe architecture. It unifies non-destructive vector preparation, intelligent nesting and weeding automation, and direct hardware plotter control into a single fast application with seamless .rpsd, .psd, and .svg handoff from ImageBear.
+**CutBear** is the dedicated, completely local sign vinyl cutting companion to **ImageBear**. Building on the cutter workspace already pioneered inside ImageBear, CutBear graduates vinyl production into a standalone, pure-Rust desktop and CLI suite—sharing ImageBear's deterministic, zero-AI, zero-cloud philosophy, Apache-2.0 open-source license, and native egui/eframe architecture. It unifies non-destructive vector preparation, intelligent nesting and weeding automation, and direct hardware plotter control into a single fast application with seamless .rpsd, .psd, and .svg handoff from ImageBear.
 
 # **2\. Shared Philosophy & Rust Architecture (ImageBear Ecosystem)**
 
-CutBear mirrors ImageBear's engineering discipline so both tools feel like one cohesive, local-first production suite:
+CutBear mirrors ImageBear's engineering discipline so both tools feel like one cohesive, completely local production suite:
 
-* **Local, Deterministic, Zero Bloat:** No generative AI, no cloud APIs, no user accounts, no DRM dongles, and no telemetry. Every trace, nest, offset calculation, and plotter job runs deterministically on local hardware.
+* **Completely Local, Deterministic, Zero Bloat:** No AI, no cloud APIs, no user accounts, no DRM dongles, and no telemetry. Every trace, nest, offset calculation, and plotter job runs deterministically on local hardware.
 * **Permissive Open-Source Licensing:** Released under the **Apache License 2.0**, built strictly on pure-Rust, permissively licensed crates and verified with an offline test suite and make gate (Clippy warnings denied).
 * **Separated Workspace Crate Architecture:** Following ImageBear's clean decoupling of core logic from UI:
   * crates/cutbear-core — Pure-Rust vector geometry, Boolean operations, raster-to-vector tracing, true-shape nesting, blade-physics compensation, and plotter protocol encoders. Zero egui, eframe, or rfd dependencies.
-  * crates/cutbear-app — Native eframe/egui desktop shell with multi-document tabs, familiar CS6-inspired docks/history/layers, crash-recovery snapshots, background saves, and fixed tool keys matching ImageBear (P Pen, T Type, A Path Selection, U Vector Shape, H/Space Hand, Z Zoom, Ctrl+T Free Transform).
+  * crates/cutbear-app — Native eframe/egui desktop shell with multi-document tabs, familiar desktop-style docks/history/layers, crash-recovery snapshots, background saves, and fixed tool keys matching ImageBear (P Pen, T Type, A Path Selection, U Vector Shape, H/Space Hand, Z Zoom, Ctrl+T Free Transform).
   * crates/cutbear-cli — Headless command-line tool sharing cutbear-core for scripted batch tracing, nesting, HPGL/GPGL compilation, file inspection, and automated watch-folder pipelines.
 * **Seamless ImageBear Integration:**
   * Opens ImageBear's native lossless .rpsd and .psd layered documents directly—importing vector paths, editable text layers, saved alpha selections, and raster artwork without requiring a flattened export step.
