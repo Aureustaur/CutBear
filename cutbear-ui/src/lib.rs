@@ -2676,21 +2676,58 @@ fn show_about(ui: &mut egui::Ui, state: &CutBearState) {
 }
 
 /// The facts listed under About, in display order.
-fn about_facts(host_is_imagebear: bool) -> [(&'static str, &'static str); 5] {
-    [
-        ("Version", env!("CARGO_PKG_VERSION")),
-        ("License", "Apache-2.0"),
+fn about_facts(host_is_imagebear: bool) -> Vec<(&'static str, String)> {
+    let built = env!("CUTBEAR_BUILD_EPOCH")
+        .parse()
+        .map(utc_timestamp)
+        .unwrap_or_else(|_| "unknown".to_string());
+    vec![
+        ("Version", env!("CARGO_PKG_VERSION").to_string()),
+        ("Commit", env!("CUTBEAR_GIT_COMMIT").to_string()),
+        ("Built", built),
+        ("License", "Apache-2.0".to_string()),
         (
             "Runs in",
             if host_is_imagebear {
                 "ImageBear panel"
             } else {
                 "Standalone app"
-            },
+            }
+            .to_string(),
         ),
-        ("Cutter language", "HPGL"),
-        ("Imports", "RPSD, PSD, SVG, PDF, DXF, EPS, images"),
+        ("Cutter language", "HPGL".to_string()),
+        (
+            "Imports",
+            "RPSD, PSD, SVG, PDF, DXF, EPS, images".to_string(),
+        ),
     ]
+}
+
+/// `YYYY-MM-DD HH:MM UTC` for a Unix timestamp, so the About section can date
+/// the build without a date crate.
+fn utc_timestamp(seconds: u64) -> String {
+    let (year, month, day) = civil_from_days((seconds / 86_400) as i64);
+    let of_day = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        of_day / 3_600,
+        (of_day % 3_600) / 60
+    )
+}
+
+/// Turns days since 1970-01-01 into a calendar date (Howard Hinnant's
+/// civil-from-days algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = i64::from(yoe) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 fn section(ui: &mut egui::Ui, label: &str) {
@@ -5625,22 +5662,43 @@ mod tests {
     }
 
     #[test]
-    fn about_lists_the_running_version_and_host() {
-        let standalone = about_facts(false);
-        assert_eq!(standalone[0], ("Version", env!("CARGO_PKG_VERSION")));
-        assert!(
-            standalone
+    fn about_lists_the_running_version_commit_and_host() {
+        let facts = about_facts(false);
+        let fact = |label: &str| {
+            facts
                 .iter()
-                .any(|(label, value)| *label == "Runs in" && *value == "Standalone app"),
-            "{standalone:?}"
+                .find(|(name, _)| *name == label)
+                .map(|(_, value)| value.as_str())
+                .unwrap_or_default()
+        };
+        assert_eq!(fact("Version"), env!("CARGO_PKG_VERSION"));
+        assert_eq!(fact("Commit"), env!("CUTBEAR_GIT_COMMIT"));
+        assert!(!fact("Commit").is_empty(), "{facts:?}");
+        assert_eq!(fact("License"), "Apache-2.0");
+        assert_eq!(fact("Runs in"), "Standalone app");
+        assert!(
+            fact("Built").starts_with("20") && fact("Built").ends_with(" UTC"),
+            "the build is dated: {:?}",
+            fact("Built")
         );
         assert!(
             about_facts(true)
                 .iter()
-                .any(|(label, value)| *label == "Runs in" && *value == "ImageBear panel"),
+                .any(|(label, value)| *label == "Runs in" && value == "ImageBear panel"),
             "the panel says which host it runs in"
         );
-        assert_eq!(standalone[1], ("License", "Apache-2.0"));
+    }
+
+    #[test]
+    fn build_timestamps_read_as_utc_dates() {
+        assert_eq!(utc_timestamp(0), "1970-01-01 00:00 UTC");
+        assert_eq!(utc_timestamp(1_767_225_600), "2026-01-01 00:00 UTC");
+        assert_eq!(
+            utc_timestamp(1_709_164_800),
+            "2024-02-29 00:00 UTC",
+            "a leap day round-trips"
+        );
+        assert_eq!(utc_timestamp(1_704_067_200 + 3_723), "2024-01-01 01:02 UTC");
     }
 
     #[test]

@@ -1,0 +1,71 @@
+//! Stamps the About section with the commit and time this build was made.
+
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    println!(
+        "cargo:rustc-env=CUTBEAR_GIT_COMMIT={}",
+        git_commit(env!("CARGO_MANIFEST_DIR"))
+    );
+    println!("cargo:rustc-env=CUTBEAR_BUILD_EPOCH={}", build_epoch());
+}
+
+/// The commit being built, marked `-dirty` when tracked files have local
+/// edits, or `unknown` for a source archive with no `.git`.
+fn git_commit(dir: &str) -> String {
+    if let Some(commit) = std::env::var_os("CUTBEAR_GIT_COMMIT") {
+        return commit.to_string_lossy().into_owned();
+    }
+    let Some(commit) = git(&["rev-parse", "--short", "HEAD"], dir) else {
+        return "unknown".to_string();
+    };
+    // A new commit must rebuild so the About section keeps up.
+    if let Some(git_dir) = git(&["rev-parse", "--absolute-git-dir"], dir) {
+        let git_dir = git_dir.trim();
+        watch(&format!("{git_dir}/HEAD"));
+        if let Some(reference) = git(&["symbolic-ref", "-q", "HEAD"], dir) {
+            watch(&format!("{git_dir}/{}", reference.trim()));
+        }
+    }
+    let dirty = git(&["status", "--porcelain", "--untracked-files=no"], dir)
+        .is_some_and(|status| !status.trim().is_empty());
+    let commit = commit.trim();
+    if dirty {
+        format!("{commit}-dirty")
+    } else {
+        commit.to_string()
+    }
+}
+
+fn watch(path: &str) {
+    println!("cargo:rerun-if-changed={path}");
+}
+
+fn git(args: &[&str], dir: &str) -> Option<String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Seconds since the Unix epoch; `SOURCE_DATE_EPOCH` keeps packaged builds
+/// reproducible.
+fn build_epoch() -> u64 {
+    std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0)
+        })
+}
