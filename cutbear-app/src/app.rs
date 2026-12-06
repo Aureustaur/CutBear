@@ -7,9 +7,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use cutbear_core::{
-    CaptureFlow, CutJob, CutterCondition, CutterProfile, CutterSettings, Point, Polyline,
-    SessionCapture, VinylStock, check_import_file, encode_protocol, load_dxf, load_eps,
-    load_machine_profiles, load_pdf, machines_directory, polyline_length,
+    CaptureFlow, CutJob, CutterCondition, CutterProfile, CutterSettings, MAX_SAVED_VINYL, Point,
+    Polyline, SavedVinyl, SessionCapture, VinylStock, check_import_file, encode_protocol, load_dxf,
+    load_eps, load_machine_profiles, load_pdf, machines_directory, polyline_length,
 };
 use cutbear_plotter::{
     CutLayout, JobHandle, RasterTraceMode, RasterTraceSettings, SerialTransport,
@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 /// The app's look: which palette is active and how large the interface is.
 /// Saved to the user's config directory, so the next launch opens the same way.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct UiSettings {
     #[serde(default)]
     pub(crate) palette: PaletteId,
@@ -50,6 +50,9 @@ pub(crate) struct UiSettings {
     /// The loaded vinyl stock, once one has been chosen in the cutter panel.
     #[serde(default)]
     pub(crate) vinyl: Option<VinylStock>,
+    /// Vinyl sizes saved from the cutter panel, kept in its picker.
+    #[serde(default)]
+    pub(crate) saved_vinyl: Vec<SavedVinyl>,
 }
 
 fn default_scale() -> f32 {
@@ -63,6 +66,7 @@ impl Default for UiSettings {
             scale: default_scale(),
             units: CutUnits::default(),
             vinyl: None,
+            saved_vinyl: Vec::new(),
         }
     }
 }
@@ -307,6 +311,12 @@ impl CutBearApp {
         if let Some(vinyl) = settings.vinyl {
             cut.set_vinyl(vinyl);
         }
+        cut.saved_vinyl = settings
+            .saved_vinyl
+            .iter()
+            .filter_map(|saved| SavedVinyl::sanitized(&saved.name, saved.stock))
+            .take(MAX_SAVED_VINYL)
+            .collect();
         if let Some(directory) = machines_directory() {
             let (machines, warnings) = load_machine_profiles(&directory);
             let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
@@ -2042,10 +2052,13 @@ impl eframe::App for CutBearApp {
                     });
             }
             self.handle_action(action);
-            if self.cut.units != self.settings.units || self.settings.vinyl != Some(self.cut.vinyl)
+            if self.cut.units != self.settings.units
+                || self.settings.vinyl != Some(self.cut.vinyl)
+                || self.settings.saved_vinyl != self.cut.saved_vinyl
             {
                 self.settings.units = self.cut.units;
                 self.settings.vinyl = Some(self.cut.vinyl);
+                self.settings.saved_vinyl = self.cut.saved_vinyl.clone();
                 if let Err(error) = self.ui.save(&self.settings) {
                     self.status = Some(error);
                 }

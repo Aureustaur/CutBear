@@ -64,8 +64,8 @@ pub use machine_file::{
 };
 pub use materials::{MATERIAL_PRESETS, MaterialPreset, material};
 pub use media::{
-    MAX_ROLL_LENGTH_MM, MAX_VINYL_STOCK_WIDTH_MM, RollError, RollStock, RollUse, VINYL_PRESETS,
-    VinylPreset, VinylStock,
+    MAX_ROLL_LENGTH_MM, MAX_SAVED_VINYL, MAX_SAVED_VINYL_NAME, MAX_VINYL_STOCK_WIDTH_MM, RollError,
+    RollStock, RollUse, SavedVinyl, VINYL_PRESETS, VinylPreset, VinylStock,
 };
 pub use model::{CutJob, Point, Polyline};
 pub use nesting::{

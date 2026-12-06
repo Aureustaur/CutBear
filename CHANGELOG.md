@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with its full width, feed type, and the pin margin reserved on each side. The
   usable width feeds the roll and cut area, and the stock is saved with the app
   settings.
+- **Saved vinyl sizes**: "Save size…" beside the vinyl picker names the current
+  width, feed, and pin margin, and the size then appears under **Saved sizes** in
+  the same dropdown, where it can be picked again or removed. Up to 12 sizes are
+  kept in the app settings, so they survive a restart.
 - **New Project** can fill the canvas from the vinyl cut area ("Match vinyl cut
   area"), so a project is laid out on the sheet the cutter will use.
 - The Send sections name the colour they describe — **Summary · Colour 1 of 2 ·

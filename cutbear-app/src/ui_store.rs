@@ -110,6 +110,10 @@ mod tests {
             scale: 1.25,
             units: cutbear_ui::CutUnits::Inches,
             vinyl: Some(cutbear_core::VinylStock::pin_feed(381.0, 12.7)),
+            saved_vinyl: vec![cutbear_core::SavedVinyl {
+                name: "Shop pin".to_string(),
+                stock: cutbear_core::VinylStock::pin_feed(381.0, 12.7),
+            }],
         };
         store.save(&settings).expect("save");
         assert_eq!(store.load(), settings);

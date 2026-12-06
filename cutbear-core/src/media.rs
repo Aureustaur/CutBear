@@ -92,6 +92,36 @@ pub struct VinylPreset {
 }
 
 /// Vinyl stocks offered by the cutter panel, widest first.
+/// Longest name a saved vinyl size may carry.
+pub const MAX_SAVED_VINYL_NAME: usize = 32;
+
+/// The most saved vinyl sizes kept in the picker.
+pub const MAX_SAVED_VINYL: usize = 12;
+
+/// A vinyl size the user named and kept, shown beside the built-in presets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedVinyl {
+    /// The name shown in the picker.
+    pub name: String,
+    /// The stock it selects.
+    pub stock: VinylStock,
+}
+
+impl SavedVinyl {
+    /// Trims the name to its limit and clamps the stock, rejecting an empty
+    /// name so the picker never gets a blank row.
+    pub fn sanitized(name: &str, stock: VinylStock) -> Option<Self> {
+        let name: String = name.trim().chars().take(MAX_SAVED_VINYL_NAME).collect();
+        if name.is_empty() {
+            return None;
+        }
+        Some(Self {
+            name,
+            stock: stock.clamped(),
+        })
+    }
+}
+
 pub const VINYL_PRESETS: &[VinylPreset] = &[
     VinylPreset {
         id: "pin-15",
@@ -327,6 +357,19 @@ mod tests {
             .expect("the pin-feed preset");
         assert!(preset.stock.pin_feed);
         assert!((preset.stock.usable_width_mm() - 355.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_saved_size_trims_its_name_and_clamps_its_stock() {
+        let saved = SavedVinyl::sanitized("  Shop pin  ", VinylStock::pin_feed(100.0, 80.0))
+            .expect("a named stock");
+
+        assert_eq!(saved.name, "Shop pin");
+        assert!(saved.stock.edge_margin_mm <= 49.5);
+        assert!(SavedVinyl::sanitized("   ", VinylStock::plain(300.0)).is_none());
+        let long = SavedVinyl::sanitized(&"x".repeat(80), VinylStock::plain(300.0))
+            .expect("a long name is cut to its limit");
+        assert_eq!(long.name.chars().count(), MAX_SAVED_VINYL_NAME);
     }
 
     #[test]
