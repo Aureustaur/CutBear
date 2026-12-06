@@ -298,7 +298,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mirrored and offset from its own cut lines, and the counters in letters were
   filled solid. The fills now follow the same flip, scale, origin, mirror, and
   copy placement as the job, skip counter contours, and stay off while tiling,
-  nesting copies, or print-and-cut alignment moves the geometry.
+  nesting copies, or print-and-cut alignment moves the geometry. The fills are
+  also triangulated now: egui fills a path with a triangle fan that only covers
+  a convex outline, so concave letters and the heart's notch came out darker
+  where the fan's triangles doubled up.
 
 - The About facts on the welcome screen sat against the left edge of the
   window instead of under the centred title, which pushed the labels and

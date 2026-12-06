@@ -2142,16 +2142,16 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
     for fill in preview_fills(doc, cut) {
         let color = Color32::from_rgba_unmultiplied(fill.color.r, fill.color.g, fill.color.b, 150);
         for polygon in &fill.polygons {
-            if polygon.len() < 3 {
-                continue;
+            let points: Vec<[f32; 2]> = polygon
+                .iter()
+                .map(|[x, y]| {
+                    let point = project(*x, *y);
+                    [point.x, point.y]
+                })
+                .collect();
+            if let Some(mesh) = fill_mesh(&points, color) {
+                painter.add(egui::Shape::mesh(mesh));
             }
-            let points: Vec<egui::Pos2> = polygon.iter().map(|[x, y]| project(*x, *y)).collect();
-            painter.add(egui::Shape::Path(egui::epaint::PathShape {
-                points,
-                closed: true,
-                fill: color,
-                stroke: Stroke::NONE.into(),
-            }));
         }
     }
 
@@ -2484,6 +2484,109 @@ fn polygon_area(points: &[[f32; 2]]) -> f32 {
         area += last[0] * first[1] - first[0] * last[1];
     }
     area * 0.5
+}
+
+/// A filled mesh for one polygon. egui fills a path with a triangle fan, which
+/// only covers a convex outline; a concave glyph would overlap itself and show
+/// darker wedges where the triangles double up, so the fill is triangulated
+/// here instead.
+fn fill_mesh(points: &[[f32; 2]], color: Color32) -> Option<egui::Mesh> {
+    let ring = simple_ring(points);
+    if ring.len() < 3 || polygon_area(&ring).abs() <= 1.0e-6 {
+        return None;
+    }
+    let triangles = ear_clip(&ring);
+    if triangles.is_empty() {
+        return None;
+    }
+    let mut mesh = egui::Mesh::default();
+    for [x, y] in ring {
+        mesh.colored_vertex(pos2(x, y), color);
+    }
+    for [a, b, c] in triangles {
+        mesh.add_triangle(a, b, c);
+    }
+    Some(mesh)
+}
+
+/// A closed polygon without repeated points, wound counter-clockwise so the
+/// corners can be tested with one sign.
+fn simple_ring(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut ring: Vec<[f32; 2]> = Vec::with_capacity(points.len());
+    for point in points {
+        if ring.last() != Some(point) {
+            ring.push(*point);
+        }
+    }
+    if ring.len() >= 2 && ring.first() == ring.last() {
+        ring.pop();
+    }
+    if ring.len() >= 3 && polygon_area(&ring) < 0.0 {
+        ring.reverse();
+    }
+    ring
+}
+
+/// Splits a simple polygon into triangles by clipping ears. The triangles never
+/// overlap, so a translucent fill has the same density everywhere.
+fn ear_clip(ring: &[[f32; 2]]) -> Vec<[u32; 3]> {
+    if ring.len() < 3 {
+        return Vec::new();
+    }
+    let mut order: Vec<u32> = (0..ring.len() as u32).collect();
+    let mut triangles = Vec::with_capacity(ring.len().saturating_sub(2));
+    // A degenerate ring with no ear left ends the loop instead of spinning.
+    let mut attempts = 0usize;
+    while order.len() > 3 && attempts <= ring.len() * ring.len() {
+        attempts += 1;
+        let mut clipped = false;
+        for index in 0..order.len() {
+            let previous = order[(index + order.len() - 1) % order.len()];
+            let current = order[index];
+            let next = order[(index + 1) % order.len()];
+            let (a, b, c) = (
+                ring[previous as usize],
+                ring[current as usize],
+                ring[next as usize],
+            );
+            if corner_cross(a, b, c) <= 0.0 {
+                continue;
+            }
+            let blocks = order.iter().any(|&other| {
+                other != previous
+                    && other != current
+                    && other != next
+                    && inside_triangle(ring[other as usize], a, b, c)
+            });
+            if blocks {
+                continue;
+            }
+            triangles.push([previous, current, next]);
+            order.remove(index);
+            clipped = true;
+            break;
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if order.len() == 3 {
+        triangles.push([order[0], order[1], order[2]]);
+    }
+    triangles
+}
+
+/// Twice the signed area of the triangle `a`, `b`, `c`; positive for a
+/// left turn on a counter-clockwise ring.
+fn corner_cross(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// Whether `point` is strictly inside the counter-clockwise triangle.
+fn inside_triangle(point: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
+    corner_cross(a, b, point) > 0.0
+        && corner_cross(b, c, point) > 0.0
+        && corner_cross(c, a, point) > 0.0
 }
 
 /// The artwork fills for the canvas, or nothing when the job is placed per
@@ -3344,6 +3447,42 @@ mod tests {
                 && close(max_y, placed[3]),
             "fill {min_x} {min_y} {max_x} {max_y} vs blades {placed:?}"
         );
+    }
+
+    #[test]
+    fn a_concave_fill_is_triangulated_without_overlap() {
+        // A U: the notch makes the outline concave, which a triangle fan would
+        // cover twice in places.
+        let u = [
+            [0.0, 0.0],
+            [100.0, 0.0],
+            [100.0, 100.0],
+            [70.0, 100.0],
+            [70.0, 30.0],
+            [30.0, 30.0],
+            [30.0, 100.0],
+            [0.0, 100.0],
+        ];
+        let ring = simple_ring(&u);
+        let triangles = ear_clip(&ring);
+
+        assert_eq!(triangles.len(), ring.len() - 2);
+        let covered: f32 = triangles
+            .iter()
+            .map(|[a, b, c]| {
+                polygon_area(&[ring[*a as usize], ring[*b as usize], ring[*c as usize]]).abs()
+            })
+            .sum();
+        // 100 by 100 less the 40 by 70 notch.
+        assert!(close(covered, 7200.0), "covered {covered}");
+        assert!(close(polygon_area(&ring).abs(), 7200.0));
+    }
+
+    #[test]
+    fn a_degenerate_fill_draws_nothing() {
+        assert!(fill_mesh(&[[0.0, 0.0], [10.0, 10.0]], Color32::WHITE).is_none());
+        assert!(fill_mesh(&[[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]], Color32::WHITE).is_none());
+        assert!(fill_mesh(&[[5.0, 5.0], [5.0, 5.0], [5.0, 5.0]], Color32::WHITE).is_none());
     }
 
     #[test]
