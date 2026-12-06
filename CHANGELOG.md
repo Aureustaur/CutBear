@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Send panel now works on **one colour at a time**: with several colours it
+  focuses the first ticked one, each colour row has a **Simulate** button, and
+  the layout, cut simulation, preflight and summary describe that colour's job
+  only. The main button reads **Cut colour 1 of N** and starts the colour queue.
 - Colour **checkboxes** in the Send panel and under Set up choose which colours
   the colour queue sends; the footer button then names how many of them it will
   cut. When a colour job finishes, a **Next colour** dialog asks for the vinyl

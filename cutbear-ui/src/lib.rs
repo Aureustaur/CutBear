@@ -2501,6 +2501,38 @@ impl CutBearState {
         }
     }
 
+    /// Focuses the Send stage on one colour when the artwork holds several,
+    /// so the summary, layout, simulation and preflight describe the job the
+    /// colour queue will send next instead of every colour at once.
+    fn ensure_colour_preview(&mut self, doc: &CanvasDoc) {
+        if self.tiling.is_some() || self.batch.is_some() || self.preview.is_none() {
+            return;
+        }
+        let groups = color_groups(doc, &self.layer_roles);
+        if groups.len() < 2 {
+            return;
+        }
+        if self
+            .color_preview
+            .is_some_and(|current| self.color_selected(current))
+        {
+            return;
+        }
+        let first = groups.iter().find_map(|group| {
+            let color = group.color.map(|color| (color.r, color.g, color.b));
+            self.color_selected(color).then_some(color)
+        });
+        match first {
+            Some(color) => {
+                let _ = self.preview_color(doc, color);
+            }
+            None if self.color_preview.is_some() => {
+                self.refresh_preview(doc);
+            }
+            None => {}
+        }
+    }
+
     fn ensure_preview(&mut self, doc: &CanvasDoc) {
         if self.preview_dirty
             || self.preview.is_none() && self.tiling.is_none() && self.preview_error.is_none()
@@ -2840,13 +2872,8 @@ fn show_panel_footer(
     let running = state.is_running();
     let send_path = state.send_path(doc);
     let send_label = state.send_label(doc);
-    let color_count = color_groups(doc, &state.layer_roles).len();
     let selected_colors = state.selected_color_count(doc);
-    let colour_button = if selected_colors < color_count {
-        format!("Cut {selected_colors} of {color_count} colours")
-    } else {
-        format!("Cut all {color_count} colours")
-    };
+    let colour_queue = selected_colors > 1 && state.tiling.is_none() && state.batch.is_none();
     let can_queue_tools = state.has_score_geometry(doc)
         && state.has_through_geometry(doc)
         && state.tiling.is_none()
@@ -2915,19 +2942,32 @@ fn show_panel_footer(
                     }
                 }
                 PanelStage::Send | PanelStage::Cut => {
+                    let colour_label = format!("Cut colour 1 of {selected_colors}");
+                    let primary = if colour_queue {
+                        colour_label
+                    } else {
+                        send_label.clone()
+                    };
                     if ui
-                        .add_enabled(can_send, egui::Button::new(send_label))
-                        .on_hover_text(format!(
-                            "Start this job ({})",
-                            CutBearShortcut::Send.label()
-                        ))
+                        .add_enabled(can_send, egui::Button::new(primary))
+                        .on_hover_text(if colour_queue {
+                            "Send the ticked colours one at a time from the same origin, asking before each swap".to_string()
+                        } else {
+                            format!("Start this job ({})", CutBearShortcut::Send.label())
+                        })
                         .clicked()
-                        && let Some(request) = send_request(state, doc, port.clone(), send_path)
                     {
-                        *action = request;
-                        // A started job is the Cut stage's business; coming back
-                        // afterwards should land on Set up.
-                        state.close_review();
+                        let request = if colour_queue {
+                            start_colour_batch(doc, state)
+                        } else {
+                            send_request(state, doc, port.clone(), send_path)
+                        };
+                        if let Some(request) = request {
+                            *action = request;
+                            // A started job is the Cut stage's business; coming
+                            // back afterwards should land on Set up.
+                            state.close_review();
+                        }
                     }
                     if ui
                         .button("Back")
@@ -2937,21 +2977,6 @@ fn show_panel_footer(
                         state.close_review();
                     }
                 }
-            }
-            if selected_colors > 0
-                && color_count > 1
-                && ui
-                    .add_enabled(
-                        !running && state.batch.is_none() && state.tiling.is_none() && has_port,
-                        egui::Button::new(&colour_button),
-                    )
-                    .on_hover_text(
-                        "Send one job per colour in colour order, waiting after each so you can swap vinyl",
-                    )
-                    .clicked()
-                && let Some(request) = start_colour_batch(doc, state)
-            {
-                *action = request;
             }
             ui.menu_button("More…", |ui| {
                 if ui
@@ -3261,6 +3286,7 @@ fn show_send_stage(
     action: &mut CutBearAction,
 ) {
     state.ensure_preview(doc);
+    state.ensure_colour_preview(doc);
     state.ensure_preflight();
 
     section(ui, "Summary");
@@ -4612,6 +4638,20 @@ fn show_color_split(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState
                 .small()
                 .color(text(ui)),
             );
+            if groups.len() > 1 {
+                let active = state.color_preview == Some(color);
+                let label = if active { "Simulating" } else { "Simulate" };
+                if ui
+                    .add_enabled(!active, egui::Button::new(label).small())
+                    .on_hover_text(
+                        "Show this colour's job alone in the layout, cut simulation and preflight",
+                    )
+                    .clicked()
+                    && let Err(error) = state.preview_color(doc, color)
+                {
+                    state.preview_error = Some(error.to_string());
+                }
+            }
         });
     }
     if groups.len() == 1 {
@@ -4629,7 +4669,7 @@ fn show_color_split(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState
     } else {
         ui.label(
             RichText::new(
-                "Tick the colours to cut and send them in this order, one job each from the same origin. Copies are set under Set up.",
+                "The queue cuts the ticked colours in this order, one job each from the same origin; Simulate shows a single colour's job. Copies are set under Set up.",
             )
             .small()
             .color(muted(ui)),
@@ -7325,6 +7365,63 @@ mod tests {
         assert_eq!(
             color_job_label(None, 1, 1, 1, 1),
             "Colour 1 of 1 · uncoloured · 1 layer(s)"
+        );
+    }
+
+    #[test]
+    fn the_send_stage_previews_one_colour_job_at_a_time() {
+        let mut doc = CanvasDoc::new_blank("Colour focus", 60, 20, None);
+        doc.add_vector_layer(
+            "Black",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        doc.add_vector_layer(
+            "White",
+            VectorContent::Path {
+                path: VectorPath::rectangle(20.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::WHITE),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let black = Some((0, 0, 0));
+        let white = Some((255, 255, 255));
+
+        let mut state = CutBearState::default();
+        state.layout.media_width_mm = 500.0;
+        state.layout.media_height_mm = 500.0;
+        state.layout.origin_x_mm = 0.0;
+        state.layout.origin_y_mm = 0.0;
+        state.refresh_preview(&doc);
+        assert!(state.color_preview.is_none());
+
+        state.ensure_colour_preview(&doc);
+        assert_eq!(state.color_preview, Some(black));
+        assert_eq!(
+            state.selected_job().expect("a colour job").polylines.len(),
+            1
+        );
+        assert_eq!(state.preflight.as_ref().expect("a preflight").path_count, 1);
+
+        state.set_color_selected(black, false);
+        state.ensure_colour_preview(&doc);
+        assert_eq!(state.color_preview, Some(white));
+
+        state.set_color_selected(white, false);
+        state.ensure_colour_preview(&doc);
+        assert!(state.color_preview.is_none());
+        assert_eq!(
+            state
+                .selected_job()
+                .expect("the combined job")
+                .polylines
+                .len(),
+            2
         );
     }
 
