@@ -169,9 +169,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   be cropped around it with **Trim to Artwork**: the button measures the cut
   geometry exactly as a cut flattens it — imported SVG, text glyph outlines,
   layer transforms, stroke expansion — and crops the canvas to whole pixels
-  around that rectangle, moving every layer with it. Blade offset and overcut
-  stay inside the new sheet, undo restores the previous canvas, and a project
-  with no artwork says so instead of cropping to nothing.
+  around that rectangle, moving every layer with it. It follows the cutter
+  panel's layer roles, so a layer set to Ignore keeps its margins and scored
+  layers count as artwork. Blade offset and overcut stay inside the new sheet,
+  undo restores the previous canvas, and a project with no artwork to cut says
+  so instead of cropping to nothing.
 
 ### Changed
 

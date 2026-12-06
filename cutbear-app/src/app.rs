@@ -1232,17 +1232,22 @@ impl CutBearApp {
         Ok(())
     }
 
-    /// Crops the canvas around the artwork that will be cut, so a project with
-    /// wide margins becomes a sheet that matches its artwork. The cut geometry
-    /// is unchanged; only the canvas and every layer's offset move.
+    /// Crops the canvas around the artwork the job will cut or score, so a
+    /// project with wide margins becomes a sheet that matches its job. Layers
+    /// marked Ignore in the cutter panel keep their margins, exactly as they stay
+    /// out of the cut. The cut geometry is unchanged; only the canvas and every
+    /// layer's offset move.
     fn trim_canvas_to_artwork(&mut self) {
         let Some(doc) = self.doc.as_mut() else {
             self.status = Some("Open or create a project before trimming".to_string());
             return;
         };
+        // The panel's roles decide what the job contains, so they decide what
+        // the sheet is trimmed around: an ignored layer keeps its margins, a
+        // scored one is part of the artwork.
         let selected: Vec<LayerId> = cut_layers(doc)
             .into_iter()
-            .filter(|layer| layer.visible && layer.cuttable)
+            .filter(|layer| layer.visible && layer.cuttable && self.cut.layer_role(layer.id).cuts())
             .map(|layer| layer.id)
             .collect();
         let Some(rect) = cut_artwork_bounds(doc, &selected) else {
@@ -1381,7 +1386,8 @@ impl CutBearApp {
             if ui
                 .add_enabled(self.doc.is_some(), egui::Button::new("Trim to Artwork"))
                 .on_hover_text(
-                    "Crop the canvas around the artwork, so the sheet matches what is cut",
+                    "Crop the canvas around the layers the panel cuts or scores, so the sheet \
+                     matches the job",
                 )
                 .clicked()
             {
@@ -2876,6 +2882,52 @@ mod tests {
         assert_eq!((doc.width, doc.height), (51, 51));
         let status = app.status.as_deref().expect("a status");
         assert!(status.contains("no artwork"), "{status}");
+    }
+
+    use cutbear_plotter::LayerRole;
+
+    /// A 40 by 25 px square path at `x`, `y`, the unit the trim tests measure.
+    fn test_square(x: f32, y: f32) -> VectorContent {
+        VectorContent::Path {
+            path: VectorPath::rectangle(x, y, 40.0, 25.0, 0.0),
+            fill: VectorFill::Solid(ColorRgba8::from_rgba(20, 40, 60, 255)),
+            stroke: None,
+        }
+    }
+
+    #[test]
+    fn trimming_leaves_out_layers_marked_ignore() {
+        let mut app = app_for_new_project("Roles", 4.0, 4.0, CutUnits::Inches);
+        app.create_new_project();
+        let doc = app.doc.as_mut().expect("new project");
+        let kept = doc.add_vector_layer("Cut", test_square(20.0, 30.0), Affine2D::IDENTITY);
+        let ignored = doc.add_vector_layer("Ignored", test_square(70.0, 10.0), Affine2D::IDENTITY);
+        app.cut.set_layer_role(ignored, LayerRole::Ignore);
+
+        app.trim_canvas_to_artwork();
+
+        // The ignored layer kept its margins instead of widening the sheet.
+        let doc = app.doc.as_ref().expect("trimmed project");
+        assert_eq!((doc.width, doc.height), (40, 25));
+        let bounds = cut_artwork_bounds(doc, &[kept]).expect("the kept square");
+        assert_eq!((bounds.x, bounds.y, bounds.w, bounds.h), (0, 0, 40, 25));
+    }
+
+    #[test]
+    fn trimming_counts_layers_marked_score() {
+        let mut app = app_for_new_project("Score", 4.0, 4.0, CutUnits::Inches);
+        app.create_new_project();
+        let doc = app.doc.as_mut().expect("new project");
+        let scored = doc.add_vector_layer("Fold", test_square(55.0, 10.0), Affine2D::IDENTITY);
+        doc.add_vector_layer("Cut", test_square(20.0, 30.0), Affine2D::IDENTITY);
+        app.cut.set_layer_role(scored, LayerRole::Score);
+
+        app.trim_canvas_to_artwork();
+
+        let doc = app.doc.as_ref().expect("trimmed project");
+        assert_eq!((doc.width, doc.height), (75, 45));
+        let status = app.status.as_deref().expect("a status");
+        assert!(status.contains("Trimmed the canvas"), "{status}");
     }
 
     /// A parked batch, optionally stamped with the slot that confirmed it.

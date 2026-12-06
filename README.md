@@ -159,8 +159,10 @@ ImageBear first, then open the `.rpsd` or `.psd` file here.
 Imported artwork often lands on a canvas with wide empty margins. **Trim to
 Artwork** in the top bar crops the canvas around the geometry that will be cut,
 moving every layer with it, so the sheet matches the artwork; the blade offset
-and overcut stay inside the new edge. It is one undo step, and a project with
-nothing to cut reports that instead of cropping to nothing.
+and overcut stay inside the new edge. It measures what the cutter panel will
+send: layers set to Ignore keep their margins, scored fold lines count. It is one
+undo step, and a project with nothing to cut reports that instead of cropping to
+nothing.
 
 Changed projects are autosaved as lossless recovery snapshots after a short
 delay, and the project name shows `*` while changes are pending. If CutBear

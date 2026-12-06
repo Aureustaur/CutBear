@@ -1940,11 +1940,14 @@ impl CutBearState {
         }
     }
 
-    fn layer_role(&self, id: LayerId) -> LayerRole {
+    /// The role the cutter panel shows for a layer; layers without an entry
+    /// are cut through.
+    pub fn layer_role(&self, id: LayerId) -> LayerRole {
         self.layer_roles.get(&id).copied().unwrap_or_default()
     }
 
-    fn set_layer_role(&mut self, id: LayerId, role: LayerRole) {
+    /// Sets the role the cutter panel shows for a layer.
+    pub fn set_layer_role(&mut self, id: LayerId, role: LayerRole) {
         if role == LayerRole::Through {
             self.layer_roles.remove(&id);
         } else {
