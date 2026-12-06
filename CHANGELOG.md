@@ -145,6 +145,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   filled path is still cut at its fill, because the fill defines the piece
   even when it also carries a stroke. A stroke that cannot be expanded falls
   back to its centre line and reports that it did.
+- Keyboard-first operation and a real job pause. The CutBear panel sends with
+  `Ctrl+Enter`, pauses or resumes with `Ctrl+P`, cancels with `Ctrl+.`, and
+  recomputes the preview with `Ctrl+R`; the app opens with `Ctrl+O`, saves with
+  `Ctrl+S`, and saves to a new file with `Ctrl+Shift+S`, and each button names
+  its chord on hover. A paused job stops between paths without dropping the
+  connection, says which path it stopped after, keeps the bytes the cutter
+  already buffered cutting, and still stops on cancel. The standalone app also
+  gains Save and Save As for the open project, which releases that instance's
+  recovery snapshot.
 
 ### Changed
 

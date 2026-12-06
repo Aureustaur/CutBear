@@ -161,6 +161,10 @@ pub enum CutBearAction {
         /// Paths the worker already flushed before the checkpoint.
         completed_paths: usize,
     },
+    /// Hold the job between paths until resumed.
+    Pause,
+    /// Let a paused job continue.
+    ContinueJob,
     /// Stop after the path currently being written.
     Cancel,
     /// Cancel every remaining sheet in the active batch.
@@ -176,6 +180,76 @@ pub enum CutBearAction {
     /// Save a handoff copy of the current project and open it in the standalone
     /// CutBear application.
     OpenInCutBear,
+}
+
+/// A CutBear panel command reachable from the keyboard.
+///
+/// The panel is a side panel, so its chords use the platform's command key
+/// (`Ctrl` elsewhere, `Cmd` on macOS) and never take a bare key from a text
+/// field or a dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutBearShortcut {
+    /// Start the job the Send button would start.
+    Send,
+    /// Pause or resume the running job.
+    Pause,
+    /// Cancel the running job or its batch.
+    Cancel,
+    /// Recompute the cut preview.
+    RefreshPreview,
+}
+
+impl CutBearShortcut {
+    /// Every shortcut the panel accepts, in display order.
+    pub const ALL: [Self; 4] = [Self::Send, Self::Pause, Self::Cancel, Self::RefreshPreview];
+
+    /// The key this command listens for, with the command modifier.
+    pub const fn key(self) -> egui::Key {
+        match self {
+            Self::Send => egui::Key::Enter,
+            Self::Pause => egui::Key::P,
+            Self::Cancel => egui::Key::Period,
+            Self::RefreshPreview => egui::Key::R,
+        }
+    }
+
+    /// The chord shown in hover text.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Send => "Ctrl+Enter",
+            Self::Pause => "Ctrl+P",
+            Self::Cancel => "Ctrl+.",
+            Self::RefreshPreview => "Ctrl+R",
+        }
+    }
+}
+
+/// The command a key press asks for, or `None` for a key the panel leaves alone.
+///
+/// Only an unmodified command chord counts, so typing `p` in a name field or
+/// pressing `Enter` in a dialog never starts or stops a cut.
+pub fn shortcut_for(key: egui::Key, modifiers: egui::Modifiers) -> Option<CutBearShortcut> {
+    if !modifiers.command || modifiers.alt || modifiers.shift {
+        return None;
+    }
+    CutBearShortcut::ALL
+        .into_iter()
+        .find(|shortcut| shortcut.key() == key)
+}
+
+/// Consumes the first panel chord pressed this frame.
+fn take_shortcut(ui: &egui::Ui) -> Option<CutBearShortcut> {
+    ui.input(|input| {
+        input.events.iter().find_map(|event| match event {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => shortcut_for(*key, *modifiers),
+            _ => None,
+        })
+    })
 }
 
 /// What the panel is currently doing.
@@ -1208,6 +1282,28 @@ impl CutBearState {
         }
     }
 
+    /// Holds the running job between paths. The cutter keeps cutting what it
+    /// has already buffered, so this stops new paths rather than the machine.
+    pub fn pause(&mut self) {
+        if let Some(job) = &self.job {
+            job.pause();
+            self.status = CutStatus::Working("Pausing after the current path".to_string());
+        }
+    }
+
+    /// Lets a paused job continue.
+    pub fn resume(&mut self) {
+        if let Some(job) = &self.job {
+            job.resume();
+            self.status = CutStatus::Working("Resuming cut job".to_string());
+        }
+    }
+
+    /// Whether the operator has paused the running job.
+    pub fn is_paused(&self) -> bool {
+        self.job.as_ref().is_some_and(JobHandle::is_paused)
+    }
+
     /// Requests cancellation without dropping the worker before its last path.
     pub fn cancel(&mut self) {
         if let Some(job) = &self.job {
@@ -1558,6 +1654,8 @@ impl CutBearState {
             terminal |= event_terminal;
             let progress = match &event {
                 JobEvent::Progress(progress)
+                | JobEvent::Paused(progress)
+                | JobEvent::Resumed(progress)
                 | JobEvent::Finished(progress)
                 | JobEvent::Cancelled(progress)
                 | JobEvent::Failed { progress, .. } => progress,
@@ -1568,6 +1666,20 @@ impl CutBearState {
                     self.progress = Some(progress);
                     self.status = CutStatus::Working(format!(
                         "Cutting path {} of {}",
+                        progress.completed_paths, progress.total_paths
+                    ));
+                }
+                JobEvent::Paused(progress) => {
+                    self.progress = Some(progress);
+                    self.status = CutStatus::Working(format!(
+                        "Paused after {} of {} paths",
+                        progress.completed_paths, progress.total_paths
+                    ));
+                }
+                JobEvent::Resumed(progress) => {
+                    self.progress = Some(progress);
+                    self.status = CutStatus::Working(format!(
+                        "Resuming after path {} of {}",
                         progress.completed_paths, progress.total_paths
                     ));
                 }
@@ -4620,6 +4732,62 @@ fn show_simulation(ui: &mut egui::Ui, state: &mut CutBearState) {
     );
 }
 
+/// Builds the request the Send button makes, so the button and the keyboard
+/// shortcut cannot drift apart.
+fn send_request(
+    state: &mut CutBearState,
+    doc: &CanvasDoc,
+    port: Option<PathBuf>,
+    send_path: SendPath,
+) -> Option<CutBearAction> {
+    let port = port?;
+    state.refresh_preview(doc);
+    if state.tiling.is_some() {
+        return state
+            .selected_job()
+            .cloned()
+            .map(|job| CutBearAction::Send {
+                port,
+                profile: state.profile(),
+                job,
+            });
+    }
+    if send_path == SendPath::ToolQueue {
+        return match state.start_flow_batch(doc) {
+            Ok(Some(job)) => Some(CutBearAction::Resume {
+                port,
+                profile: state.profile(),
+                job,
+                completed_paths: 0,
+            }),
+            Ok(None) => None,
+            Err(error) => {
+                state.preview_error = Some(error.to_string());
+                None
+            }
+        };
+    }
+    let layout = state.layout;
+    match state.build_flow_for_layout(doc, layout) {
+        Ok(flow) => {
+            let jobs = flow.jobs();
+            if jobs.is_empty() {
+                None
+            } else {
+                Some(CutBearAction::SendFlow {
+                    port,
+                    profile: state.profile(),
+                    jobs,
+                })
+            }
+        }
+        Err(error) => {
+            state.preview_error = Some(error.to_string());
+            None
+        }
+    }
+}
+
 fn show_job(
     ui: &mut egui::Ui,
     doc: &CanvasDoc,
@@ -4846,48 +5014,11 @@ fn show_job(
         }
         if ui
             .add_enabled(can_send, egui::Button::new(send_label))
+            .on_hover_text(format!("Start this job ({})", CutBearShortcut::Send.label()))
             .clicked()
+            && let Some(request) = send_request(state, doc, port.clone(), send_path)
         {
-            state.refresh_preview(doc);
-            if let Some(port) = port {
-                if state.tiling.is_some() {
-                    if let Some(job) = state.selected_job().cloned() {
-                        *action = CutBearAction::Send {
-                            port,
-                            profile: state.profile(),
-                            job,
-                        };
-                    }
-                } else if send_path == SendPath::ToolQueue {
-                    match state.start_flow_batch(doc) {
-                        Ok(Some(job)) => {
-                            *action = CutBearAction::Resume {
-                                port,
-                                profile: state.profile(),
-                                job,
-                                completed_paths: 0,
-                            };
-                        }
-                        Ok(None) => {}
-                        Err(error) => state.preview_error = Some(error.to_string()),
-                    }
-                } else {
-                    let layout = state.layout;
-                    match state.build_flow_for_layout(doc, layout) {
-                        Ok(flow) => {
-                            let jobs = flow.jobs();
-                            if !jobs.is_empty() {
-                                *action = CutBearAction::SendFlow {
-                                    port,
-                                    profile: state.profile(),
-                                    jobs,
-                                };
-                            }
-                        }
-                        Err(error) => state.preview_error = Some(error.to_string()),
-                    }
-                }
-            }
+            *action = request;
         }
         if ui
             .add_enabled(can_capture, egui::Button::new("Save Capture..."))
@@ -4943,6 +5074,10 @@ fn show_job(
         }
         if ui
             .add_enabled(state.is_running(), egui::Button::new("Cancel"))
+            .on_hover_text(format!(
+                "Stop after the current path ({})",
+                CutBearShortcut::Cancel.label()
+            ))
             .clicked()
         {
             *action = if state.is_batch_sheet_running() {
@@ -4951,9 +5086,61 @@ fn show_job(
                 CutBearAction::Cancel
             };
         }
-        if ui.small_button("Refresh preview").clicked() {
+        let pause_label = if state.is_paused() { "Resume" } else { "Pause" };
+        if ui
+            .add_enabled(state.is_running(), egui::Button::new(pause_label))
+            .on_hover_text(format!(
+                "Hold the job between paths ({}); the cutter finishes what it has buffered",
+                CutBearShortcut::Pause.label()
+            ))
+            .clicked()
+        {
+            *action = if state.is_paused() {
+                CutBearAction::ContinueJob
+            } else {
+                CutBearAction::Pause
+            };
+        }
+        if ui
+            .small_button("Refresh preview")
+            .on_hover_text(format!(
+                "Recompute the cut preview ({})",
+                CutBearShortcut::RefreshPreview.label()
+            ))
+            .clicked()
+        {
             state.preview_dirty = true;
             state.ensure_preview(doc);
+        }
+        if let Some(shortcut) = take_shortcut(ui) {
+            match shortcut {
+                CutBearShortcut::Send if can_send => {
+                    if let Some(request) =
+                        send_request(state, doc, port.clone(), state.send_path(doc))
+                    {
+                        *action = request;
+                    }
+                }
+                CutBearShortcut::Pause if state.is_running() => {
+                    *action = if state.is_paused() {
+                        CutBearAction::ContinueJob
+                    } else {
+                        CutBearAction::Pause
+                    };
+                }
+                CutBearShortcut::Cancel if state.is_running() => {
+                    *action = if state.is_batch_sheet_running() {
+                        CutBearAction::CancelBatch
+                    } else {
+                        CutBearAction::Cancel
+                    };
+                }
+                CutBearShortcut::RefreshPreview => {
+                    state.preview_dirty = true;
+                    state.ensure_preview(doc);
+                }
+                _ => {}
+            }
         }
     });
     if state.effective_port().is_none() {
@@ -6664,5 +6851,66 @@ mod unit_display_tests {
         );
         assert!(parse_dimension("1 in", CutUnits::Inches).is_some_and(|value| close(value, 25.4)));
         assert!(parse_dimension("2", CutUnits::Millimeters).is_some_and(|value| close(value, 2.0)));
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::{CutBearShortcut, CutBearState, shortcut_for};
+    use egui::{Key, Modifiers};
+
+    #[test]
+    fn command_chords_map_to_the_panel_commands() {
+        assert_eq!(
+            shortcut_for(Key::Enter, Modifiers::COMMAND),
+            Some(CutBearShortcut::Send)
+        );
+        assert_eq!(
+            shortcut_for(Key::P, Modifiers::COMMAND),
+            Some(CutBearShortcut::Pause)
+        );
+        assert_eq!(
+            shortcut_for(Key::Period, Modifiers::COMMAND),
+            Some(CutBearShortcut::Cancel)
+        );
+        assert_eq!(
+            shortcut_for(Key::R, Modifiers::COMMAND),
+            Some(CutBearShortcut::RefreshPreview)
+        );
+    }
+
+    #[test]
+    fn bare_and_shifted_keys_are_left_to_the_text_fields() {
+        assert_eq!(shortcut_for(Key::Enter, Modifiers::NONE), None);
+        assert_eq!(shortcut_for(Key::P, Modifiers::NONE), None);
+        assert_eq!(shortcut_for(Key::P, Modifiers::SHIFT), None);
+        assert_eq!(
+            shortcut_for(Key::Enter, Modifiers::COMMAND | Modifiers::SHIFT),
+            None
+        );
+        assert_eq!(
+            shortcut_for(Key::R, Modifiers::COMMAND | Modifiers::ALT),
+            None
+        );
+        assert_eq!(shortcut_for(Key::A, Modifiers::COMMAND), None);
+    }
+
+    #[test]
+    fn every_command_has_its_own_key_and_chord() {
+        for (index, shortcut) in CutBearShortcut::ALL.into_iter().enumerate() {
+            for other in &CutBearShortcut::ALL[index + 1..] {
+                assert_ne!(shortcut.key(), other.key());
+                assert_ne!(shortcut.label(), other.label());
+            }
+        }
+    }
+
+    #[test]
+    fn pausing_without_a_job_does_nothing() {
+        let mut state = CutBearState::default();
+        state.pause();
+        assert!(!state.is_paused());
+        state.resume();
+        assert!(!state.is_paused());
     }
 }

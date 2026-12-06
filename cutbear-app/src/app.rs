@@ -25,7 +25,7 @@ use crate::spool_watch::SpoolWatcher;
 use editor_core::{
     Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, LayerId, LayerKind, StrokeCap, StrokeJoin,
     VectorContent, VectorFill, VectorPath, VectorStroke, VectorSubpath, load_image_file,
-    load_rpsd_file, place_image_layer_from_file,
+    load_rpsd_file, place_image_layer_from_file, save_rpsd_file,
 };
 use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, pos2, vec2};
 
@@ -129,6 +129,66 @@ enum ConnectEvent {
         message: String,
         query: bool,
     },
+}
+
+/// What the top bar asked for this frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct HeaderRequest {
+    open: bool,
+    new: bool,
+    save: bool,
+    save_as: bool,
+    add_artwork: bool,
+    reload: bool,
+    export: bool,
+}
+
+/// A project command reachable from the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjectShortcut {
+    Open,
+    Save,
+    SaveAs,
+}
+
+impl ProjectShortcut {
+    /// The chord shown in hover text.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Ctrl+O",
+            Self::Save => "Ctrl+S",
+            Self::SaveAs => "Ctrl+Shift+S",
+        }
+    }
+}
+
+/// The project command a key press asks for, or `None` for a key the app leaves
+/// alone. Only a command chord counts, so typing in a field never saves.
+fn project_shortcut_for(key: egui::Key, modifiers: egui::Modifiers) -> Option<ProjectShortcut> {
+    if !modifiers.command || modifiers.alt {
+        return None;
+    }
+    match (key, modifiers.shift) {
+        (egui::Key::O, false) => Some(ProjectShortcut::Open),
+        (egui::Key::S, false) => Some(ProjectShortcut::Save),
+        (egui::Key::S, true) => Some(ProjectShortcut::SaveAs),
+        _ => None,
+    }
+}
+
+/// The first project chord pressed this frame.
+fn project_shortcut(ctx: &egui::Context) -> Option<ProjectShortcut> {
+    ctx.input(|input| {
+        input.events.iter().find_map(|event| match event {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => project_shortcut_for(*key, *modifiers),
+            _ => None,
+        })
+    })
 }
 
 impl CutBearApp {
@@ -1102,6 +1162,44 @@ impl CutBearApp {
         }
     }
 
+    /// Saves the open project, asking for a path when there is none yet or the
+    /// operator asked for another location.
+    fn save_project(&mut self, choose_path: bool) {
+        let Some(doc) = self.doc.as_ref() else {
+            self.status = Some("Nothing is open to save".to_string());
+            return;
+        };
+        let path = match self.doc_path.clone() {
+            Some(path) if !choose_path => path,
+            _ => {
+                let chosen = rfd::FileDialog::new()
+                    .add_filter("CutBear project", &["rpsd"])
+                    .set_file_name(format!("{}.rpsd", doc.name))
+                    .save_file();
+                let Some(path) = chosen else {
+                    return;
+                };
+                path
+            }
+        };
+        if let Err(error) = self.save_project_to(&path) {
+            self.status = Some(format!("Save failed: {error}"));
+        }
+    }
+
+    /// Writes the open project to `path` and marks it saved, so the recovery
+    /// slot for this instance is released rather than restored later.
+    fn save_project_to(&mut self, path: &Path) -> Result<(), String> {
+        let Some(doc) = self.doc.as_mut() else {
+            return Err("nothing is open to save".to_string());
+        };
+        save_rpsd_file(doc, path)?;
+        self.autosave.begin_saved(doc);
+        self.doc_path = Some(path.to_path_buf());
+        self.status = Some(format!("Saved {}", path.display()));
+        Ok(())
+    }
+
     fn handle_action(&mut self, action: CutBearAction) {
         match action {
             CutBearAction::None | CutBearAction::OpenInCutBear => {}
@@ -1131,6 +1229,8 @@ impl CutBearApp {
                 jobs,
                 score,
             } => self.save_capture(profile, jobs, score),
+            CutBearAction::Pause => self.cut.pause(),
+            CutBearAction::ContinueJob => self.cut.resume(),
             CutBearAction::Cancel => self.cut.cancel(),
             CutBearAction::CancelBatch => self.cut.cancel_batch(),
             CutBearAction::SelectArea
@@ -1145,9 +1245,11 @@ impl CutBearApp {
         }
     }
 
-    fn show_header(&mut self, ui: &mut egui::Ui) -> (bool, bool, bool, bool, bool) {
+    fn show_header(&mut self, ui: &mut egui::Ui) -> HeaderRequest {
         let mut open_requested = false;
         let mut new_requested = false;
+        let mut save_requested = false;
+        let mut save_as_requested = false;
         let mut add_artwork_requested = false;
         let mut reload_requested = false;
         let mut export_requested = false;
@@ -1162,8 +1264,34 @@ impl CutBearApp {
             if ui.button("New Project...").clicked() {
                 new_requested = true;
             }
-            if ui.button("Open Project...").clicked() {
+            if ui
+                .button("Open Project...")
+                .on_hover_text(format!("Open a project ({})", ProjectShortcut::Open.label()))
+                .clicked()
+            {
                 open_requested = true;
+            }
+            if self.doc.is_some() {
+                if ui
+                    .button("Save Project")
+                    .on_hover_text(format!(
+                        "Write the open project ({})",
+                        ProjectShortcut::Save.label()
+                    ))
+                    .clicked()
+                {
+                    save_requested = true;
+                }
+                if ui
+                    .button("Save As...")
+                    .on_hover_text(format!(
+                        "Write the open project to a new file ({})",
+                        ProjectShortcut::SaveAs.label()
+                    ))
+                    .clicked()
+                {
+                    save_as_requested = true;
+                }
             }
             if let Some(directory) = self.spool.directory() {
                 ui.label(RichText::new("Spool").small().color(TEXT_MUTED))
@@ -1212,13 +1340,15 @@ impl CutBearApp {
                 }
             });
         });
-        (
-            open_requested,
-            new_requested,
-            add_artwork_requested,
-            reload_requested,
-            export_requested,
-        )
+        HeaderRequest {
+            open: open_requested,
+            new: new_requested,
+            save: save_requested,
+            save_as: save_as_requested,
+            add_artwork: add_artwork_requested,
+            reload: reload_requested,
+            export: export_requested,
+        }
     }
 
     fn show_welcome(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
@@ -1342,6 +1472,8 @@ impl eframe::App for CutBearApp {
 
         let mut open_requested = false;
         let mut new_requested = false;
+        let mut save_requested = false;
+        let mut save_as_requested = false;
         let mut add_artwork_requested = false;
         let mut reload_requested = false;
         let mut export_requested = false;
@@ -1353,12 +1485,14 @@ impl eframe::App for CutBearApp {
                     .inner_margin(egui::Margin::symmetric(10, 6)),
             )
             .show(ui, |ui| {
-                let (open, new, add_artwork, reload, export) = self.show_header(ui);
-                open_requested |= open;
-                new_requested |= new;
-                add_artwork_requested |= add_artwork;
-                reload_requested |= reload;
-                export_requested |= export;
+                let header = self.show_header(ui);
+                open_requested |= header.open;
+                new_requested |= header.new;
+                save_requested |= header.save;
+                save_as_requested |= header.save_as;
+                add_artwork_requested |= header.add_artwork;
+                reload_requested |= header.reload;
+                export_requested |= header.export;
             });
         if new_requested {
             self.new_project.open = true;
@@ -1366,6 +1500,11 @@ impl eframe::App for CutBearApp {
         }
         if open_requested {
             self.open_project_dialog();
+        }
+        if save_as_requested {
+            self.save_project(true);
+        } else if save_requested {
+            self.save_project(false);
         }
         if add_artwork_requested {
             self.add_artwork_dialog();
@@ -1375,6 +1514,15 @@ impl eframe::App for CutBearApp {
         }
         if export_requested {
             self.export_selected_job();
+        }
+
+        let shortcuts_allowed = !self.new_project.open && !self.raster_import.open;
+        if shortcuts_allowed && let Some(shortcut) = project_shortcut(&ctx) {
+            match shortcut {
+                ProjectShortcut::Open => self.open_project_dialog(),
+                ProjectShortcut::Save => self.save_project(false),
+                ProjectShortcut::SaveAs => self.save_project(true),
+            }
         }
 
         if self.doc.is_some() {
@@ -2037,6 +2185,58 @@ mod tests {
             (actual - expected).abs() < 1.0e-3,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn project_chords_open_save_and_save_as() {
+        assert_eq!(
+            project_shortcut_for(egui::Key::O, egui::Modifiers::COMMAND),
+            Some(ProjectShortcut::Open)
+        );
+        assert_eq!(
+            project_shortcut_for(egui::Key::S, egui::Modifiers::COMMAND),
+            Some(ProjectShortcut::Save)
+        );
+        assert_eq!(
+            project_shortcut_for(
+                egui::Key::S,
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+            ),
+            Some(ProjectShortcut::SaveAs)
+        );
+        assert_eq!(
+            project_shortcut_for(egui::Key::S, egui::Modifiers::NONE),
+            None
+        );
+        assert_eq!(
+            project_shortcut_for(egui::Key::O, egui::Modifiers::ALT),
+            None
+        );
+    }
+
+    #[test]
+    fn saving_writes_the_project_and_marks_it_saved() {
+        let dir = std::env::temp_dir().join(format!("cutbear-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create save test directory");
+
+        let mut app = app_for_new_project("Saved", 2.0, 2.0, CutUnits::Inches);
+        app.create_new_project();
+        app.doc.as_mut().expect("new project").name = "Saved edit".to_string();
+
+        let path = dir.join("saved.rpsd");
+        app.save_project_to(&path).expect("save the project");
+
+        assert!(path.is_file(), "the project file is written");
+        assert_eq!(app.doc_path.as_deref(), Some(path.as_path()));
+        assert!(
+            !app.autosave
+                .is_dirty(app.doc.as_ref().expect("saved project")),
+            "a saved project has no pending changes"
+        );
+        let reloaded = load_rpsd_file(&path).expect("reload the saved project");
+        assert_eq!(reloaded.name, "Saved edit");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

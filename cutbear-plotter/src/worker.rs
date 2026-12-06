@@ -53,6 +53,11 @@ impl JobProgress {
 pub enum JobEvent {
     /// A path was written and flushed.
     Progress(JobProgress),
+    /// The operator paused the job, so no further path is written until it is
+    /// resumed. Bytes already handed to the transport still cut.
+    Paused(JobProgress),
+    /// The job continues after a pause.
+    Resumed(JobProgress),
     /// Every path was written and flushed.
     Finished(JobProgress),
     /// The worker stopped before the next path because cancellation was requested.
@@ -70,9 +75,12 @@ pub enum JobEvent {
 impl JobEvent {
     /// Whether this event ends the job.
     pub fn is_terminal(&self) -> bool {
-        !matches!(self, Self::Progress(_))
+        !matches!(self, Self::Progress(_) | Self::Paused(_) | Self::Resumed(_))
     }
 }
+
+/// How long a paused worker waits before rechecking its flags.
+const PAUSE_POLL: Duration = Duration::from_millis(5);
 
 /// Why a job could not be started.
 #[derive(Debug)]
@@ -105,10 +113,11 @@ impl Error for JobStartError {
     }
 }
 
-/// A running cut job, its progress channel, and its cancellation flag.
+/// A running cut job, its progress channel, and its control flags.
 pub struct JobHandle {
     rx: Receiver<JobEvent>,
     cancel: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -116,8 +125,27 @@ impl JobHandle {
     /// Requests cancellation. The worker checks this before each path. A path
     /// that is already being written or flushed is allowed to finish, then the
     /// worker lifts the blade before reporting [`JobEvent::Cancelled`].
+    /// Cancelling a paused job ends it instead of waiting for a resume.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Holds the job between paths until [`JobHandle::resume`]. The worker
+    /// reports [`JobEvent::Paused`] once it has stopped, so the panel can say
+    /// after which path it stopped. Bytes already written still cut, because a
+    /// cutter's buffer is not drained by pausing the sender.
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    /// Lets a paused job continue.
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether a pause has been requested and not yet cleared.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
     }
 
     /// Non-blocking progress poll for an immediate-mode UI.
@@ -187,7 +215,9 @@ where
         .map_err(JobStartError::Protocol)?;
     let pen_up = pen_up_command(profile.protocol);
     let cancel = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
+    let worker_paused = Arc::clone(&paused);
     let (tx, rx) = mpsc::channel();
     let thread = thread::Builder::new()
         .name("imagebear-cut".to_string())
@@ -197,6 +227,7 @@ where
                 transport,
                 pen_up,
                 worker_cancel,
+                worker_paused,
                 tx,
                 completed_paths,
             )
@@ -206,6 +237,7 @@ where
     Ok(JobHandle {
         rx,
         cancel,
+        paused,
         thread: Some(thread),
     })
 }
@@ -238,16 +270,19 @@ where
     }
     let pen_up = pen_up_command(profile.protocol);
     let cancel = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
+    let worker_paused = Arc::clone(&paused);
     let (tx, rx) = mpsc::channel();
     let thread = thread::Builder::new()
         .name("imagebear-cut-flow".to_string())
-        .spawn(move || run_flow(streams, transport, pen_up, worker_cancel, tx))
+        .spawn(move || run_flow(streams, transport, pen_up, worker_cancel, worker_paused, tx))
         .map_err(JobStartError::Spawn)?;
 
     Ok(JobHandle {
         rx,
         cancel,
+        paused,
         thread: Some(thread),
     })
 }
@@ -257,6 +292,7 @@ fn run_flow<T: Transport>(
     mut transport: T,
     pen_up: Option<&'static [u8]>,
     cancel: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     tx: Sender<JobEvent>,
 ) {
     let total_bytes: usize = streams.iter().flatten().map(String::len).sum();
@@ -279,6 +315,11 @@ fn run_flow<T: Transport>(
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
+        if !wait_while_paused(&paused, &cancel, &tx, progress) {
+            park(&mut transport, pen_up);
+            let _ = tx.send(JobEvent::Cancelled(progress));
+            return;
+        }
         if let Err(error) = transport.write_all(header.as_bytes()) {
             park(&mut transport, pen_up);
             send_failure(&tx, error, progress);
@@ -288,6 +329,11 @@ fn run_flow<T: Transport>(
 
         for chunk in chunks {
             if cancel.load(Ordering::SeqCst) {
+                park(&mut transport, pen_up);
+                let _ = tx.send(JobEvent::Cancelled(progress));
+                return;
+            }
+            if !wait_while_paused(&paused, &cancel, &tx, progress) {
                 park(&mut transport, pen_up);
                 let _ = tx.send(JobEvent::Cancelled(progress));
                 return;
@@ -318,6 +364,7 @@ fn run_job<T: Transport>(
     mut transport: T,
     pen_up: Option<&'static [u8]>,
     cancel: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     tx: Sender<JobEvent>,
     completed_paths: usize,
 ) {
@@ -352,6 +399,11 @@ fn run_job<T: Transport>(
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
+        if !wait_while_paused(&paused, &cancel, &tx, progress) {
+            park(&mut transport, pen_up);
+            let _ = tx.send(JobEvent::Cancelled(progress));
+            return;
+        }
         if let Err(error) = transport.write_all(chunk.as_bytes()) {
             park(&mut transport, pen_up);
             send_failure(&tx, error, progress);
@@ -370,6 +422,31 @@ fn run_job<T: Transport>(
     }
 
     let _ = tx.send(JobEvent::Finished(progress));
+}
+
+/// Holds the worker between paths while the job is paused.
+///
+/// Reports [`JobEvent::Paused`] once on entering the pause and
+/// [`JobEvent::Resumed`] when the job continues. Returns `false` when a
+/// cancellation arrived first, so a paused job can still be stopped.
+fn wait_while_paused(
+    paused: &AtomicBool,
+    cancel: &AtomicBool,
+    tx: &Sender<JobEvent>,
+    progress: JobProgress,
+) -> bool {
+    if !paused.load(Ordering::SeqCst) {
+        return true;
+    }
+    let _ = tx.send(JobEvent::Paused(progress));
+    while paused.load(Ordering::SeqCst) {
+        if cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        thread::sleep(PAUSE_POLL);
+    }
+    let _ = tx.send(JobEvent::Resumed(progress));
+    true
 }
 
 /// Best-effort pen-up after a stop or transport failure. The park failure is
@@ -676,6 +753,114 @@ mod tests {
             Some(JobEvent::Cancelled(progress))
                 if progress.completed_paths == 1 && progress.total_paths == 2
         ));
+    }
+
+    #[test]
+    fn a_pause_holds_the_next_path_until_resume() {
+        let job = two_path_job();
+        let chunks = encode_job_chunks(&CAMM1_CM24, &job).expect("job should encode");
+        let expected = chunks.concat();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let transport = GatedTransport {
+            written: Arc::clone(&written),
+            writes: Arc::new(AtomicUsize::new(0)),
+            blocked: blocked_tx,
+            release: release_rx,
+        };
+
+        let handle = spawn_job(CAMM1_CM24, job, transport).expect("worker should start");
+        blocked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker should reach the first path");
+        handle.pause();
+        assert!(handle.is_paused());
+        release_tx.send(()).expect("release worker");
+
+        let paused = loop {
+            match handle
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker should report the pause")
+            {
+                JobEvent::Paused(progress) => break progress,
+                JobEvent::Progress(_) => {}
+                other => panic!("unexpected event before the pause: {other:?}"),
+            }
+        };
+        assert_eq!(paused.completed_paths, 1);
+        assert_eq!(
+            written.lock().expect("recording lock poisoned").as_slice(),
+            format!("{}{}", chunks[0], chunks[1]).as_bytes(),
+            "the path in flight finishes but the next one waits"
+        );
+
+        handle.resume();
+        assert!(!handle.is_paused());
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        assert!(matches!(events.first(), Some(JobEvent::Resumed(_))));
+        assert!(matches!(
+            events.last(),
+            Some(JobEvent::Finished(progress))
+                if progress.completed_paths == 2 && progress.total_paths == 2
+        ));
+        assert_eq!(
+            written.lock().expect("recording lock poisoned").as_slice(),
+            expected.as_bytes()
+        );
+    }
+
+    #[test]
+    fn cancelling_a_paused_job_stops_it_before_the_next_path() {
+        let job = two_path_job();
+        let chunks = encode_job_chunks(&CAMM1_CM24, &job).expect("job should encode");
+        let expected = format!("{}{}PU;", chunks[0], chunks[1]);
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let transport = GatedTransport {
+            written: Arc::clone(&written),
+            writes: Arc::new(AtomicUsize::new(0)),
+            blocked: blocked_tx,
+            release: release_rx,
+        };
+
+        let handle = spawn_job(CAMM1_CM24, job, transport).expect("worker should start");
+        blocked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker should reach the first path");
+        handle.pause();
+        release_tx.send(()).expect("release worker");
+
+        loop {
+            match handle
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker should report the pause")
+            {
+                JobEvent::Paused(progress) => {
+                    assert_eq!(progress.completed_paths, 1);
+                    break;
+                }
+                JobEvent::Progress(_) => {}
+                other => panic!("unexpected event before the pause: {other:?}"),
+            }
+        }
+
+        handle.cancel();
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        assert!(matches!(
+            events.last(),
+            Some(JobEvent::Cancelled(progress)) if progress.completed_paths == 1
+        ));
+        assert_eq!(
+            written.lock().expect("recording lock poisoned").as_slice(),
+            expected.as_bytes(),
+            "the held path never writes"
+        );
     }
 
     struct FailingTransport {
