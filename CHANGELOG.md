@@ -301,7 +301,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nesting copies, or print-and-cut alignment moves the geometry. The fills are
   also triangulated now: egui fills a path with a triangle fan that only covers
   a convex outline, so concave letters and the heart's notch came out darker
-  where the fan's triangles doubled up.
+  where the fan's triangles doubled up. Counters, such as the hole in an A or
+  an R, are cut out of the fill through a zero-width bridge instead of being
+  left solid.
 
 - The About facts on the welcome screen sat against the left edge of the
   window instead of under the centred title, which pushed the labels and

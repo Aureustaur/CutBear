@@ -2430,25 +2430,39 @@ fn artwork_fills(doc: &CanvasDoc, layout: CutLayout, art_bounds: [f32; 4]) -> Ve
             }
         }
         // A counter, such as the hole in an A, is a contour wound the other
-        // way; filling it would leave the hole solid.
-        let solid = contours
+        // way; its area is cut out of the shape that contains it instead of
+        // being filled, so the letter keeps its hole.
+        let solid_sign = contours
             .iter()
             .map(|contour| polygon_area(contour))
             .max_by(|left, right| left.abs().total_cmp(&right.abs()))
             .unwrap_or(0.0)
             .signum();
-        let solid: Vec<&Vec<[f32; 2]>> = contours
-            .iter()
-            .filter(|contour| solid != 0.0 && polygon_area(contour).signum() == solid)
-            .collect();
-        if solid.is_empty() {
+        let mut solids: Vec<Vec<[f32; 2]>> = Vec::new();
+        let mut counters: Vec<&Vec<[f32; 2]>> = Vec::new();
+        for contour in &contours {
+            if solid_sign != 0.0 && polygon_area(contour).signum() == solid_sign {
+                solids.push(contour.clone());
+            } else {
+                counters.push(contour);
+            }
+        }
+        for counter in counters {
+            if let Some(solid) = solids
+                .iter_mut()
+                .find(|solid| contains_point(solid, counter[0]))
+            {
+                *solid = punch_hole(std::mem::take(solid), counter);
+            }
+        }
+        if solids.is_empty() {
             continue;
         }
         for copy_y in 0..copies_y {
             for copy_x in 0..copies_x {
                 let offset_x = layout.origin_x_mm + copy_x as f32 * (copy_width_mm + gap_mm);
                 let offset_y = layout.origin_y_mm + copy_y as f32 * (copy_height_mm + gap_mm);
-                let polygons = solid
+                let polygons = solids
                     .iter()
                     .map(|contour| {
                         contour
@@ -2472,6 +2486,66 @@ fn artwork_fills(doc: &CanvasDoc, layout: CutLayout, art_bounds: [f32; 4]) -> Ve
         }
     }
     fills
+}
+
+/// Whether `point` is inside the closed polygon, by the even-odd rule.
+fn contains_point(polygon: &[[f32; 2]], point: [f32; 2]) -> bool {
+    let mut inside = false;
+    for index in 0..polygon.len() {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % polygon.len()];
+        if (a[1] > point[1]) != (b[1] > point[1]) {
+            let x = (b[0] - a[0]) * (point[1] - a[1]) / (b[1] - a[1]) + a[0];
+            if point[0] < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// Splices a counter into its outline through a zero-width bridge. One ring is
+/// easier to fill than a ring with a hole, and walking the counter the other
+/// way keeps its inside out of the fill.
+fn punch_hole(ring: Vec<[f32; 2]>, hole: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    if hole.len() < 3 || ring.len() < 3 {
+        return ring;
+    }
+    // The rightmost point of the counter can always see the outline.
+    let mut start = 0;
+    for (index, point) in hole.iter().enumerate() {
+        if point[0] > hole[start][0] {
+            start = index;
+        }
+    }
+    let anchor = hole[start];
+    // The nearest outline edge the ray running right from it crosses.
+    let mut crossing: Option<(f32, usize)> = None;
+    for index in 0..ring.len() {
+        let a = ring[index];
+        let b = ring[(index + 1) % ring.len()];
+        if (a[1] > anchor[1]) == (b[1] > anchor[1]) {
+            continue;
+        }
+        let x = (b[0] - a[0]) * (anchor[1] - a[1]) / (b[1] - a[1]) + a[0];
+        if x >= anchor[0] && crossing.is_none_or(|(nearest, _)| x < nearest) {
+            crossing = Some((x, index));
+        }
+    }
+    let Some((x, edge)) = crossing else {
+        return ring;
+    };
+    let bridge = [x, anchor[1]];
+    let mut punched = Vec::with_capacity(ring.len() + hole.len() + 3);
+    punched.extend_from_slice(&ring[..=edge]);
+    punched.push(bridge);
+    punched.push(anchor);
+    punched.extend(hole[start + 1..].iter().copied());
+    punched.extend(hole[..start].iter().copied());
+    punched.push(anchor);
+    punched.push(bridge);
+    punched.extend_from_slice(&ring[edge + 1..]);
+    punched
 }
 
 /// The signed area of a closed polygon, whose sign gives its winding.
@@ -3529,6 +3603,30 @@ mod tests {
         );
         let [_, _, max_x, _] = fill_bounds(&fills[0].polygons);
         assert!(close(max_x, 100.0), "the outer contour is the filled one");
+
+        // The ring is bridged into one polygon, and the fill leaves the hole
+        // empty instead of drawing over it.
+        let mesh = fill_mesh(&fills[0].polygons[0], Color32::BLACK).expect("a fill mesh");
+        let points: Vec<[f32; 2]> = mesh
+            .vertices
+            .iter()
+            .map(|vertex| [vertex.pos.x, vertex.pos.y])
+            .collect();
+        let mut covered = 0.0;
+        for triangle in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = [
+                points[triangle[0] as usize],
+                points[triangle[1] as usize],
+                points[triangle[2] as usize],
+            ];
+            covered += polygon_area(&[a, b, c]).abs();
+            assert!(
+                !inside_triangle([50.0, 50.0], a, b, c),
+                "no triangle covers the hole"
+            );
+        }
+        // A 100 by 100 square less its 50 by 50 hole.
+        assert!(close(covered, 7500.0), "covered {covered}");
     }
 
     #[test]
