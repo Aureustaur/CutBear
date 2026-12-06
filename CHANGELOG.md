@@ -9,11 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Layout & cut** screen: a **Design / Layout & cut** switch above the main canvas.
-  Layout & cut draws the whole vinyl sheet at true proportions, with the pin strips,
-  the cut-area border, and the repeated job at its real size and position. The same
-  screen sets the **instances** (copies across and along), the **gap** between them,
-  the total instance count, and **Fit media** / **Single copy**.
+- **Layout & cut** screen: a **Layout & cut / Design** switch in the header bar,
+  and a new project or opened file starts on Layout & cut. It draws the whole vinyl
+  sheet at true proportions, with the pin strips, the cut-area border, and the
+  repeated job at its real size and position. The sheet screen sets the
+  **instances** (copies across and along), the **gap** between them, the total
+  instance count, **Fit media** / **Single copy**, **Size %**, **Mirror**,
+  **True-shape copies**, **Tile oversized** with its overlap, and quick **Weed
+  box** / **Easy-weed sections** switches. The vinyl and machine settings stay in
+  the side panel.
 - **Easy-weed sections** in Production: cuts a split line through every empty band
   in both directions, so a large waste web lifts in smaller pieces. Lines are only
   placed where no path crosses them, and a warning is shown when no band is wide

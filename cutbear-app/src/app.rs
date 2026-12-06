@@ -438,6 +438,7 @@ impl CutBearApp {
         };
         self.doc = Some(snapshot.doc);
         self.doc_path = snapshot.source_path;
+        self.view = AppView::Layout;
         self.doc_sequence = self.doc_sequence.saturating_add(1);
         self.cut.reset_for_document();
         self.cut.host_is_imagebear = false;
@@ -824,6 +825,7 @@ impl CutBearApp {
         self.doc = Some(doc);
         self.doc_path = None;
         self.doc_sequence = self.doc_sequence.saturating_add(1);
+        self.view = AppView::Layout;
         self.autosave
             .begin_new(self.doc.as_ref().expect("new project"));
         self.cut.reset_for_document();
@@ -998,6 +1000,7 @@ impl CutBearApp {
                 self.doc = Some(doc);
                 self.doc_path = Some(path.to_path_buf());
                 self.doc_sequence = self.doc_sequence.saturating_add(1);
+                self.view = AppView::Layout;
                 self.autosave
                     .begin_saved(self.doc.as_mut().expect("opened document"));
                 self.cut.reset_for_document();
@@ -1553,6 +1556,26 @@ impl CutBearApp {
                     .color(look::muted(ui)),
             );
             ui.separator();
+            if self.doc.is_some() {
+                if ui
+                    .selectable_label(
+                        self.view == AppView::Layout,
+                        RichText::new("Layout & cut").strong(),
+                    )
+                    .on_hover_text("The vinyl sheet with the job on it, at true scale")
+                    .clicked()
+                {
+                    self.view = AppView::Layout;
+                }
+                if ui
+                    .selectable_label(self.view == AppView::Design, "Design")
+                    .on_hover_text("Edit the artwork")
+                    .clicked()
+                {
+                    self.view = AppView::Design;
+                }
+                ui.separator();
+            }
             if ui.button("New Project...").clicked() {
                 new_requested = true;
             }
@@ -2085,13 +2108,9 @@ impl eframe::App for CutBearApp {
                 if self.doc.is_some() {
                     let doc = self.doc.as_ref();
                     let cut = &mut self.cut;
-                    let view = &mut self.view;
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(view, AppView::Design, "Design");
-                        ui.selectable_value(view, AppView::Layout, "Layout & cut");
-                    });
+                    let view = self.view;
                     if let Some(doc) = doc {
-                        match *view {
+                        match view {
                             AppView::Design => paint_document(ui, doc, cut),
                             AppView::Layout => paint_layout(ui, doc, cut),
                         }
@@ -2480,6 +2499,58 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
             cut.layout.copies_y = 1;
             changed = true;
         }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Size");
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut cut.layout.scale_percent)
+                    .range(1.0..=1_000.0)
+                    .speed(1.0)
+                    .update_while_editing(false)
+                    .suffix(" %"),
+            )
+            .on_hover_text("Scale the whole cut up or down")
+            .changed();
+        changed |= ui
+            .checkbox(&mut cut.layout.mirror_horizontal, "Mirror")
+            .on_hover_text("Reverse the job for cutting on the back of the media")
+            .changed();
+        changed |= ui
+            .checkbox(&mut cut.layout.nest_copies, "True-shape copies")
+            .on_hover_text("Pack the copies by their real outline instead of a grid")
+            .changed();
+        changed |= ui
+            .checkbox(&mut cut.layout.tile_oversized, "Tile oversized")
+            .on_hover_text("Split artwork larger than the sheet into numbered sheets")
+            .changed();
+        if cut.layout.tile_oversized {
+            ui.label("Overlap");
+            let mut overlap = units.from_mm(cut.layout.tile_overlap_mm);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut overlap)
+                        .range(0.0..=units.from_mm(100.0))
+                        .speed(0.5)
+                        .suffix(format!(" {}", units.suffix())),
+                )
+                .changed()
+            {
+                cut.layout.tile_overlap_mm = units.to_mm(overlap);
+                changed = true;
+            }
+        }
+        ui.separator();
+        changed |= ui
+            .checkbox(&mut cut.production.weed_box, "Weed box")
+            .on_hover_text("Box the artwork in with a margin for weeding")
+            .changed();
+        changed |= ui
+            .checkbox(&mut cut.production.weed_sections, "Easy-weed sections")
+            .on_hover_text(
+                "Cut a split line through every empty band, so a large waste web lifts in smaller pieces",
+            )
+            .changed();
     });
     if changed {
         cut.layout_changed();
