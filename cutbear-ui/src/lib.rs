@@ -2610,22 +2610,32 @@ impl CutBearState {
         }
         let columns = across.div_ceil(across_per_sheet);
         let rows = along.div_ceil(along_per_sheet);
+        // A weed margin is only in the cut when a weeding aid is on, so only then
+        // can lowering it bring the copies back onto one sheet.
+        let weeding_on = self.production.weed_box
+            || self.production.weed_split_horizontal
+            || self.production.weed_split_vertical
+            || self.production.weed_sections;
         let paging = (across_per_sheet < across).then(|| {
             let needed_width_mm = origin_x_mm + full.width_mm;
             let lost_mm = full.width_mm
                 - (across - 1) as f32 * gap_mm
                 - across as f32 * (self.production.weed_margin_mm * 2.0);
-            let margin_to_fit_mm =
-                ((media_width_mm - origin_x_mm - lost_mm - (across - 1) as f32 * gap_mm)
-                    / (2.0 * across as f32))
-                    .max(0.0);
+            let margin_to_fit_mm = if weeding_on {
+                let fits_mm =
+                    ((media_width_mm - origin_x_mm - lost_mm - (across - 1) as f32 * gap_mm)
+                        / (2.0 * across as f32))
+                        .max(0.0);
+                (fits_mm > 1.0e-4 && fits_mm + 1.0e-4 < self.production.weed_margin_mm)
+                    .then_some(fits_mm)
+            } else {
+                None
+            };
             CopyPaging {
                 copies_across: across,
                 needed_width_mm,
                 available_width_mm: media_width_mm,
-                margin_to_fit_mm: (margin_to_fit_mm > 1.0e-4
-                    && margin_to_fit_mm + 1.0e-4 < self.production.weed_margin_mm)
-                    .then_some(margin_to_fit_mm),
+                margin_to_fit_mm,
             }
         });
         let copy_index = |value: f32, pitch: f32, count: u32| -> u32 {
@@ -2713,7 +2723,7 @@ impl CutBearState {
                 "A weed margin of {} or less fits them on one sheet.",
                 units.format_length(margin)
             )),
-            None => note.push_str("Even a zero weed margin does not fit them on one sheet."),
+            None => note.push_str("Reduce the copies or the gap to fit them on one sheet."),
         }
         Some(note)
     }
@@ -8344,6 +8354,53 @@ mod tests {
         assert_eq!(jobs[0].settings.force_gf, state.score_settings.force_gf);
         assert_eq!(jobs[1].settings.force_gf, state.settings.force_gf);
         assert_eq!(state.selected_ids(&doc), vec![outline]);
+    }
+
+    #[test]
+    fn without_weeding_the_paging_note_does_not_invent_a_margin() {
+        let mut doc = CanvasDoc::new_blank("Grid", 96, 48, None);
+        doc.add_vector_layer(
+            "Outline",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 96.0, 48.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState {
+            fit_cut_area_to_job: false,
+            ..CutBearState::default()
+        };
+        state.layout.tile_oversized = true;
+        state.layout.copies_x = 7;
+        state.layout.gap_mm = 2.0;
+        state.layout.origin_x_mm = 1.0;
+        state.layout.origin_y_mm = 1.0;
+        state.production.weed_box = false;
+        let (art_width_mm, art_height_mm) = document_size_mm(&doc);
+        state.layout.media_width_mm = 6.0 * art_width_mm + 22.0;
+        state.layout.media_height_mm = art_height_mm + 4.0;
+
+        state.refresh_preview(&doc);
+
+        let paging = state
+            .tiling
+            .as_ref()
+            .and_then(|tiling| tiling.paging)
+            .expect("seven copies should page");
+        assert_eq!(
+            paging.margin_to_fit_mm, None,
+            "no weed margin is in the cut"
+        );
+        let note = state.paging_note().expect("a note");
+        assert!(note.contains("Reduce the copies or the gap"), "{note}");
+        assert!(!note.contains("weed margin"), "{note}");
+
+        state.layout.copies_x = 6;
+        state.refresh_preview(&doc);
+        assert!(state.tiling.is_none(), "six copies fit without weeding");
+        assert!(state.paging_note().is_none());
     }
 
     #[test]
