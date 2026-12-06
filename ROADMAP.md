@@ -1,6 +1,6 @@
 # CutBear Roadmap
 
-Last updated: 2026-12-06 (0.1.6)
+Last updated: 2026-12-06 (0.1.7)
 
 This document covers CutBear and the cutter-facing plotter surface. It is a
 planning document, not a release commitment. "Shipped" means the feature is in
@@ -15,6 +15,35 @@ verified on a physical cutter.
 - **Hardware-gated:** acceptance requires a physical cutter.
 - **Candidate:** recently discussed, not yet ranked.
 - **Later:** useful after the foundations above.
+
+## Shipped in 0.1.7
+
+- The app has separate **Design** and **Layout & cut** screens. The sheet draws
+  the vinyl, pin strips, cut-area border and every repeated copy at true size,
+  with copies across and along, gap, rotation, mirroring, true-shape copies,
+  tile overlap, weed box and easy-weed sections on the sheet itself.
+- **Cut area follows the artwork** measures one built copy's real cut bounds and
+  sizes the area to the artwork, copies, gaps, origin and weed margin, so an
+  oversized canvas no longer leaves a cut area that does not match the job.
+  Artwork width and height are editable directly, a ratio lock keeps proportions,
+  and sizes accept inches, millimetres or percentages.
+- Named layouts persist in the app settings across restarts, the layout preview
+  draws every copy instead of truncating long paths, and the paging note offers
+  a weed margin that is checked by rebuilding the job.
+- Colour preview and the colour queue use one layout: a colour defaults to the
+  layout's copy grid and an explicit per-colour quantity lays that many copies in
+  one row, so Simulate shows exactly what the queue will send.
+- The cutter panel has a fixed machine/status frame, a Set up / Send / Cut
+  stepper, a pinned footer, a Send stage for summary, preflight, colours and
+  destination, and a collapsible section layout. A Settings window controls the
+  palette, interface scale and panel layout.
+- CAMM-GL III support: the built-in Roland PNC-900 profile selects its tool with
+  `!ST`, waits for documented `ESC.B` buffer space, aborts a cancel with
+  `ESC.K`, and can hold its motors with `!MC`; `SP`/`!FS`, `!ZO` host blade
+  offset and tool commands are per-profile capabilities. Every cutter declares
+  its command dialect.
+- Vinyl stock presets carry pin feed and pin margins, saved vinyl sizes persist,
+  and the panel tracks the loaded roll and consumption.
 
 ## Shipped in 0.1.6
 
@@ -161,7 +190,7 @@ verified on a physical cutter.
 - Reproducible Linux packages, post-publish asset verification, release-note
   platform detection, and Windows/macOS workspace checks in CI.
 
-## Remaining After 0.1.6
+## Remaining After 0.1.7
 
 - Physical cutter acceptance on CM-24/GP-GL/DMPL hardware, including force,
   speed, multi-pass, score/through, and stop-on-disconnect behavior. This is

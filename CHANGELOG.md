@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-06
+
 ### Added
 
 - **The artwork's own ratio lock.** Placement and the Layout & cut toolbar have a
@@ -828,6 +830,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CutBear now consumes PhotoBear's `editor-core` document engine at the tagged `v1.1.0` release instead of sharing a workspace with the PhotoBear application.
 - CutBear releases no longer depend on PhotoBear's release workflow or archive names.
 
+[0.1.7]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.7
 [0.1.6]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.6
 [0.1.5]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.5
 [0.1.4]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.4

@@ -6,7 +6,7 @@
   **Completely local sign-vinyl cutting in Rust. No account, no AI, no nonsense.**
 </div>
 
-CutBear is version 0.1.6 and lives in its own repository at
+CutBear is version 0.1.7 and lives in its own repository at
 [github.com/morganlowe/CutBear](https://github.com/morganlowe/CutBear).
 
 CutBear is the completely local sign-vinyl cutting companion to
@@ -67,7 +67,7 @@ Download the latest CutBear build from the
 
 | Platform | Asset | Run |
 | :--- | :--- | :--- |
-| Linux x86_64 | `cutbear_0.1.6_amd64.deb` | `sudo apt install ./cutbear_0.1.6_amd64.deb` |
+| Linux x86_64 | `cutbear_0.1.7_amd64.deb` | `sudo apt install ./cutbear_0.1.7_amd64.deb` |
 | Linux x86_64 | `cutbear-linux-x86_64.tar.gz` | Extract, then run `./cutbear/cutbear` |
 | Windows x86_64 | `cutbear-windows-x86_64-setup.exe` | Run the installer |
 | Windows x86_64 | `cutbear-windows-x86_64.zip` | Extract, then run `cutbear.exe` |
@@ -256,6 +256,15 @@ Implemented in this repository:
 
 - Standalone app and headless CLI.
 - New Project creation and Add Artwork import for blank standalone projects.
+- Separate **Design** and **Layout & cut** screens. Layout & cut draws the whole
+  vinyl sheet at true proportions with the pin strips and cut-area border, and
+  sets copies across and along, gap, rotation, mirroring, true-shape copies, tile
+  overlap, weed box and easy-weed sections. **Cut area follows the artwork** sizes
+  the cut area to the artwork, every copy, the gaps and the origin margins, unless
+  the size is set by hand; the artwork's own width and height, a ratio lock, and
+  inch, millimetre or percentage entry make sizing direct. Every copy is drawn in
+  the preview, and named layouts keep their copies, gap, origin, rotation, cut
+  area, weeding, vinyl size, cutter, force and speed across a restart.
 - Autosave and crash recovery for open projects, with a dirty marker and
   clean-shutdown cleanup.
 - PDF, Adobe Illustrator, PostScript/EPS, and DXF vector import with unit
@@ -308,8 +317,8 @@ Implemented in this repository:
   lines, so a black-and-red design is recognisable at a glance. **Cut all colours**
   queues the whole order in colour order in one click and names each colour and
   its place ("Colour 2 of 2 · Black") at every prompt, so no colour needs
-  previewing by hand. Each colour can request 1–50 copies and be previewed on
-  its own before its job is queued. A mixed
+  previewing by hand. Each colour defaults to the layout's copy grid, can request
+  1–50 copies, and is previewed with exactly the copies its job will queue. A mixed
   score/cut job uses its own force and speed. An HP-GL profile with two or
   more tool stations sends the score on station 1 and the outline on station
   2 in one automatic stream; a one-station profile queues the tool change and
@@ -343,6 +352,11 @@ Implemented in this repository:
   from the send panel. It encodes the exact stream the Send button would use,
   including a score-then-cut flow, without opening the port or touching the
   cutter.
+- A **Settings** window for the palette (Dark, Midnight or Light), interface
+  scale, and panel layout, saved to `ui.json`. The cutter panel has a fixed
+  machine/status frame, a Set up / Send / Cut stepper, a pinned footer, and a Send
+  stage that reviews the summary, preflight, colours and destination before one
+  primary button sends the job.
 - A durable send queue. The captured batch, machine, port, and per-sheet
   path checkpoint are saved as `queue.json` in the per-user state directory.
   A restarted app restores the unfinished batch, turns a `Sending` sheet back
