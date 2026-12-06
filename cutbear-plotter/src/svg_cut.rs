@@ -31,6 +31,9 @@ pub enum SvgCutFeature {
     MissingTextFont,
     /// Group masks that blend or paint with partial alpha are ignored.
     Masks,
+    /// An external stylesheet is not read, so shapes it alone styles may be
+    /// cut without their styling.
+    ExternalStyles,
     /// Group clip paths that cannot be intersected with the cut are ignored.
     ClipPaths,
     /// A stroke could not be expanded, so its centre line is cut.
@@ -50,6 +53,9 @@ impl SvgCutFeature {
             }
             Self::Masks => {
                 "a mask that is not made of fully opaque shapes is ignored; unmasked geometry is cut"
+            }
+            Self::ExternalStyles => {
+                "an external stylesheet is not read; shapes it alone styles may be cut unstyled"
             }
             Self::ClipPaths => {
                 "a clip path that cannot be intersected with the cut is ignored; unclipped geometry is cut"
@@ -85,8 +91,9 @@ pub struct SvgCutGeometry {
 /// Zero-opacity groups and fill or stroke styles are skipped. A mask made of
 /// fully opaque shapes trims the cut like a clip path, rectangle included; a
 /// mask that blends, changes opacity, or paints with a gradient cannot be
-/// represented as cutter geometry and is reported, as are filters, text, and
-/// images. The visible geometry is still returned for the operator.
+/// represented as cutter geometry and is reported, as are filters, text,
+/// images, and a stylesheet the document only links to. The visible geometry is
+/// still returned for the operator.
 pub fn svg_cut_geometry(raw_svg: &str) -> Result<SvgCutGeometry, String> {
     svg_cut_geometry_with_fonts(raw_svg, true)
 }
@@ -115,6 +122,9 @@ fn svg_cut_geometry_with_options(
     if missing_text_font {
         note_svg_feature(&mut geometry, SvgCutFeature::MissingTextFont);
     }
+    if has_external_stylesheet(raw_svg) {
+        note_svg_feature(&mut geometry, SvgCutFeature::ExternalStyles);
+    }
     collect_svg_group(tree.root(), &mut geometry, &[]);
     Ok(geometry)
 }
@@ -123,6 +133,24 @@ fn svg_cut_geometry_with_options(
 enum SvgTextTag {
     Text,
     Tspan,
+}
+
+/// Whether the source points at a stylesheet the importer will not read: an
+/// `<?xml-stylesheet?>` instruction, a `<link rel="stylesheet">`, or an
+/// `@import` inside a style block.
+///
+/// Resolving one would mean following a file or network reference out of an
+/// untrusted document, and honouring it faithfully would need a CSS cascade
+/// over the mark-up. Neither belongs in a local, offline import, so a document
+/// that relies on one is reported instead of silently cut unstyled. Style
+/// blocks inside the document are read by the parser and need no warning.
+fn has_external_stylesheet(raw_svg: &str) -> bool {
+    let lower = raw_svg.to_ascii_lowercase();
+    let linked = lower.contains("<link")
+        && (lower.contains("rel=\"stylesheet\"")
+            || lower.contains("rel='stylesheet'")
+            || lower.contains("rel=stylesheet"));
+    lower.contains("xml-stylesheet") || lower.contains("@import") || linked
 }
 
 /// Whether the source contains any opening `<text>` or `<tspan>` tag.
@@ -1754,6 +1782,60 @@ mod tests {
             (max_x - 40.0).abs() < 0.01,
             "geometry is left alone: {max_x}"
         );
+    }
+
+    #[test]
+    fn an_xml_stylesheet_instruction_is_reported() {
+        let svg = r##"<?xml-stylesheet href="cut.css" type="text/css"?><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#000"/></svg>"##;
+
+        let geometry = svg_cut_geometry(svg).expect("the drawing imports");
+
+        assert!(
+            geometry.warnings.contains(&SvgCutFeature::ExternalStyles),
+            "{:?}",
+            geometry.warnings
+        );
+        assert_eq!(geometry.path_count, 1, "the geometry is still cut");
+    }
+
+    #[test]
+    fn a_linked_stylesheet_is_reported() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><link rel="stylesheet" href="cut.css"/></defs><rect width="10" height="10" fill="#000"/></svg>"##;
+
+        let geometry = svg_cut_geometry(svg).expect("the drawing imports");
+
+        assert!(
+            geometry.warnings.contains(&SvgCutFeature::ExternalStyles),
+            "{:?}",
+            geometry.warnings
+        );
+    }
+
+    #[test]
+    fn a_stylesheet_import_is_reported() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><style>@import url(cut.css);</style><rect width="10" height="10" fill="#000"/></svg>"##;
+
+        let geometry = svg_cut_geometry(svg).expect("the drawing imports");
+
+        assert!(
+            geometry.warnings.contains(&SvgCutFeature::ExternalStyles),
+            "{:?}",
+            geometry.warnings
+        );
+    }
+
+    #[test]
+    fn a_style_block_inside_the_document_is_not_reported() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><style>.cut { fill: #000; }</style><rect width="10" height="10" class="cut"/></svg>"##;
+
+        let geometry = svg_cut_geometry(svg).expect("the drawing imports");
+
+        assert!(
+            !geometry.warnings.contains(&SvgCutFeature::ExternalStyles),
+            "{:?}",
+            geometry.warnings
+        );
+        assert_eq!(geometry.path_count, 1, "an inline style block still cuts");
     }
 
     #[test]

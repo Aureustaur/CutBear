@@ -3,17 +3,17 @@
 
   # CutBear
 
-  **Standalone, local-first sign-vinyl cutting for signs, decals, and apparel**
+  **Completely local sign-vinyl cutting in Rust. No account, no AI, no nonsense.**
 </div>
 
 CutBear is version 0.1.5 and lives in its own repository at
 [github.com/morganlowe/CutBear](https://github.com/morganlowe/CutBear).
 
-CutBear is the local-first sign-vinyl cutting companion to
-[ImageBear](https://github.com/morganlowe/ImageBear) (formerly PhotoBear). It is a pure-Rust
-workspace with no accounts, cloud calls, telemetry, or generative AI. The
-desktop application uses `eframe`/`egui`; every cutter-facing calculation also
-runs headlessly through `cutbear-core` and `cutbear-cli`.
+CutBear is the completely local sign-vinyl cutting companion to
+[ImageBear](https://github.com/morganlowe/ImageBear) (formerly PhotoBear), for signs, decals,
+and apparel. It is a pure-Rust workspace with no account, no AI, no cloud calls, and no
+telemetry. The desktop application uses `eframe`/`egui`; every cutter-facing calculation
+also runs headlessly through `cutbear-core` and `cutbear-cli`.
 
 CutBear uses ImageBear's `editor-core` document engine at the dedicated
 `editor-core-v1.2.2` engine tag for RPSD, PSD, SVG, PDF, DXF, and image import.
@@ -257,9 +257,10 @@ Implemented in this repository:
   path trims the cut to the visible artwork, with any number of contours,
   concave shapes, holes, and even-odd clip rules, and a mask of fully opaque
   shapes trims it the same way, mask rectangle included; a clip that cannot be
-  intersected and a mask that blends or paints with partial alpha are reported
-  rather than silently unclipped. A stroke-only SVG path
-  cuts as both edges of its visible band, not as a line down the middle. Visible
+    intersected and a mask that blends or paints with partial alpha are reported
+  rather than silently unclipped, and a document that links an external
+  stylesheet is reported rather than cut unstyled. A stroke-only SVG path cuts
+  as both edges of its visible band, not as a line down the middle. Visible
   through-cut layers can be grouped by fill or stroke colour into one
   operator-confirmed job per colour, with a vinyl swap between jobs, while
   oversized artwork stays with its tiled sheets instead. Each colour can

@@ -79,6 +79,13 @@ No release has been cut for these yet, so they are in `main` and covered by
   query `ESC.O` and `ESC.E` for buffer, pause, and error state and show
   ready, cutting, or fault; a profile without a documented command reports
   that instead. A direct USB bulk transport remains hardware-gated.
+- Direct SVG cutting follows the artwork more closely. A clip path trims the
+  cut with any number of contours, concave shapes, holes, and even-odd rules,
+  and a single convex clip is trimmed in linear time; a stroke-only path cuts
+  as both edges of its band; a mask of fully opaque shapes trims the cut with
+  its rectangle. A clip or mask the cut cannot intersect is reported and cut
+  unclipped. An external stylesheet is out of scope by design and reported,
+  because the import is local and has no base path to resolve one against.
 
 ## Shipped in 0.1.5
 
@@ -113,7 +120,9 @@ No release has been cut for these yet, so they are in `main` and covered by
 - Camera or scan-assisted print-and-cut instead of measuring two marks by hand.
 - Untrusted-file limits and fuzzing for SVG/PDF/EPS/DXF/AI import: file size,
   path and segment caps, parse timeouts, and isolated parsing.
-- CSS `<style>` and external stylesheet font resolution for SVG text.
+- Font resolution from CSS for SVG text. Geometry styles from an external
+  stylesheet are out of scope by design and reported instead; fonts a text run
+  names only in CSS remain the open part.
 - Travel-order optimization and a visible travel-distance estimate; the
   existing cut-time estimate already ships.
 - SBOM or signed release artifacts. Build provenance attestations already ship.
@@ -138,7 +147,7 @@ item with a newly proposed extension.
 | 6 | Native USB discovery, cutter status, and reconnect | **Existing + new; software half shipped** | Linux USB-serial identity, a two-second port rescan, missing-port status, and three bounded reopen attempts on a connection worker are in place. A batch sheet that loses its port after a flushed path automatically reopens and resumes from the saved queue checkpoint, up to two times. The CAMM-1 profiles query `ESC.O` and `ESC.E` for ready, cutting, or fault state, and unsupported profiles say so. Serial, TCP, CUPS, IPP, and the watched spool still carry jobs. A direct USB bulk transport remains hardware-gated, and the status query needs a real cutter run. |
 | 7 | Color-separated and multi-tool production flows | **Existing + new; shipped** | Visible through-cut layers are grouped by fill or stroke colour into one operator-confirmed job per colour, and a mixed score/cut job uses its own force and speed. An HP-GL profile with two or more tool stations changes tools inline, sending the score on station 1 and the outline on station 2; a one-station profile keeps the confirmed tool change. Colour queues are rejected while oversized artwork is tiled. Each colour can request 1–50 copies and preview that colour with its copies before queueing. Real media and color validation remains part of the physical cutter acceptance work. |
 | 8 | Camera or scan-assisted print-and-cut | **Existing + new; software half shipped** | A scan of the printed sheet is decoded and its four registration crosses are detected from the greyscale pixels. A scan cannot supply machine coordinates — its origin and rotation are unrelated to the cutter bed — so the typed two-mark measurement stays, and the scan reports what it can know: the print's size and shape from its six mark-to-mark distances, a flag when the print is stretched, and a flag when the typed gap disagrees with the print. A cutter-mounted camera, its bed calibration, and scanned-image testing on real prints remain hardware-gated. |
-| 9 | SVG fidelity beyond path extraction | **Existing + new; started** | `<use>`, `<symbol>` instances, `<style>` rules, and pattern or gradient fills already resolve through the parser and are covered by tests. A clip path trims the cut geometry with any number of contours, concave shapes, holes, and even-odd clip children, including nested groups and the clip's own transform; a path that lies wholly inside keeps its curves, a single convex clip is trimmed in linear time with the half-plane clipper, and a concave or multi-contour clip flattens the cut through the Boolean. A clip that cannot be intersected — a nested one, or one above the point cap — is reported and cut unclipped. A stroke-only path is expanded to its visible band — width, caps, joins, and dashes — so both edges are cut instead of the centre line, while a filled path is cut at its fill. A mask of fully opaque shapes trims the cut like a clip path, rectangle included, while a mask that blends or paints with partial alpha is reported. External stylesheets remain. |
+| 9 | SVG fidelity beyond path extraction | **Existing + new; shipped** | `<use>`, `<symbol>` instances, `<style>` rules, and pattern or gradient fills already resolve through the parser and are covered by tests. A clip path trims the cut geometry with any number of contours, concave shapes, holes, and even-odd clip children, including nested groups and the clip's own transform; a path that lies wholly inside keeps its curves, a single convex clip is trimmed in linear time with the half-plane clipper, and a concave or multi-contour clip flattens the cut through the Boolean. A clip that cannot be intersected — a nested one, or one above the point cap — is reported and cut unclipped. A stroke-only path is expanded to its visible band — width, caps, joins, and dashes — so both edges are cut instead of the centre line, while a filled path is cut at its fill. A mask of fully opaque shapes trims the cut like a clip path, rectangle included, while a mask that blends or paints with partial alpha is reported. External stylesheets are out of scope by design: the importer holds the document text and no base path, is deliberately offline, and a partial CSS cascade would drop fills silently, so a document that links one is reported rather than cut unstyled. |
 | 10 | Code signing and macOS notarization | **New** | The macOS build is explicitly unsigned and the release workflow has no OS signing/notarization step. Signing improves trust and install completion. SBOM and signed release artifacts are tracked separately. |
 | 11 | Operator accessibility and recovery hardening | **Existing** | Keyboard-first operation matters in a shop, while multi-instance locking and Windows/macOS crash recovery protect against data loss. |
 | 12 | Packaging breadth | **New** | AppImage/Flatpak, Linux ARM64, Windows ARM64, and optional universal macOS builds would reduce installation friction, though they rank below cutter correctness. |
@@ -381,9 +390,12 @@ trimmed in linear time with the half-plane clipper, and a path a concave or
 multi-contour clip cuts is flattened and intersected through the Boolean.
 Even-odd clip children are folded to the nonzero rule before either, so their
 counters cut. A mask of fully opaque shapes becomes the same kind of region,
-rectangle included, while a mask that blends or paints with partial alpha, a
-clip that cannot be intersected, filters, and embedded images are reported on
-the cut plan and shown in CutBear. SVG text is outlined through the installed fonts; missing fonts are
+rectangle included, while a mask that blends or paints with partial alpha, a clip that cannot be intersected, filters, and embedded images are reported on
+the cut plan and shown in CutBear. A stylesheet the document only links to is
+not fetched — the import is local, has no base path to resolve one against,
+and a partial cascade could quietly drop a fill — so the cut reports it and
+says the shapes it alone styles may come out unstyled, while a style block
+inside the document resolves as before. SVG text is outlined through the installed fonts; missing fonts are
 reported and only that text is skipped.
 
 ### 4. Object-aware Selected artwork
