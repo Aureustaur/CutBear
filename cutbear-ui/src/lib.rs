@@ -3274,175 +3274,197 @@ fn show_setup_stage(
     state: &mut CutBearState,
     action: &mut CutBearAction,
 ) {
-    // The sections that are set once and then left alone stay folded,
-    // so the panel opens on the controls a job actually changes.
+    // Every section folds, so the panel opens on the controls a job changes
+    // rather than every setting at once.
     let mut setup_changed = false;
-    egui::CollapsingHeader::new(RichText::new("Cutter Setup").strong().color(text(ui)))
-        .id_salt("cutbear_setup_section")
-        .default_open(false)
-        .show(ui, |ui| setup_changed = show_setup(ui, state));
+    collapsible_section(ui, "cutbear_setup_section", "Cutter Setup", false, |ui| {
+        setup_changed = show_setup(ui, state);
+    });
     if setup_changed {
         state.preview_dirty = true;
     }
-    ui.add_space(4.0);
 
-    section(ui, "Production");
-    if show_production(ui, state) {
+    let mut production_changed = false;
+    collapsible_section(
+        ui,
+        "cutbear_production_section",
+        "Production",
+        false,
+        |ui| {
+            production_changed = show_production(ui, state);
+        },
+    );
+    if production_changed {
         state.preview_dirty = true;
     }
-    ui.add_space(4.0);
 
     let mut print_changed = false;
-    egui::CollapsingHeader::new(RichText::new("Print & Cut").strong().color(text(ui)))
-        .id_salt("cutbear_print_section")
-        .default_open(false)
-        .show(ui, |ui| print_changed = show_print_cut(ui, state));
+    collapsible_section(ui, "cutbear_print_section", "Print & Cut", false, |ui| {
+        print_changed = show_print_cut(ui, state);
+    });
     if print_changed {
         state.preview_dirty = true;
     }
-    ui.add_space(4.0);
 
     let mut saved_changed = false;
-    egui::CollapsingHeader::new(RichText::new("Saved Jobs").strong().color(text(ui)))
-        .id_salt("cutbear_saved_section")
-        .default_open(false)
-        .show(ui, |ui| saved_changed = show_saved_jobs(ui, state));
+    collapsible_section(ui, "cutbear_saved_section", "Saved Jobs", false, |ui| {
+        saved_changed = show_saved_jobs(ui, state);
+    });
     if saved_changed {
         state.preview_dirty = true;
     }
-    ui.add_space(4.0);
 
-    section(ui, "Cut Source");
-    if show_source(ui, doc, state) {
-        state.preview_dirty = true;
-    }
-    if state.host_is_imagebear {
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Click select").clicked() {
-                *action = CutBearAction::SelectArtwork;
-            }
-            if ui.button("Select area").clicked() {
-                *action = CutBearAction::SelectArea;
-            }
-            if !doc.selection.is_empty() && ui.small_button("Clear selection").clicked() {
-                *action = CutBearAction::ClearSelection;
-            }
-        });
-        ui.label(
-            RichText::new(
-                "Click artwork to select it; Shift-click adds and Ctrl-click subtracts. Select area drags a rectangle. Move or Free Transform can position and size the artwork.",
-            )
-            .small()
-            .color(muted(ui)),
-        );
-        ui.label(
-            RichText::new(
-                "Turn off Contiguous in the options bar to select every matching piece of artwork in one click.",
-            )
-            .small()
-            .color(muted(ui)),
-        );
-    } else {
-        ui.label(
-            RichText::new(
-                "Standalone CutBear cuts the visible vector layers. To limit a cut to selected artwork, select it in ImageBear and use File > Open in CutBear.",
-            )
-            .small()
-            .color(muted(ui)),
-        );
-    }
-    if state.host_is_imagebear {
-        ui.label(
-            RichText::new(
-                "Orange lines on the canvas are the cutter path; when tiling, they show the full artwork and the sheet preview shows the selected cut.",
-            )
+    collapsible_section(ui, "cutbear_source_section", "Cut Source", false, |ui| {
+        if show_source(ui, doc, state) {
+            state.preview_dirty = true;
+        }
+        if state.host_is_imagebear {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Click select").clicked() {
+                    *action = CutBearAction::SelectArtwork;
+                }
+                if ui.button("Select area").clicked() {
+                    *action = CutBearAction::SelectArea;
+                }
+                if !doc.selection.is_empty() && ui.small_button("Clear selection").clicked() {
+                    *action = CutBearAction::ClearSelection;
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Click artwork to select it; Shift-click adds and Ctrl-click subtracts. Select area drags a rectangle. Move or Free Transform can position and size the artwork.",
+                )
                 .small()
                 .color(muted(ui)),
-        );
-        ui.label(
-            RichText::new(
-                "Selected artwork is cut across all visible layers by default; clear the selection to cut the whole source.",
-            )
-            .small()
-            .color(muted(ui)),
-        );
-    } else {
-        ui.label(
-            RichText::new(
-                "The large preview shows the cutter path on the vinyl sheet; tiled jobs preview one sheet at a time.",
-            )
-            .small()
-            .color(muted(ui)),
-        );
-    }
-    match state.source {
-        CutSourceMode::SelectedArtwork => {
-            if !doc.selection.is_empty() {
-                ui.add_space(4.0);
-                section(ui, "Selected Artwork");
-                show_selection_source(ui, doc);
-            } else if doc.active_layer().is_some_and(layer_is_traceable) {
-                ui.add_space(4.0);
-                section(ui, "Artwork Trace");
-                if show_raster_trace(ui, doc, state) {
+            );
+            ui.label(
+                RichText::new(
+                    "Turn off Contiguous in the options bar to select every matching piece of artwork in one click.",
+                )
+                .small()
+                .color(muted(ui)),
+            );
+        } else {
+            ui.label(
+                RichText::new(
+                    "Standalone CutBear cuts the visible vector layers. To limit a cut to selected artwork, select it in ImageBear and use File > Open in CutBear.",
+                )
+                .small()
+                .color(muted(ui)),
+            );
+        }
+        if state.host_is_imagebear {
+            ui.label(
+                RichText::new(
+                    "Orange lines on the canvas are the cutter path; when tiling, they show the full artwork and the sheet preview shows the selected cut.",
+                )
+                    .small()
+                    .color(muted(ui)),
+            );
+            ui.label(
+                RichText::new(
+                    "Selected artwork is cut across all visible layers by default; clear the selection to cut the whole source.",
+                )
+                .small()
+                .color(muted(ui)),
+            );
+        } else {
+            ui.label(
+                RichText::new(
+                    "The large preview shows the cutter path on the vinyl sheet; tiled jobs preview one sheet at a time.",
+                )
+                .small()
+                .color(muted(ui)),
+            );
+        }
+        match state.source {
+            CutSourceMode::SelectedArtwork => {
+                if !doc.selection.is_empty() {
+                    collapsible_section(
+                        ui,
+                        "cutbear_selected_artwork",
+                        "Selected Artwork",
+                        false,
+                        |ui| {
+                            show_selection_source(ui, doc);
+                        },
+                    );
+                } else if doc.active_layer().is_some_and(layer_is_traceable) {
+                    let mut traced = false;
+                    collapsible_section(
+                        ui,
+                        "cutbear_artwork_trace",
+                        "Artwork Trace",
+                        false,
+                        |ui| {
+                            traced = show_raster_trace(ui, doc, state);
+                        },
+                    );
+                    if traced {
+                        state.preview_dirty = true;
+                    }
+                } else {
+                    let mut layers_changed = false;
+                    collapsible_section(ui, "cutbear_cut_layers", "Cut Layers", false, |ui| {
+                        layers_changed = show_layers(ui, doc, state);
+                    });
+                    if layers_changed {
+                        state.preview_dirty = true;
+                    }
+                    collapsible_section(ui, "cutbear_colors", "Colors", false, |ui| {
+                        show_colors(ui, doc, state, action);
+                    });
+                }
+            }
+            CutSourceMode::VectorLayers => {
+                let mut layers_changed = false;
+                collapsible_section(ui, "cutbear_cut_layers", "Cut Layers", false, |ui| {
+                    layers_changed = show_layers(ui, doc, state);
+                });
+                if layers_changed {
                     state.preview_dirty = true;
                 }
-            } else {
-                ui.add_space(4.0);
-                section(ui, "Cut Layers");
-                if show_layers(ui, doc, state) {
+                collapsible_section(ui, "cutbear_colors", "Colors", false, |ui| {
+                    show_colors(ui, doc, state, action);
+                });
+            }
+            CutSourceMode::RasterTrace => {
+                let mut traced = false;
+                collapsible_section(ui, "cutbear_artwork_trace", "Artwork Trace", false, |ui| {
+                    traced = show_raster_trace(ui, doc, state);
+                });
+                if traced {
                     state.preview_dirty = true;
                 }
-                ui.add_space(4.0);
-                section(ui, "Colors");
-                show_colors(ui, doc, state, action);
+            }
+            CutSourceMode::Selection => {
+                collapsible_section(ui, "cutbear_selection", "Selection", false, |ui| {
+                    show_selection_source(ui, doc);
+                });
             }
         }
-        CutSourceMode::VectorLayers => {
-            ui.add_space(4.0);
-            section(ui, "Cut Layers");
-            if show_layers(ui, doc, state) {
-                state.preview_dirty = true;
-            }
-            ui.add_space(4.0);
-            section(ui, "Colors");
-            show_colors(ui, doc, state, action);
-        }
-        CutSourceMode::RasterTrace => {
-            ui.add_space(4.0);
-            section(ui, "Artwork Trace");
-            if show_raster_trace(ui, doc, state) {
-                state.preview_dirty = true;
-            }
-        }
-        CutSourceMode::Selection => {
-            ui.add_space(4.0);
-            section(ui, "Selection");
-            show_selection_source(ui, doc);
-        }
-    }
-    ui.add_space(4.0);
-
-    section(ui, "Placement");
-    if show_placement(ui, doc, state) {
-        state.preview_dirty = true;
-    }
-    ui.add_space(4.0);
+    });
 
     state.ensure_preview(doc);
-    section(ui, "Vinyl Layout");
-    show_media_layout(ui, state);
-    ui.add_space(4.0);
+    let mut placement_changed = false;
+    collapsible_section(ui, "cutbear_placement", "Placement", true, |ui| {
+        placement_changed = show_placement(ui, doc, state);
+    });
+    if placement_changed {
+        state.preview_dirty = true;
+    }
+
+    collapsible_section(ui, "cutbear_vinyl_layout", "Vinyl Layout", true, |ui| {
+        show_media_layout(ui, state);
+    });
 
     // The job summary and its preflight belong to the Send stage now. Recent
     // jobs stay here until the Cut stage's history takes them.
     show_ledger(ui, state);
-    ui.add_space(4.0);
 
-    egui::CollapsingHeader::new(RichText::new("About").strong().color(text(ui)))
-        .id_salt("cutbear_about_section")
-        .default_open(false)
-        .show(ui, |ui| show_about(ui, state));
+    collapsible_section(ui, "cutbear_about_section", "About", false, |ui| {
+        show_about(ui, state);
+    });
 }
 
 /// The Send stage: what is about to be sent, what the checks found, and where
@@ -3459,27 +3481,34 @@ fn show_send_stage(
     state.ensure_preflight();
 
     let caption = active_colour_caption(doc, state);
-    section(ui, &colour_section("Summary", caption.as_deref()));
-    show_job(ui, doc, state);
-    ui.add_space(4.0);
-    show_color_split(ui, doc, state);
+    let summary = colour_section("Summary", caption.as_deref());
+    collapsible_section(ui, "cutbear_summary", &summary, true, |ui| {
+        show_job(ui, doc, state);
+    });
+
+    collapsible_section(ui, "cutbear_colour_split", "Colours", false, |ui| {
+        show_color_split_body(ui, doc, state);
+    });
 
     if state.tiling.is_some() || state.batch.is_some() {
-        ui.add_space(4.0);
-        show_batch(ui, state, action);
+        collapsible_section(ui, "cutbear_batch", "Batch & colour queue", false, |ui| {
+            show_batch_body(ui, state, action);
+        });
     }
-    ui.add_space(4.0);
 
-    show_preflight(ui, doc, state);
-    ui.add_space(4.0);
+    let preflight = colour_section("Preflight", active_colour_caption(doc, state).as_deref());
+    collapsible_section(ui, "cutbear_preflight", &preflight, true, |ui| {
+        show_preflight_body(ui, state);
+    });
 
-    show_destination(ui, state, action);
+    collapsible_section(ui, "cutbear_destination", "Destination", false, |ui| {
+        show_destination_body(ui, state, action);
+    });
 }
 
 /// Where the job goes: the machine, the port, and the settings that will reach
 /// the cutter. Changing any of it is Settings' job, so these rows only read.
-fn show_destination(ui: &mut egui::Ui, state: &CutBearState, action: &mut CutBearAction) {
-    section(ui, "Destination");
+fn show_destination_body(ui: &mut egui::Ui, state: &CutBearState, action: &mut CutBearAction) {
     let port = state.effective_port();
     let profile = state.profile();
     let mut settings = state.settings;
@@ -3670,6 +3699,21 @@ fn section(ui: &mut egui::Ui, label: &str) {
     ui.add_space(5.0);
     ui.label(RichText::new(label).strong().color(text(ui)));
     ui.separator();
+}
+
+/// A right-panel section that folds away, so the panel opens on the controls a
+/// job changes rather than every setting at once.
+fn collapsible_section(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    default_open: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    egui::CollapsingHeader::new(RichText::new(label).strong().color(text(ui)))
+        .id_salt(id)
+        .default_open(default_open)
+        .show(ui, body);
 }
 
 fn layer_is_traceable(layer: &Layer) -> bool {
@@ -4794,9 +4838,8 @@ fn colour_section(base: &str, caption: Option<&str>) -> String {
 /// The colour split the footer's "Cut all colours" button works through: one
 /// job per fill or stroke colour, in cut order. The Send stage reads it without
 /// changing anything; copies and colour previews stay under Set up.
-fn show_color_split(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) {
+fn show_color_split_body(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) {
     let groups = color_groups(doc, &state.layer_roles);
-    section(ui, "Colours");
     if groups.is_empty() {
         ui.label(
             RichText::new("No cut layer has a fill or stroke colour.")
@@ -5032,6 +5075,103 @@ fn document_size_mm(doc: &CanvasDoc) -> (f32, f32) {
         (doc.width as f32 * mm_per_px).max(1.0),
         (doc.height as f32 * mm_per_px).max(1.0),
     )
+}
+
+/// Sizes the artwork so it is `width_mm` wide, and resizes the cut area to hold
+/// it, so sizing the artwork sizes the sheet with it.
+pub fn apply_artwork_width(
+    state: &mut CutBearState,
+    native_width_mm: f32,
+    native_height_mm: f32,
+    width_mm: f32,
+) -> bool {
+    if native_width_mm <= 0.0 {
+        return false;
+    }
+    set_artwork_scale(
+        state,
+        native_width_mm,
+        native_height_mm,
+        width_mm / native_width_mm * 100.0,
+    )
+}
+
+/// Sizes the artwork so it is `height_mm` tall; the width follows.
+pub fn apply_artwork_height(
+    state: &mut CutBearState,
+    native_width_mm: f32,
+    native_height_mm: f32,
+    height_mm: f32,
+) -> bool {
+    if native_height_mm <= 0.0 {
+        return false;
+    }
+    set_artwork_scale(
+        state,
+        native_width_mm,
+        native_height_mm,
+        height_mm / native_height_mm * 100.0,
+    )
+}
+
+/// Sets the artwork's scale and then the cut area to the artwork plus the origin
+/// margin, so the sheet never stays larger than the artwork it holds.
+fn set_artwork_scale(
+    state: &mut CutBearState,
+    native_width_mm: f32,
+    native_height_mm: f32,
+    scale_percent: f32,
+) -> bool {
+    let scale_percent = scale_percent.clamp(1.0, 1_000.0);
+    state.layout.scale_percent = scale_percent;
+    let width_mm = native_width_mm * scale_percent / 100.0;
+    let height_mm = native_height_mm * scale_percent / 100.0;
+    // A quarter turn puts the artwork's width down the sheet.
+    let quarter_turn = (state.layout.rotation_degrees.rem_euclid(180.0) - 90.0).abs() < 0.01;
+    let (across_mm, along_mm) = if quarter_turn {
+        (height_mm, width_mm)
+    } else {
+        (width_mm, height_mm)
+    };
+    state.layout.media_width_mm =
+        (across_mm + 2.0 * state.layout.origin_x_mm).clamp(1.0, MAX_VINYL_WIDTH_MM);
+    state.layout.media_height_mm = (along_mm + 2.0 * state.layout.origin_y_mm).max(1.0);
+    true
+}
+
+/// The Layout & cut toolbar's artwork size: the width is editable, the height
+/// follows it, and the cut area follows both.
+pub fn artwork_size_fields(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) -> bool {
+    let (native_width_mm, native_height_mm) = document_size_mm(doc);
+    if native_width_mm <= 0.0 || native_height_mm <= 0.0 {
+        return false;
+    }
+    let units = state.units;
+    let mut changed = false;
+    let mut width_mm = native_width_mm * state.layout.scale_percent / 100.0;
+    ui.label("Artwork size");
+    if sized_dimension_drag(
+        ui,
+        &mut width_mm,
+        1.0..=10_000.0,
+        1.0,
+        units,
+        native_width_mm,
+    )
+    .on_hover_text(
+        "The artwork's width: type 4in, 100mm, or a percentage. The height and cut area follow",
+    )
+    .changed()
+    {
+        changed |= apply_artwork_width(state, native_width_mm, native_height_mm, width_mm);
+    }
+    let height_mm = native_height_mm * state.layout.scale_percent / 100.0;
+    ui.label(
+        RichText::new(format!("\u{00d7} {}", format_dimension(height_mm, units)))
+            .small()
+            .color(muted(ui)),
+    );
+    changed
 }
 
 /// Parses a size entry. `4in` and `101.6mm` are lengths, while `150%` is one and
@@ -5429,11 +5569,7 @@ fn show_production(ui: &mut egui::Ui, state: &mut CutBearState) -> bool {
     changed
 }
 
-fn show_preflight(ui: &mut egui::Ui, doc: &CanvasDoc, state: &CutBearState) {
-    section(
-        ui,
-        &colour_section("Preflight", active_colour_caption(doc, state).as_deref()),
-    );
+fn show_preflight_body(ui: &mut egui::Ui, state: &CutBearState) {
     let Some(report) = &state.preflight else {
         ui.label(
             RichText::new("No prepared job to inspect.")
@@ -5732,9 +5868,7 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
             )
             .changed()
             {
-                state.layout.scale_percent =
-                    (art_width_mm / native_width_mm * 100.0).clamp(1.0, 1_000.0);
-                changed = true;
+                changed |= apply_artwork_width(state, native_width_mm, native_height_mm, art_width_mm);
             }
             ui.end_row();
 
@@ -5751,9 +5885,8 @@ fn show_placement(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) 
             .on_hover_text("The artwork's height; the width follows to keep its proportions")
             .changed()
             {
-                state.layout.scale_percent =
-                    (art_height_mm / native_height_mm * 100.0).clamp(1.0, 1_000.0);
-                changed = true;
+                changed |=
+                    apply_artwork_height(state, native_width_mm, native_height_mm, art_height_mm);
             }
             ui.end_row();
 
@@ -6774,7 +6907,7 @@ fn batch_status_color(status: BatchSheetStatus, ui: &egui::Ui) -> Color32 {
 
 /// Operator-confirmed queue for tiled sheets: one sheet is sent at a time,
 /// every following sheet waits for a click, and a failed sheet can be retried.
-fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearAction) {
+fn show_batch_body(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearAction) {
     let snapshot = state.batch.as_ref().map(|batch| BatchSnapshot {
         kind: batch.kind,
         total: batch.sheets.len(),
@@ -6803,7 +6936,6 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
         if sheet_count < 2 {
             return;
         }
-        section(ui, "Batch");
         let port = state.effective_port();
         if state.batch_confirm {
             ui.label(
@@ -6856,11 +6988,6 @@ fn show_batch(ui: &mut egui::Ui, state: &mut CutBearState, action: &mut CutBearA
         return;
     };
 
-    let heading = match batch.kind {
-        BatchKind::Colours => "Colour queue",
-        BatchKind::Sheets | BatchKind::ToolQueue => "Batch",
-    };
-    section(ui, heading);
     let count_text = match batch.kind {
         BatchKind::Colours => format!("{} of {} colours cut", batch.sent, batch.total),
         BatchKind::Sheets | BatchKind::ToolQueue => {
@@ -8392,6 +8519,24 @@ mod tests {
 
         assert!(state.preview.is_none());
         assert!(state.preview_error.is_some());
+    }
+
+    #[test]
+    fn sizing_the_artwork_sizes_the_cut_area_with_it() {
+        let mut state = CutBearState::default();
+        state.layout.origin_x_mm = 0.0;
+        state.layout.origin_y_mm = 0.0;
+        assert!(apply_artwork_width(&mut state, 100.0, 50.0, 40.0));
+        assert!((state.layout.scale_percent - 40.0).abs() < 0.001);
+        assert!((state.layout.media_width_mm - 40.0).abs() < 0.01);
+        assert!((state.layout.media_height_mm - 20.0).abs() < 0.01);
+
+        state.layout.origin_x_mm = 2.0;
+        state.layout.origin_y_mm = 3.0;
+        assert!(apply_artwork_height(&mut state, 100.0, 50.0, 10.0));
+        assert!((state.layout.scale_percent - 20.0).abs() < 0.001);
+        assert!((state.layout.media_width_mm - 24.0).abs() < 0.01);
+        assert!((state.layout.media_height_mm - 16.0).abs() < 0.01);
     }
 
     #[test]

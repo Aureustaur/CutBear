@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The right panel folds.** Every section (Cutter Setup, Production, Print &
+  Cut, Saved Jobs, Cut Source and its parts, Placement, Vinyl Layout, About, and
+  the Send stage's Summary, Colours, Batch, Preflight and Destination) is a
+  collapsible header. Placement and Vinyl Layout open by default; the rest start
+  folded.
 - **- and + buttons on the Layout & cut amounts.** Instances across and along,
   Gap, Size, Rotation and Sheet overlap can be nudged with the mouse alone, next
   to the number.
@@ -141,6 +146,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Sizing the artwork sizes its cut area.** Typing a width or height now sets
+  the cut area to the artwork plus its origin margin, so the sheet no longer stays
+  the size of the previous artwork. The Layout & cut toolbar's Artwork size shows
+  the artwork's width and height in the current units and edits the width, instead
+  of showing only a percentage.
 - **Artwork size is editable directly.** Placement now starts with Artwork width
   and Artwork height fields (inches, millimetres, or a percentage of the artwork's
   own size) that change Scale and keep the proportions, so sizing the object no

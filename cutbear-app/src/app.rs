@@ -2473,14 +2473,7 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
         }
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label("Artwork size");
-        changed |= stepped_value(
-            ui,
-            &mut cut.layout.scale_percent,
-            1.0,
-            1.0..=1_000.0,
-            " %",
-        );
+        changed |= cutbear_ui::artwork_size_fields(ui, doc, cut);
         ui.label("Rotation");
         changed |= stepped_value(
             ui,
@@ -2742,6 +2735,7 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
             let sheet = cut
                 .tiling
                 .as_ref()
+                .filter(|tiling| tiling.sheets.len() > 1)
                 .map(|tiling| {
                     format!(
                         "sheet {} of {} · ",
