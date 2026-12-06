@@ -2493,13 +2493,18 @@ impl CutBearState {
         probe.media_width_mm = 1_000_000.0;
         probe.media_height_mm = 1_000_000.0;
         let full = self.build_for_layout(doc, probe)?;
+        // Each tiled sheet is a fresh piece of vinyl, so the single-sheet origin
+        // would only push the rightmost tile past the edge of every sheet.
+        let mut sheet_layout = self.layout;
+        sheet_layout.origin_x_mm = 0.0;
+        sheet_layout.origin_y_mm = 0.0;
         let mut tiled = tile_cut_plan(
             &full.job.polylines,
             full.width_mm,
             full.height_mm,
             full.preview_polylines,
             full.layer_count,
-            self.layout,
+            sheet_layout,
             self.settings,
         )?;
         tiled.warnings = full.warnings;
@@ -8640,6 +8645,7 @@ mod tests {
                 media_height_mm: 52.0,
                 origin_x_mm: 5.0,
                 origin_y_mm: 5.0,
+                tile_oversized: false,
                 ..CutLayout::default()
             },
             ..CutBearState::default()
@@ -8653,6 +8659,43 @@ mod tests {
         state.refresh_preview(&doc);
 
         assert!(state.preview.is_some(), "{:?}", state.preview_error);
+    }
+
+    #[test]
+    fn tiling_copies_ignores_the_single_sheet_origin() {
+        // Six copies of a turned-down artwork are wider than the 101.6 mm cut
+        // area. Tiling must split them into sheets instead of failing because
+        // each 101.6 mm tile also carried the 5 mm origin offset.
+        let mut doc = CanvasDoc::new_blank("Art", 102, 52, None);
+        doc.dpi = 25.4;
+        doc.add_vector_layer(
+            "Square",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 102.0, 52.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let mut state = CutBearState {
+            layout: CutLayout {
+                media_width_mm: 101.6,
+                media_height_mm: 52.0,
+                origin_x_mm: 5.0,
+                origin_y_mm: 5.0,
+                scale_percent: 25.7,
+                copies_x: 6,
+                gap_mm: 3.0,
+                ..CutLayout::default()
+            },
+            ..CutBearState::default()
+        };
+
+        state.refresh_preview(&doc);
+
+        assert_eq!(state.preview_error, None);
+        let tiling = state.tiling.as_ref().expect("the copies tile");
+        assert!(tiling.sheets.len() > 1, "{}", tiling.sheets.len());
     }
 
     #[test]

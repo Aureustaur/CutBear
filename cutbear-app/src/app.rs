@@ -2430,40 +2430,21 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
         ui.label("Instances");
-        changed |= ui
-            .add(
-                egui::DragValue::new(&mut cut.layout.copies_x)
-                    .range(1..=20)
-                    .speed(1.0)
-                    .update_while_editing(false),
-            )
-            .on_hover_text("Copies across the sheet")
-            .changed();
+        changed |= stepped_count(ui, &mut cut.layout.copies_x, 1..=20);
         ui.label("across");
-        changed |= ui
-            .add(
-                egui::DragValue::new(&mut cut.layout.copies_y)
-                    .range(1..=20)
-                    .speed(1.0)
-                    .update_while_editing(false),
-            )
-            .on_hover_text("Copies along the length")
-            .changed();
+        changed |= stepped_count(ui, &mut cut.layout.copies_y, 1..=20);
         ui.label("along");
         ui.separator();
         ui.label("Gap");
         let mut gap = units.from_mm(cut.layout.gap_mm);
         let max_gap = units.from_mm(100.0);
-        if ui
-            .add(
-                egui::DragValue::new(&mut gap)
-                    .range(0.0..=max_gap)
-                    .speed(0.5)
-                    .suffix(format!(" {}", units.suffix())),
-            )
-            .on_hover_text("Distance between neighbouring copies")
-            .changed()
-        {
+        if stepped_value(
+            ui,
+            &mut gap,
+            0.5,
+            0.0..=max_gap,
+            &format!(" {}", units.suffix()),
+        ) {
             cut.layout.gap_mm = units.to_mm(gap);
             changed = true;
         }
@@ -2493,27 +2474,21 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
     });
     ui.horizontal_wrapped(|ui| {
         ui.label("Size");
-        changed |= ui
-            .add(
-                egui::DragValue::new(&mut cut.layout.scale_percent)
-                    .range(1.0..=1_000.0)
-                    .speed(1.0)
-                    .update_while_editing(false)
-                    .suffix(" %"),
-            )
-            .on_hover_text("Scale the whole cut up or down")
-            .changed();
+        changed |= stepped_value(
+            ui,
+            &mut cut.layout.scale_percent,
+            1.0,
+            1.0..=1_000.0,
+            " %",
+        );
         ui.label("Rotation");
-        changed |= ui
-            .add(
-                egui::DragValue::new(&mut cut.layout.rotation_degrees)
-                    .range(-360.0..=360.0)
-                    .speed(1.0)
-                    .update_while_editing(false)
-                    .suffix("°"),
-            )
-            .on_hover_text("Turn the whole job before it is placed on the sheet")
-            .changed();
+        changed |= stepped_value(
+            ui,
+            &mut cut.layout.rotation_degrees,
+            1.0,
+            -360.0..=360.0,
+            "°",
+        );
         if ui.small_button("90°").clicked() {
             cut.layout.rotation_degrees =
                 (cut.layout.rotation_degrees + 90.0).rem_euclid(360.0);
@@ -2543,15 +2518,13 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
         if cut.layout.tile_oversized {
             ui.label("Overlap");
             let mut overlap = units.from_mm(cut.layout.tile_overlap_mm);
-            if ui
-                .add(
-                    egui::DragValue::new(&mut overlap)
-                        .range(0.0..=units.from_mm(100.0))
-                        .speed(0.5)
-                        .suffix(format!(" {}", units.suffix())),
-                )
-                .changed()
-            {
+            if stepped_value(
+                ui,
+                &mut overlap,
+                0.5,
+                0.0..=units.from_mm(100.0),
+                &format!(" {}", units.suffix()),
+            ) {
                 cut.layout.tile_overlap_mm = units.to_mm(overlap);
                 changed = true;
             }
@@ -2624,7 +2597,7 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
 
     let available = ui.available_size();
     let (outer, _) = ui.allocate_exact_size(available, Sense::hover());
-    let sheet_rect = fit_rect(outer.shrink2(vec2(30.0, 34.0)), full_width, sheet_height);
+    let sheet_rect = fit_rect(outer.shrink2(vec2(30.0, 54.0)), full_width, sheet_height);
     let painter = ui.painter_at(outer);
     painter.rect_filled(
         sheet_rect.expand(2.0),
@@ -2734,11 +2707,17 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
         pos2(sheet_rect.center().x, sheet_rect.bottom() + 6.0),
         Align2::CENTER_TOP,
         format!(
-            "{} vinyl · {} cut area · artwork {}",
+            "{} vinyl · {} cut area",
             layout_dimension(units, full_width),
-            layout_dimension(units, cut_width),
-            units.format_pair(art_width_mm, art_height_mm)
+            layout_dimension(units, cut_width)
         ),
+        FontId::proportional(14.0),
+        look::text(ui),
+    );
+    painter.text(
+        pos2(sheet_rect.center().x, sheet_rect.bottom() + 26.0),
+        Align2::CENTER_TOP,
+        format!("artwork {}", units.format_pair(art_width_mm, art_height_mm)),
         FontId::proportional(14.0),
         if artwork_fits { look::text(ui) } else { ERROR },
     );
@@ -2747,6 +2726,59 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
 /// One measurement in the chosen units, e.g. `14.00 in`.
 fn layout_dimension(units: CutUnits, mm: f32) -> String {
     format!("{:.2} {}", units.from_mm(mm), units.suffix())
+}
+
+/// A numeric field with - and + buttons, so the mouse alone can change it.
+fn stepped_value(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    step: f32,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
+) -> bool {
+    let (low, high) = (*range.start(), *range.end());
+    let mut changed = false;
+    if ui.small_button("-").on_hover_text("Decrease").clicked() {
+        *value = (*value - step).clamp(low, high);
+        changed = true;
+    }
+    changed |= ui
+        .add(
+            egui::DragValue::new(value)
+                .range(range)
+                .speed(step)
+                .update_while_editing(false)
+                .suffix(suffix),
+        )
+        .changed();
+    if ui.small_button("+").on_hover_text("Increase").clicked() {
+        *value = (*value + step).clamp(low, high);
+        changed = true;
+    }
+    changed
+}
+
+/// The same stepper for a whole-number count.
+fn stepped_count(ui: &mut egui::Ui, value: &mut u32, range: std::ops::RangeInclusive<u32>) -> bool {
+    let (low, high) = (*range.start(), *range.end());
+    let mut changed = false;
+    if ui.small_button("-").on_hover_text("One fewer").clicked() {
+        *value = (*value).saturating_sub(1).max(low);
+        changed = true;
+    }
+    changed |= ui
+        .add(
+            egui::DragValue::new(value)
+                .range(range)
+                .speed(1.0)
+                .update_while_editing(false),
+        )
+        .changed();
+    if ui.small_button("+").on_hover_text("One more").clicked() {
+        *value = (*value + 1).min(high);
+        changed = true;
+    }
+    changed
 }
 
 /// The artwork's own footprint in millimetres at the current scale and

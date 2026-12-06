@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **- and + buttons on the Layout & cut amounts.** Instances across and along,
+  Gap, Size, Rotation and Sheet overlap can be nudged with the mouse alone, next
+  to the number.
 - **The artwork's own size on the Layout & cut sheet.** The caption under the
   sheet now reads "24.00 in vinyl · 4.00 in cut area · artwork 4.213 x 2.244 in",
   following Scale and Rotation, and turns red when the artwork is larger than the
@@ -485,6 +488,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Tiled jobs failed whenever the origin was not zero.** Every sheet was cut at
+  the full cut-area width and then shifted by the single-sheet origin, so the last
+  tile overflowed and the whole job reported "does not fit" (for example 107 mm on
+  a 101.6 mm cut area) even with Tile oversized ticked. Tiling now ignores the
+  single-sheet origin, because each tiled sheet is a fresh piece of vinyl, and the
+  copies split into sheets instead of erroring.
 - **Placement errors were written in millimetres and hid the origin.** A job
   4.02 in wide refused to fit a 4 in cut area with "cut is 107 x 57 mm", even
   though the view was in inches: the error is now written in the display units,
