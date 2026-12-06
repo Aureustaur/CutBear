@@ -7,7 +7,8 @@
 //! cancellation sends the profile's documented abort (the CAMM-GL III
 //! `ESC.K`, which also clears the cutter's buffer) before the pen-up; a
 //! transport failure just makes a best-effort pen-up. Both flush before the
-//! terminal event is reported.
+//! terminal event is reported. A CAMM-GL III job also tracks the cutter's
+//! reported buffer space and asks for it only when that space runs out.
 
 use std::error::Error;
 use std::fmt;
@@ -353,6 +354,7 @@ fn run_flow<T: Transport>(
     };
 
     for chunks in streams {
+        let mut room = queries_buffer.then(BufferRoom::new);
         let mut chunks = chunks.into_iter();
         let header = chunks.next().expect("encoded job includes a header");
         if cancel.load(Ordering::SeqCst) {
@@ -365,7 +367,7 @@ fn run_flow<T: Transport>(
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
-        match write_chunk(&mut transport, &header, queries_buffer, &cancel) {
+        match write_chunk(&mut transport, &header, room.as_mut(), &cancel) {
             Ok(true) => {}
             Ok(false) => {
                 stop(&mut transport, pen_up, abort, release);
@@ -391,7 +393,7 @@ fn run_flow<T: Transport>(
                 let _ = tx.send(JobEvent::Cancelled(progress));
                 return;
             }
-            match write_chunk(&mut transport, &chunk, queries_buffer, &cancel) {
+            match write_chunk(&mut transport, &chunk, room.as_mut(), &cancel) {
                 Ok(true) => {}
                 Ok(false) => {
                     stop(&mut transport, pen_up, abort, release);
@@ -451,9 +453,10 @@ fn run_job<T: Transport>(
         return;
     }
 
+    let mut room = queries_buffer.then(BufferRoom::new);
     let mut chunks = chunks.into_iter();
     let header = chunks.next().expect("encoded job includes a header");
-    match write_chunk(&mut transport, &header, queries_buffer, &cancel) {
+    match write_chunk(&mut transport, &header, room.as_mut(), &cancel) {
         Ok(true) => {}
         Ok(false) => {
             stop(&mut transport, pen_up, abort, release);
@@ -479,7 +482,7 @@ fn run_job<T: Transport>(
             let _ = tx.send(JobEvent::Cancelled(progress));
             return;
         }
-        match write_chunk(&mut transport, &chunk, queries_buffer, &cancel) {
+        match write_chunk(&mut transport, &chunk, room.as_mut(), &cancel) {
             Ok(true) => {}
             Ok(false) => {
                 stop(&mut transport, pen_up, abort, release);
@@ -540,50 +543,89 @@ fn wait_while_paused(
 fn write_chunk<T: Transport>(
     transport: &mut T,
     chunk: &str,
-    queries_buffer: bool,
+    room: Option<&mut BufferRoom>,
     cancel: &AtomicBool,
 ) -> Result<bool, T::Error> {
-    if queries_buffer && !wait_for_buffer(transport, chunk.len(), cancel)? {
+    let ready = match room {
+        Some(room) => room.wait(transport, chunk.len(), cancel),
+        None => true,
+    };
+    if !ready {
         return Ok(false);
     }
     transport.write_all(chunk.as_bytes())?;
     Ok(true)
 }
 
-/// Waits until the cutter reports room for `bytes` in its I/O buffer.
+/// What the cutter last reported about its free I/O buffer.
 ///
-/// Uses the documented CAMM-GL III `ESC.B` query, whose answer is the free
-/// space in a 1024-byte buffer. A long job therefore waits for the machine
-/// instead of relying only on the serial handshake draining the port. A
-/// transport with no read channel, an unreadable answer, or a machine that
-/// stays full for [`BUFFER_WAIT`] writes immediately and leaves the waiting to
-/// the port's flow control, which is what a profile without the capability
-/// does. Returns `false` when cancellation arrived first.
-fn wait_for_buffer<T: Transport>(
-    transport: &mut T,
-    bytes: usize,
-    cancel: &AtomicBool,
-) -> Result<bool, T::Error> {
-    // A chunk can be larger than the buffer; the machine drains it while it
-    // cuts, so room for one buffer's worth is enough to make progress.
-    let needed = bytes.min(CAMM_GL3_BUFFER_BYTES);
-    let deadline = Instant::now() + BUFFER_WAIT;
-    loop {
-        match transport.query(CAMM_GL3_BUFFER_QUERY)? {
-            None => return Ok(true),
-            Some(response) => match parse_remaining_buffer(&response) {
-                Ok(room) if room >= needed => return Ok(true),
-                Ok(_) => {}
-                Err(_) => return Ok(true),
-            },
+/// The documented CAMM-GL III `ESC.B` query answers with the free bytes of a
+/// 1024-byte buffer. The worker spends that answer by subtracting the bytes it
+/// writes and asks again only when the estimate runs out, so a long job costs
+/// one round trip per bufferful instead of one per path.
+struct BufferRoom {
+    /// Free bytes from the last answer, minus what has been written since.
+    /// Starts at zero, so the first chunk asks before it trusts anything.
+    free: usize,
+    /// Set once the machine cannot be asked: no read channel, an unreadable
+    /// answer, a failed read, or a wait that timed out. The rest of the job
+    /// streams, leaving the wait to the port's own flow control.
+    unavailable: bool,
+}
+
+impl BufferRoom {
+    const fn new() -> Self {
+        Self {
+            free: 0,
+            unavailable: false,
         }
-        if cancel.load(Ordering::SeqCst) {
-            return Ok(false);
+    }
+
+    /// Reserves room for `bytes`, asking the cutter while it reports too
+    /// little.
+    ///
+    /// A chunk can be larger than the buffer; the machine drains it while it
+    /// cuts, so room for one buffer's worth is enough to make progress.
+    /// Returns `false` when cancellation arrived first.
+    fn wait<T: Transport>(&mut self, transport: &mut T, bytes: usize, cancel: &AtomicBool) -> bool {
+        let needed = bytes.min(CAMM_GL3_BUFFER_BYTES);
+        if self.unavailable || self.free >= needed {
+            self.free = self.free.saturating_sub(needed);
+            return true;
         }
-        if Instant::now() >= deadline {
-            return Ok(true);
+        let deadline = Instant::now() + BUFFER_WAIT;
+        loop {
+            match transport.query(CAMM_GL3_BUFFER_QUERY) {
+                Ok(Some(answer)) => match parse_remaining_buffer(&answer) {
+                    Ok(free) => {
+                        self.free = free;
+                        if free >= needed {
+                            self.free -= needed;
+                            return true;
+                        }
+                    }
+                    Err(_) => {
+                        self.unavailable = true;
+                        return true;
+                    }
+                },
+                // A write-only port, or a read that failed or timed out: stop
+                // asking for the rest of this job rather than failing a cut
+                // that may already have paths on the machine.
+                _ => {
+                    self.unavailable = true;
+                    return true;
+                }
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            if Instant::now() >= deadline {
+                self.unavailable = true;
+                return true;
+            }
+            thread::sleep(BUFFER_POLL);
         }
-        thread::sleep(BUFFER_POLL);
     }
 }
 
@@ -1266,22 +1308,44 @@ mod tests {
         }
     }
 
+    /// What [`BufferTransport`] answers the buffer query with.
+    #[derive(Clone, Copy)]
+    enum BufferAnswer {
+        /// Scripted remaining-capacity values.
+        Room,
+        /// Text that is not a byte count.
+        Unreadable,
+        /// A read that fails, as a timed-out serial read does.
+        Failed,
+    }
+
     /// A fake cutter port that answers the CAMM-GL III buffer query from a
     /// scripted list of remaining-capacity values and records every exchange.
     struct BufferTransport {
         log: Arc<Mutex<Vec<String>>>,
         written: Arc<Mutex<Vec<u8>>>,
         room: Arc<Mutex<VecDeque<usize>>>,
+        answer: BufferAnswer,
     }
 
     impl BufferTransport {
         /// Repeats the last scripted value once the list runs out.
         fn with_room(room: impl IntoIterator<Item = usize>) -> Self {
+            Self::with_answer(BufferAnswer::Room, 0).with_script(room)
+        }
+
+        fn with_answer(answer: BufferAnswer, room: usize) -> Self {
             Self {
                 log: Arc::new(Mutex::new(Vec::new())),
                 written: Arc::new(Mutex::new(Vec::new())),
-                room: Arc::new(Mutex::new(room.into_iter().collect())),
+                room: Arc::new(Mutex::new(VecDeque::from([room]))),
+                answer,
             }
+        }
+
+        fn with_script(self, room: impl IntoIterator<Item = usize>) -> Self {
+            *self.room.lock().expect("buffer room poisoned") = room.into_iter().collect();
+            self
         }
     }
 
@@ -1306,18 +1370,36 @@ mod tests {
 
         fn query(&mut self, command: &[u8]) -> Result<Option<String>, String> {
             assert_eq!(command, CAMM_GL3_BUFFER_QUERY);
-            let mut room = self.room.lock().expect("buffer room poisoned");
-            let value = if room.len() > 1 {
-                room.pop_front().expect("scripted buffer room")
-            } else {
-                room.front().copied().unwrap_or(0)
-            };
-            drop(room);
-            self.log
-                .lock()
-                .expect("buffer log poisoned")
-                .push(format!("query {value}"));
-            Ok(Some(format!("{value}\r")))
+            match self.answer {
+                BufferAnswer::Room => {
+                    let mut room = self.room.lock().expect("buffer room poisoned");
+                    let value = if room.len() > 1 {
+                        room.pop_front().expect("scripted buffer room")
+                    } else {
+                        room.front().copied().unwrap_or(0)
+                    };
+                    drop(room);
+                    self.log
+                        .lock()
+                        .expect("buffer log poisoned")
+                        .push(format!("query {value}"));
+                    Ok(Some(format!("{value}\r")))
+                }
+                BufferAnswer::Unreadable => {
+                    self.log
+                        .lock()
+                        .expect("buffer log poisoned")
+                        .push("query ?".to_string());
+                    Ok(Some("not a number\r".to_string()))
+                }
+                BufferAnswer::Failed => {
+                    self.log
+                        .lock()
+                        .expect("buffer log poisoned")
+                        .push("query !".to_string());
+                    Err("read timeout".to_string())
+                }
+            }
         }
     }
 
@@ -1375,6 +1457,84 @@ mod tests {
             written.lock().expect("recording lock poisoned").as_slice(),
             expected.as_bytes(),
             "a transport without a read channel writes straight through"
+        );
+        assert!(matches!(events.last(), Some(JobEvent::Finished(_))));
+    }
+
+    /// How often the fake cutter was asked for its buffer space.
+    fn buffer_queries(log: &Arc<Mutex<Vec<String>>>) -> usize {
+        log.lock()
+            .expect("buffer log poisoned")
+            .iter()
+            .filter(|entry| entry.starts_with("query"))
+            .count()
+    }
+
+    #[test]
+    fn the_buffer_space_is_spent_before_the_cutter_is_asked_again() {
+        let profile = camm_gl3_profile();
+        let job = two_path_job();
+        let transport = BufferTransport::with_room([CAMM_GL3_BUFFER_BYTES]);
+        let log = Arc::clone(&transport.log);
+
+        let handle = spawn_job(profile, job, transport).expect("worker should start");
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        assert_eq!(
+            buffer_queries(&log),
+            1,
+            "a whole buffer of answers covers a short job: {:?}",
+            log.lock().expect("buffer log poisoned")
+        );
+        assert!(matches!(events.last(), Some(JobEvent::Finished(_))));
+    }
+
+    #[test]
+    fn an_unreadable_buffer_answer_streams_the_rest_of_the_job() {
+        let profile = camm_gl3_profile();
+        let job = two_path_job();
+        let expected = encode_job(&profile, &job).expect("job should encode");
+        let transport = BufferTransport::with_answer(BufferAnswer::Unreadable, 0);
+        let log = Arc::clone(&transport.log);
+        let written = Arc::clone(&transport.written);
+
+        let handle = spawn_job(profile, job, transport).expect("worker should start");
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        assert_eq!(buffer_queries(&log), 1, "a garbled answer stops the asking");
+        assert_eq!(
+            written
+                .lock()
+                .expect("buffer recording poisoned")
+                .as_slice(),
+            expected.as_bytes()
+        );
+        assert!(matches!(events.last(), Some(JobEvent::Finished(_))));
+    }
+
+    #[test]
+    fn a_failed_buffer_query_does_not_fail_the_cut() {
+        let profile = camm_gl3_profile();
+        let job = two_path_job();
+        let expected = encode_job(&profile, &job).expect("job should encode");
+        let transport = BufferTransport::with_answer(BufferAnswer::Failed, 0);
+        let log = Arc::clone(&transport.log);
+        let written = Arc::clone(&transport.written);
+
+        let handle = spawn_job(profile, job, transport).expect("worker should start");
+        let events = collect_events(&handle);
+        handle.join().expect("worker should exit cleanly");
+
+        assert_eq!(buffer_queries(&log), 1, "a failed read stops the asking");
+        assert_eq!(
+            written
+                .lock()
+                .expect("buffer recording poisoned")
+                .as_slice(),
+            expected.as_bytes(),
+            "a job that is already cutting keeps streaming"
         );
         assert!(matches!(events.last(), Some(JobEvent::Finished(_))));
     }

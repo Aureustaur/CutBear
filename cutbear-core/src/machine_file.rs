@@ -289,8 +289,8 @@ fn tool_commands_value(value: &str, line: usize) -> Result<ToolCommands, Machine
 
 fn on_off_value(value: &str, line: usize) -> Result<bool, MachineFileError> {
     match value.to_ascii_lowercase().as_str() {
-        "on" | "yes" | "true" => Ok(true),
-        "off" | "no" | "false" => Ok(false),
+        "on" => Ok(true),
+        "off" => Ok(false),
         other => Err(MachineFileError::NotAChoice {
             key: "motor_hold".to_string(),
             value: other.to_string(),

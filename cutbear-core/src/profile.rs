@@ -100,10 +100,13 @@ impl ToolCommands {
     }
 
     /// Parses a machine profile's `tool_commands` value.
+    ///
+    /// Only the two documented keys are accepted, case-insensitively. Extra
+    /// spellings would be guesses a profile author has no way to discover.
     pub fn from_key(key: &str) -> Option<Self> {
         match key.trim().to_ascii_lowercase().as_str() {
-            "sp-and-force" | "sp" | "hpgl" | "hp-gl" => Some(Self::SpAndForce),
-            "camm-gl3" | "cammgl3" | "station" | "!st" => Some(Self::Station),
+            "sp-and-force" => Some(Self::SpAndForce),
+            "camm-gl3" => Some(Self::Station),
             _ => None,
         }
     }
@@ -191,14 +194,23 @@ impl CutterProfile {
     }
 
     /// Whether a long job on this profile waits for documented buffer space.
+    ///
+    /// The `ESC.B` query and the `ESC.K` abort are CAMM-GL III device
+    /// controls, so they belong to the HP-GL stream this build emits for a
+    /// `Station` profile. A machine file that pairs `tool_commands =
+    /// camm-gl3` with another dialect sends neither, because that stream is
+    /// not CAMM-GL III.
     pub const fn queries_buffer(self) -> bool {
-        self.tool_commands.queries_buffer()
+        matches!(self.protocol, Protocol::Hpgl) && self.tool_commands.queries_buffer()
     }
 
     /// The device-control instruction that stops a cancelled job on this
     /// machine, when its manual documents one.
     pub const fn abort_command(self) -> Option<&'static [u8]> {
-        self.tool_commands.abort_command()
+        match self.protocol {
+            Protocol::Hpgl => self.tool_commands.abort_command(),
+            Protocol::Gpgl | Protocol::Dmpl => None,
+        }
     }
 
     /// The motor-hold command this profile's jobs start with, when enabled.
@@ -689,6 +701,11 @@ mod tests {
             Some(ToolCommands::Station)
         );
         assert_eq!(ToolCommands::from_key("klingon"), None);
+        assert_eq!(
+            ToolCommands::from_key("station"),
+            None,
+            "only the documented keys are keys"
+        );
     }
 
     #[test]
@@ -700,6 +717,20 @@ mod tests {
 
         assert!(!profile.sends_force(), "!ST profiles send no force");
         assert_eq!(CAMM1_CM24.tool_commands, ToolCommands::SpAndForce);
+    }
+
+    #[test]
+    fn a_non_hpgl_stream_sends_no_camm_gl3_device_controls() {
+        let gpgl = CutterProfile {
+            protocol: Protocol::Gpgl,
+            tool_commands: ToolCommands::Station,
+            ..CAMM1_CM24
+        };
+
+        assert!(!gpgl.queries_buffer(), "GP-GL has no ESC.B query");
+        assert_eq!(gpgl.abort_command(), None, "GP-GL has no ESC.K abort");
+        assert!(PNC900.queries_buffer());
+        assert_eq!(PNC900.abort_command(), Some(&b"\x1b.K"[..]));
     }
 
     #[test]

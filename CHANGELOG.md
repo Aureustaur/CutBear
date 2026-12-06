@@ -46,13 +46,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Select Tool", numbered from zero — sends no force because the blade force
   is a panel slider, and uses the documented `ESC.B`, `ESC.O` and `ESC.E`
   queries. The CM-12, CM-24 and GX-24 profiles still send `SP` and `!FS`.
-- A CAMM-GL III send asks the cutter how much buffer space is left before each
-  chunk: the documented `ESC.B` query answers with the free bytes of the
-  1024-byte I/O buffer, and a full buffer makes the worker wait and ask again
+- A CAMM-GL III send spends the buffer space its last `ESC.B` answer reported
+  and asks again only when that runs out, so a long job costs one round trip
+  per bufferful instead of one per path. A full buffer makes the worker wait
   instead of relying only on the serial handshake. A transport without a read
-  channel, an unreadable answer, or a cutter that stays full for 30 seconds
-  writes straight through as before, and cancelling a job still stops it while
-  it waits.
+  channel, an unreadable or failed answer, or a cutter that stays full for 30
+  seconds streams on as before, and cancelling a job still stops it while it
+  waits.
 - A `tool_commands` key for machine profile files: `sp-and-force` (the default,
   `SP` and `!FS`) or `camm-gl3`, which selects the tool with `!ST` and sends no
   force at all, for machines whose CAMM-GL III firmware has no force command.
