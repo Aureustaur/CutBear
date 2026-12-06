@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A **Layout** picture in the Send panel: the job drawn to scale under its
+  summary, with the cut-order numbers and travel lines when that view is on and
+  a blade marker that follows the cut simulation slider, so the layout can be
+  checked without leaving the panel.
 - A **Settings** window, opened from the top bar, with three palettes (Dark,
   Midnight and Light), an interface scale from 0.8x to 1.6x for small laptop
   screens and wall displays, and a button that lays the side panels out again

@@ -5518,6 +5518,155 @@ fn show_media_layout(ui: &mut egui::Ui, state: &mut CutBearState) {
     }
 }
 
+/// A small, to-scale picture of the job, so the Send panel shows what the
+/// machine is about to cut without leaving it.
+///
+/// The view follows the artwork rather than the whole vinyl: a small design on
+/// a long roll would otherwise be a speck. The blade marker follows the cut
+/// simulation slider, and the optional cut-order marks match the canvas.
+fn show_layout(ui: &mut egui::Ui, state: &CutBearState) {
+    let paths: &[Polyline] = if let Some(sheet) = state
+        .tiling
+        .as_ref()
+        .and_then(|tiling| tiling.sheets.get(state.sheet_index))
+    {
+        sheet.job.polylines.as_slice()
+    } else if let Some(plan) = state.preview.as_ref() {
+        plan.job.polylines.as_slice()
+    } else {
+        return;
+    };
+    let Some(bounds) = preview_bounds(paths) else {
+        return;
+    };
+
+    section(ui, "Layout");
+    let height = 148.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(3), well_bg(ui));
+
+    let view_width = (bounds[2] - bounds[0]).max(1.0);
+    let view_height = (bounds[3] - bounds[1]).max(1.0);
+    let inner = rect.shrink(10.0);
+    let scale = (inner.width() / view_width).min(inner.height() / view_height);
+    let sheet = egui::Rect::from_center_size(
+        inner.center(),
+        vec2(view_width * scale, view_height * scale),
+    );
+    let project = |point: &Point| {
+        egui::pos2(
+            sheet.min.x + sheet.width() * ((point.x - bounds[0]) / view_width),
+            sheet.max.y - sheet.height() * ((point.y - bounds[1]) / view_height),
+        )
+    };
+
+    let painter = ui.painter_at(rect);
+    let stroke = Stroke::new(1.2, text(ui));
+    for polyline in paths {
+        let points: Vec<egui::Pos2> = layout_points(polyline).iter().map(project).collect();
+        if points.len() >= 2 {
+            painter.add(egui::Shape::line(points, stroke));
+        }
+    }
+
+    if state.show_cut_order {
+        let travel = Stroke::new(1.0, Color32::from_rgb(90, 160, 225));
+        let badge = Color32::from_rgb(70, 140, 210);
+        let mut previous_end = None;
+        for (index, polyline) in paths.iter().enumerate() {
+            let Some(first) = polyline.points.first() else {
+                continue;
+            };
+            let start = project(first);
+            if let Some(previous) = previous_end {
+                painter.line_segment([previous, start], travel);
+            }
+            previous_end = if polyline.closed {
+                Some(start)
+            } else {
+                polyline.points.last().map(project)
+            };
+            if index < 200 {
+                painter.circle_filled(start, 6.0, badge);
+                painter.text(
+                    start,
+                    egui::Align2::CENTER_CENTER,
+                    (index + 1).to_string(),
+                    egui::FontId::proportional(9.0),
+                    Color32::WHITE,
+                );
+            }
+        }
+    }
+
+    if (state.simulating || state.simulation_mm > 0.0)
+        && let Some(head) = point_along(paths, state.simulation_mm)
+    {
+        painter.circle_filled(project(&head), 4.0, accent(ui));
+    }
+
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(format!(
+            "{} of artwork, drawn to scale.",
+            state.units.format_pair(view_width, view_height)
+        ))
+        .small()
+        .color(muted(ui)),
+    );
+}
+
+/// Smallest rectangle around every point, as `[min_x, min_y, max_x, max_y]`.
+fn preview_bounds(polylines: &[Polyline]) -> Option<[f32; 4]> {
+    let mut bounds: Option<[f32; 4]> = None;
+    for point in polylines.iter().flat_map(|polyline| &polyline.points) {
+        bounds = Some(match bounds {
+            Some([min_x, min_y, max_x, max_y]) => [
+                min_x.min(point.x),
+                min_y.min(point.y),
+                max_x.max(point.x),
+                max_y.max(point.y),
+            ],
+            None => [point.x, point.y, point.x, point.y],
+        });
+    }
+    bounds
+}
+
+/// The vertices to draw, with the closing edge included for a closed loop.
+fn layout_points(polyline: &Polyline) -> Vec<Point> {
+    let mut points = polyline.points.clone();
+    if polyline.closed && points.len() > 1 && points.first() != points.last() {
+        points.push(points[0]);
+    }
+    points
+}
+
+/// The point reached after `distance_mm` of cutting along `paths`.
+fn point_along(paths: &[Polyline], distance_mm: f32) -> Option<Point> {
+    let mut remaining = distance_mm.max(0.0);
+    for polyline in paths {
+        for pair in layout_points(polyline).windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            let length = (to.x - from.x).hypot(to.y - from.y);
+            if remaining <= length {
+                let t = if length > 0.0 {
+                    remaining / length
+                } else {
+                    0.0
+                };
+                return Some(Point::new(
+                    from.x + (to.x - from.x) * t,
+                    from.y + (to.y - from.y) * t,
+                ));
+            }
+            remaining -= length;
+        }
+    }
+    None
+}
+
 fn show_simulation(ui: &mut egui::Ui, state: &mut CutBearState) {
     let total = state.simulation_total_mm();
     if total <= 0.0 {
@@ -5746,6 +5895,7 @@ fn show_job(ui: &mut egui::Ui, doc: &CanvasDoc, state: &mut CutBearState) {
         );
     }
 
+    show_layout(ui, state);
     show_simulation(ui, state);
 }
 
@@ -6532,6 +6682,63 @@ mod tests {
         let profile = state.profile();
         assert_eq!(profile.max_media_width_mm, 250.0);
         assert_eq!(profile.max_speed_mm_s, 300);
+    }
+
+    #[test]
+    fn the_layout_bounds_cover_every_point() {
+        let paths = vec![
+            Polyline {
+                points: vec![Point::new(0.0, 0.0), Point::new(10.0, 4.0)],
+                closed: false,
+            },
+            Polyline {
+                points: vec![Point::new(-2.0, 7.0), Point::new(3.0, 1.0)],
+                closed: false,
+            },
+        ];
+
+        assert_eq!(preview_bounds(&paths), Some([-2.0, 0.0, 10.0, 7.0]));
+        assert_eq!(preview_bounds(&[]), None);
+    }
+
+    #[test]
+    fn the_layout_head_walks_the_paths_in_cut_order() {
+        let paths = vec![
+            Polyline {
+                points: vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0)],
+                closed: false,
+            },
+            Polyline {
+                points: vec![Point::new(10.0, 0.0), Point::new(10.0, 5.0)],
+                closed: false,
+            },
+        ];
+
+        assert_eq!(point_along(&paths, 0.0), Some(Point::new(0.0, 0.0)));
+        assert_eq!(point_along(&paths, 5.0), Some(Point::new(5.0, 0.0)));
+        assert_eq!(point_along(&paths, 12.5), Some(Point::new(10.0, 2.5)));
+        assert_eq!(point_along(&paths, 50.0), None);
+    }
+
+    #[test]
+    fn a_closed_layout_path_draws_its_closing_edge() {
+        let path = Polyline {
+            points: vec![
+                Point::new(0.0, 0.0),
+                Point::new(4.0, 0.0),
+                Point::new(4.0, 3.0),
+            ],
+            closed: true,
+        };
+
+        let points = layout_points(&path);
+        assert_eq!(points.len(), 4);
+        assert_eq!(points.first(), points.last());
+        // 7 mm along the two edges, then 4/5 of the 5 mm closing edge.
+        let head =
+            point_along(std::slice::from_ref(&path), 11.0).expect("head on the closing edge");
+        assert!((head.x - 0.8).abs() < 1e-4, "{head:?}");
+        assert!((head.y - 0.6).abs() < 1e-4, "{head:?}");
     }
 
     #[test]
