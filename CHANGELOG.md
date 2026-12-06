@@ -293,6 +293,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The artwork fills behind the blade lines were drawn in document pixels
+  rather than where the job was placed, so a filled copy of the artwork sat
+  mirrored and offset from its own cut lines, and the counters in letters were
+  filled solid. The fills now follow the same flip, scale, origin, mirror, and
+  copy placement as the job, skip counter contours, and stay off while tiling,
+  nesting copies, or print-and-cut alignment moves the geometry.
+
 - The About facts on the welcome screen sat against the left edge of the
   window instead of under the centred title, which pushed the labels and
   values far apart. They now sit in a centred two-column block, and the side

@@ -12,8 +12,8 @@ use cutbear_core::{
     load_pdf, machines_directory, polyline_length,
 };
 use cutbear_plotter::{
-    JobHandle, RasterTraceMode, RasterTraceSettings, SerialTransport, cut_artwork_bounds,
-    cut_layers, spawn_flow, spawn_job_from, trace_layer_pixels,
+    CutLayout, JobHandle, RasterTraceMode, RasterTraceSettings, SerialTransport,
+    cut_artwork_bounds, cut_layers, spawn_flow, spawn_job_from, trace_layer_pixels,
 };
 use cutbear_ui::{
     CutBearAction, CutBearState, CutUnits, MAX_VINYL_WIDTH_MM, SavedQueue, show_cutbear_panel,
@@ -2139,7 +2139,7 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
     // The artwork itself, in its paint colours, so the colours being cut are
     // visible instead of only their outlines. It shares the preview's units so
     // the fill sits exactly under the blade lines.
-    for fill in artwork_fills(doc, cut.layout) {
+    for fill in preview_fills(doc, cut) {
         let color = Color32::from_rgba_unmultiplied(fill.color.r, fill.color.g, fill.color.b, 150);
         for polygon in &fill.polygons {
             if polygon.len() < 3 {
@@ -2383,16 +2383,28 @@ struct ArtworkFill {
 /// Flattens the visible cut layers into preview polygons with their paint
 /// colours, so the canvas can show the artwork as drawn instead of only the
 /// lines the blade follows.
-fn artwork_fills(doc: &CanvasDoc, layout: cutbear_plotter::CutLayout) -> Vec<ArtworkFill> {
-    // Matches `CutPlan::preview_polylines`, which is what the canvas draws the
-    // blade lines from: document pixels at the job scale.
-    let factor = layout.scale_percent.max(0.0) / 100.0;
-    if !factor.is_finite() || factor <= 0.0 {
+fn artwork_fills(doc: &CanvasDoc, layout: CutLayout, art_bounds: [f32; 4]) -> Vec<ArtworkFill> {
+    // `art_bounds` is the cut geometry in document pixels before the job is
+    // flipped onto the media, which is what `CutPlan::preview_polylines`
+    // holds. Placing the fills from the same corner keeps them under the blade
+    // lines the canvas draws in placed millimetres.
+    let scale = layout.scale_percent.max(0.0) / 100.0;
+    if !scale.is_finite() || scale <= 0.0 || !doc.dpi.is_finite() || doc.dpi <= 0.0 {
         return Vec::new();
     }
-    let mut fills = Vec::new();
+    let mm_per_px = 25.4 / doc.dpi * scale;
+    let [min_x, _, max_x, max_y] = art_bounds;
+    // Mirroring happens around the artwork's centre, before it is offset onto
+    // the media, exactly as `finish_plan` does it.
+    let mirror_sum = min_x + max_x;
+    let copies_x = layout.copies_x.max(1);
+    let copies_y = layout.copies_y.max(1);
+    let gap_mm = layout.gap_mm.max(0.0);
+    let copy_width_mm = (max_x - min_x) * mm_per_px;
+    let copy_height_mm = (max_y - art_bounds[1]) * mm_per_px;
     // Preview geometry only: cap the work so a very dense file still paints.
     let mut budget = 60_000usize;
+    let mut fills = Vec::new();
     for info in cut_layers(doc) {
         if !info.visible || !info.cuttable {
             continue;
@@ -2409,18 +2421,86 @@ fn artwork_fills(doc: &CanvasDoc, layout: cutbear_plotter::CutLayout) -> Vec<Art
         let VectorContent::Path { path, .. } = &vector.content else {
             continue;
         };
-        let mut polygons = Vec::new();
+        let mut contours = Vec::new();
         for subpath in &path.subpaths {
-            let polygon =
-                flatten_subpath(&subpath.points, subpath.closed, vector.transform, factor);
+            let polygon = flatten_subpath(&subpath.points, subpath.closed, vector.transform, 1.0);
             if polygon.len() >= 3 && polygon.len() <= budget {
                 budget -= polygon.len();
-                polygons.push(polygon);
+                contours.push(polygon);
             }
         }
-        if !polygons.is_empty() {
-            fills.push(ArtworkFill { color, polygons });
+        // A counter, such as the hole in an A, is a contour wound the other
+        // way; filling it would leave the hole solid.
+        let solid = contours
+            .iter()
+            .map(|contour| polygon_area(contour))
+            .max_by(|left, right| left.abs().total_cmp(&right.abs()))
+            .unwrap_or(0.0)
+            .signum();
+        let solid: Vec<&Vec<[f32; 2]>> = contours
+            .iter()
+            .filter(|contour| solid != 0.0 && polygon_area(contour).signum() == solid)
+            .collect();
+        if solid.is_empty() {
+            continue;
         }
+        for copy_y in 0..copies_y {
+            for copy_x in 0..copies_x {
+                let offset_x = layout.origin_x_mm + copy_x as f32 * (copy_width_mm + gap_mm);
+                let offset_y = layout.origin_y_mm + copy_y as f32 * (copy_height_mm + gap_mm);
+                let polygons = solid
+                    .iter()
+                    .map(|contour| {
+                        contour
+                            .iter()
+                            .map(|[x, y]| {
+                                let x = if layout.mirror_horizontal {
+                                    mirror_sum - x
+                                } else {
+                                    *x
+                                };
+                                [
+                                    offset_x + (x - min_x) * mm_per_px,
+                                    offset_y + (max_y - y) * mm_per_px,
+                                ]
+                            })
+                            .collect()
+                    })
+                    .collect();
+                fills.push(ArtworkFill { color, polygons });
+            }
+        }
+    }
+    fills
+}
+
+/// The signed area of a closed polygon, whose sign gives its winding.
+fn polygon_area(points: &[[f32; 2]]) -> f32 {
+    let mut area = 0.0;
+    for pair in points.windows(2) {
+        area += pair[0][0] * pair[1][1] - pair[1][0] * pair[0][1];
+    }
+    if let (Some(first), Some(last)) = (points.first(), points.last()) {
+        area += last[0] * first[1] - first[0] * last[1];
+    }
+    area * 0.5
+}
+
+/// The artwork fills for the canvas, or nothing when the job is placed per
+/// sheet or copy and one placement would put them somewhere else.
+fn preview_fills(doc: &CanvasDoc, cut: &CutBearState) -> Vec<ArtworkFill> {
+    if cut.tiling.is_some() || cut.layout.nest_copies || cut.print_cut_enabled {
+        return Vec::new();
+    }
+    let Some(plan) = cut.preview.as_ref() else {
+        return Vec::new();
+    };
+    let Some(bounds) = cut_bounds(&plan.preview_polylines) else {
+        return Vec::new();
+    };
+    let mut fills = artwork_fills(doc, cut.layout, bounds);
+    if let Some(Some(rgb)) = cut.color_preview {
+        fills.retain(|fill| (fill.color.r, fill.color.g, fill.color.b) == rgb);
     }
     fills
 }
@@ -3179,8 +3259,31 @@ mod tests {
         );
     }
 
+    /// The bounding box of every polygon in a fill.
+    fn fill_bounds(polygons: &[Vec<[f32; 2]>]) -> [f32; 4] {
+        let mut bounds = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for polygon in polygons {
+            for [x, y] in polygon {
+                bounds[0] = bounds[0].min(*x);
+                bounds[1] = bounds[1].min(*y);
+                bounds[2] = bounds[2].max(*x);
+                bounds[3] = bounds[3].max(*y);
+            }
+        }
+        bounds
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.01
+    }
+
     #[test]
-    fn artwork_fills_map_a_layer_to_its_colour_and_millimetres() {
+    fn artwork_fills_follow_the_job_placement() {
         let mut doc = CanvasDoc::new_blank("Fills", 100, 100, None);
         doc.dpi = 25.4;
         let red = ColorRgba8::from_rgba(254, 0, 2, 255);
@@ -3194,21 +3297,99 @@ mod tests {
             Affine2D::IDENTITY,
         );
 
-        let fills = artwork_fills(&doc, cutbear_plotter::CutLayout::default());
+        // The only cut geometry sits at 10..40 by 20..60 in document pixels, so
+        // the job is flipped and placed from that corner.
+        let fills = artwork_fills(&doc, CutLayout::default(), [10.0, 20.0, 40.0, 60.0]);
 
         assert_eq!(fills.len(), 1);
         assert_eq!((fills[0].color.r, fills[0].color.g), (254, 0));
-        let polygon = &fills[0].polygons[0];
-        let xs: Vec<f32> = polygon.iter().map(|point| point[0]).collect();
-        let ys: Vec<f32> = polygon.iter().map(|point| point[1]).collect();
-        let min_x = xs.iter().copied().fold(f32::INFINITY, f32::min);
-        let max_x = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let min_y = ys.iter().copied().fold(f32::INFINITY, f32::min);
-        let max_y = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        assert!((min_x - 10.0).abs() < 0.01, "{min_x}");
-        assert!((max_x - 40.0).abs() < 0.01, "{max_x}");
-        assert!((min_y - 20.0).abs() < 0.01, "{min_y}");
-        assert!((max_y - 60.0).abs() < 0.01, "{max_y}");
+        let [min_x, min_y, max_x, max_y] = fill_bounds(&fills[0].polygons);
+        assert!(close(min_x, 0.0), "{min_x}");
+        assert!(close(min_y, 0.0), "{min_y}");
+        assert!(close(max_x, 30.0), "{max_x}");
+        assert!(close(max_y, 40.0), "{max_y}");
+    }
+
+    #[test]
+    fn fills_line_up_with_the_blade_lines() {
+        let mut doc = CanvasDoc::new_blank("Fills", 100, 100, None);
+        doc.dpi = 25.4;
+        doc.add_vector_layer(
+            "Square",
+            VectorContent::Path {
+                path: VectorPath::rectangle(10.0, 20.0, 30.0, 40.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::from_rgba(20, 40, 60, 255)),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let selected: Vec<LayerId> = cut_layers(&doc).iter().map(|layer| layer.id).collect();
+        let plan = cutbear_plotter::build_cut_plan(
+            &doc,
+            &selected,
+            CutLayout::default(),
+            CutterSettings::new(80, 100),
+        )
+        .expect("a plan for the square");
+        let bounds = cut_bounds(&plan.preview_polylines).expect("preview bounds");
+        let placed = cut_bounds(&plan.job.polylines).expect("blade bounds");
+
+        let fills = artwork_fills(&doc, CutLayout::default(), bounds);
+
+        let [min_x, min_y, max_x, max_y] = fill_bounds(&fills[0].polygons);
+        assert!(
+            close(min_x, placed[0])
+                && close(min_y, placed[1])
+                && close(max_x, placed[2])
+                && close(max_y, placed[3]),
+            "fill {min_x} {min_y} {max_x} {max_y} vs blades {placed:?}"
+        );
+    }
+
+    #[test]
+    fn a_counter_inside_a_filled_shape_stays_open() {
+        let mut doc = CanvasDoc::new_blank("Ring", 100, 100, None);
+        doc.dpi = 25.4;
+        let square = |points: [[f32; 2]; 4]| VectorSubpath {
+            points: points
+                .iter()
+                .map(|[x, y]| AnchorPoint::corner(*x, *y))
+                .collect(),
+            closed: true,
+        };
+        // A ring: the outer contour one way, its hole wound the other way.
+        let mut path = VectorPath::new();
+        path.subpaths.push(square([
+            [0.0, 0.0],
+            [100.0, 0.0],
+            [100.0, 100.0],
+            [0.0, 100.0],
+        ]));
+        path.subpaths.push(square([
+            [25.0, 25.0],
+            [25.0, 75.0],
+            [75.0, 75.0],
+            [75.0, 25.0],
+        ]));
+        doc.add_vector_layer(
+            "Ring",
+            VectorContent::Path {
+                path,
+                fill: VectorFill::Solid(ColorRgba8::from_rgba(0, 0, 0, 255)),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+
+        let fills = artwork_fills(&doc, CutLayout::default(), [0.0, 0.0, 100.0, 100.0]);
+
+        assert_eq!(
+            fills[0].polygons.len(),
+            1,
+            "the hole is not filled in as a shape"
+        );
+        let [_, _, max_x, _] = fill_bounds(&fills[0].polygons);
+        assert!(close(max_x, 100.0), "the outer contour is the filled one");
     }
 
     #[test]
