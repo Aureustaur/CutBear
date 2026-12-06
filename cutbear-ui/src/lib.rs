@@ -1604,10 +1604,11 @@ impl CutBearState {
         let mut sheets = Vec::with_capacity(total);
         for (position, group) in groups.into_iter().enumerate() {
             let color = group.color.map(|color| (color.r, color.g, color.b));
-            let copies = self.color_quantity(color);
-            let mut layout = self.build_layout();
-            layout.copies_x = copies;
-            layout.copies_y = 1;
+            let layout = self.color_cut_layout(color);
+            let copies = layout
+                .copies_x
+                .max(1)
+                .saturating_mul(layout.copies_y.max(1));
             let mut separated =
                 build_color_cut_plan(doc, &self.layer_roles, layout, self.settings, color)?;
             self.apply_print_cut(&mut separated.plan, layout);
@@ -2201,8 +2202,31 @@ impl CutBearState {
         self.color_quantities
             .get(&color)
             .copied()
-            .unwrap_or(1)
+            .unwrap_or_else(|| self.layout_copy_count())
             .clamp(1, MAX_COLOR_COPIES)
+    }
+
+    /// Total copies the current layout places. A colour job defaults to this
+    /// many copies, so its preview and batch start from the same sheet.
+    fn layout_copy_count(&self) -> u32 {
+        self.layout
+            .copies_x
+            .max(1)
+            .saturating_mul(self.layout.copies_y.max(1))
+    }
+
+    /// The copy layout a colour job will use. The layout's own grid is kept
+    /// while the requested quantity matches its copy count; an explicit
+    /// per-colour quantity lays that many copies in one row, and the preview
+    /// uses the same helper so it always shows what would be queued.
+    fn color_cut_layout(&self, color: Option<(u8, u8, u8)>) -> CutLayout {
+        let mut layout = self.build_layout();
+        let copies = self.color_quantity(color);
+        if copies != self.layout_copy_count() {
+            layout.copies_x = copies;
+            layout.copies_y = 1;
+        }
+        layout
     }
 
     fn set_color_quantity(&mut self, color: Option<(u8, u8, u8)>, copies: u32) {
@@ -2248,10 +2272,9 @@ impl CutBearState {
         if self.tiling.is_some() {
             return Err(PlotterError::TiledColorQueue);
         }
-        // Show the whole copy layout in that colour, not just the colour
-        // queue's per-colour quantity: clicking Simulate used to drop a
-        // 25-copy sheet to a single cut.
-        let layout = self.build_layout();
+        // The same layout the colour batch builds, so Simulate shows exactly
+        // what would be queued for this colour.
+        let layout = self.color_cut_layout(color);
         let copies = layout
             .copies_x
             .max(1)
@@ -8822,6 +8845,71 @@ mod tests {
                 .path_count,
             2
         );
+    }
+
+    #[test]
+    fn colour_preview_and_batch_use_the_same_copy_grid() {
+        let mut doc = CanvasDoc::new_blank("Colour grid", 60, 20, None);
+        doc.add_vector_layer(
+            "Black",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        doc.add_vector_layer(
+            "White",
+            VectorContent::Path {
+                path: VectorPath::rectangle(30.0, 0.0, 10.0, 10.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::WHITE),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let black = Some((0, 0, 0));
+
+        let mut state = CutBearState::default();
+        state.layout.copies_x = 2;
+        state.layout.copies_y = 2;
+        // With no per-colour override, a colour job follows the 2 x 2 layout.
+        assert_eq!(state.color_quantity(black), 4);
+        state
+            .start_color_batch(&doc)
+            .expect("the colour queue should build")
+            .expect("the first colour should be ready");
+        assert_eq!(
+            state.batch.as_ref().expect("a batch").sheets[0]
+                .job
+                .polylines
+                .len(),
+            4
+        );
+        assert!(
+            state.batch.as_ref().expect("a batch").sheets[0]
+                .display_label()
+                .contains("4 copies")
+        );
+        state.preview_color(&doc, black).expect("preview");
+        assert_eq!(state.preview.as_ref().expect("a preview").path_count, 4);
+
+        // An explicit per-colour quantity is used by both preview and batch.
+        state.set_color_quantity(black, 2);
+        state.batch = None;
+        state
+            .start_color_batch(&doc)
+            .expect("the colour queue should build")
+            .expect("the first colour should be ready");
+        assert_eq!(
+            state.batch.as_ref().expect("a batch").sheets[0]
+                .job
+                .polylines
+                .len(),
+            2
+        );
+        state.preview_color(&doc, black).expect("preview");
+        assert_eq!(state.preview.as_ref().expect("a preview").path_count, 2);
     }
 
     #[test]
