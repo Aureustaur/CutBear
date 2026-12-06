@@ -2661,7 +2661,6 @@ pub fn show_about_facts(ui: &mut egui::Ui, host_is_imagebear: bool) {
         RichText::new(
             "Completely local vinyl cutting: artwork in, HPGL out, no account and no cloud calls.",
         )
-        .small()
         .color(THEME_TEXT_MUTED),
     );
     let facts = about_facts(host_is_imagebear);
@@ -2669,8 +2668,8 @@ pub fn show_about_facts(ui: &mut egui::Ui, host_is_imagebear: bool) {
     // on the centred welcome screen it needs an offset to sit under the title.
     // Measure the widest row to find one, which also keeps the two columns
     // lined up on every row.
-    let font_id = egui::TextStyle::Small.resolve(ui.style());
-    let spacing = 12.0;
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let spacing = 14.0;
     let width = |text: &str| {
         ui.painter()
             .layout_no_wrap(text.to_owned(), font_id.clone(), THEME_TEXT)
@@ -2693,14 +2692,14 @@ pub fn show_about_facts(ui: &mut egui::Ui, host_is_imagebear: bool) {
             .spacing([spacing, 2.0])
             .show(ui, |ui| {
                 for (label, value) in facts {
-                    ui.label(RichText::new(label).small().color(THEME_TEXT_MUTED));
-                    ui.label(RichText::new(value).small().color(THEME_TEXT));
+                    ui.label(RichText::new(label).color(THEME_TEXT_MUTED));
+                    ui.label(RichText::new(value).color(THEME_TEXT));
                     ui.end_row();
                 }
             });
     });
     ui.hyperlink_to(
-        RichText::new("github.com/morganlowe/CutBear").small(),
+        RichText::new("github.com/morganlowe/CutBear"),
         "https://github.com/morganlowe/CutBear",
     );
 }

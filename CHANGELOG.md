@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The standalone app sets its own text sizes instead of taking egui's 14 px
+  body: body text is 17 px, buttons 16 px, small text 14 px, and headings
+  24 px, with the welcome screen's buttons, recent list, hints and About
+  facts sized to match. The About facts and the welcome hints no longer use
+  the small style, and the cut-order badges and sheet captions on the canvas
+  are larger.
+
 ## [0.1.6] - 2026-12-06
 
 ### Added

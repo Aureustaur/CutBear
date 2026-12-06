@@ -218,7 +218,17 @@ impl CutBearApp {
         cc.egui_ctx.set_visuals(visuals);
         cc.egui_ctx.style_mut_of(egui::Theme::Dark, |style| {
             style.spacing.item_spacing = vec2(6.0, 4.0);
-            style.spacing.button_padding = vec2(8.0, 4.0);
+            style.spacing.button_padding = vec2(9.0, 5.0);
+            // egui's 14 px body is small on a wide desktop, and the welcome
+            // screen and the panels both read a step too fine at that size.
+            style.text_styles = [
+                (egui::TextStyle::Heading, FontId::proportional(24.0)),
+                (egui::TextStyle::Body, FontId::proportional(17.0)),
+                (egui::TextStyle::Button, FontId::proportional(16.0)),
+                (egui::TextStyle::Small, FontId::proportional(14.0)),
+                (egui::TextStyle::Monospace, FontId::monospace(15.0)),
+            ]
+            .into();
         });
         cc.egui_ctx.set_theme(egui::Theme::Dark);
 
@@ -1412,7 +1422,7 @@ impl CutBearApp {
         let mut trim_requested = false;
         let mut export_requested = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("CutBear").size(22.0).strong().color(ACCENT));
+            ui.label(RichText::new("CutBear").size(24.0).strong().color(ACCENT));
             ui.label(
                 RichText::new("standalone cutter workspace")
                     .small()
@@ -1533,14 +1543,14 @@ impl CutBearApp {
             ui.label(RichText::new("CutBear").size(46.0).strong().color(ACCENT));
             ui.label(
                 RichText::new("Standalone vinyl cutting for ImageBear projects")
-                    .size(15.0)
+                    .size(17.0)
                     .color(TEXT),
             );
             ui.add_space(18.0);
             if ui
                 .add_sized(
-                    [230.0, 36.0],
-                    egui::Button::new(RichText::new("New Project...").size(14.0)),
+                    [270.0, 42.0],
+                    egui::Button::new(RichText::new("New Project...").size(16.0)),
                 )
                 .clicked()
             {
@@ -1549,8 +1559,8 @@ impl CutBearApp {
             ui.add_space(8.0);
             if ui
                 .add_sized(
-                    [230.0, 30.0],
-                    egui::Button::new(RichText::new("Open Project...").size(14.0)),
+                    [270.0, 36.0],
+                    egui::Button::new(RichText::new("Open Project...").size(16.0)),
                 )
                 .clicked()
             {
@@ -1559,8 +1569,8 @@ impl CutBearApp {
             ui.add_space(8.0);
             if ui
                 .add_sized(
-                    [230.0, 30.0],
-                    egui::Button::new(RichText::new("Load Image...").size(14.0)),
+                    [270.0, 36.0],
+                    egui::Button::new(RichText::new("Load Image...").size(16.0)),
                 )
                 .on_hover_text(
                     "Open an image, or a vector file such as SVG or EPS, as a new project; images can be traced straight away",
@@ -1572,7 +1582,7 @@ impl CutBearApp {
             let recent: Vec<PathBuf> = self.recent.existing().cloned().collect();
             if !recent.is_empty() {
                 ui.add_space(16.0);
-                ui.label(RichText::new("Recent files").size(15.0).strong());
+                ui.label(RichText::new("Recent files").size(18.0).strong());
                 ui.add_space(4.0);
                 for path in recent {
                     let name = path
@@ -1581,8 +1591,8 @@ impl CutBearApp {
                         .unwrap_or("Untitled");
                     if ui
                         .add_sized(
-                            [230.0, 26.0],
-                            egui::Button::new(RichText::new(name).size(13.0)),
+                            [270.0, 32.0],
+                            egui::Button::new(RichText::new(name).size(15.0)),
                         )
                         .on_hover_text(path.display().to_string())
                         .clicked()
@@ -1603,7 +1613,7 @@ impl CutBearApp {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!("Watched spool: {}", directory.display()))
-                        .small()
+                        .size(15.0)
                         .color(TEXT_MUTED),
                 )
                 .on_hover_text(
@@ -1614,7 +1624,7 @@ impl CutBearApp {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!("Print endpoint: {uri}"))
-                        .small()
+                        .size(15.0)
                         .color(TEXT_MUTED),
                 )
                 .on_hover_text(
@@ -1626,7 +1636,7 @@ impl CutBearApp {
                 RichText::new(
                     "From ImageBear, use File > Open in CutBear to hand off the current project in one click.",
                 )
-                .small()
+                .size(15.0)
                 .color(TEXT_MUTED),
             );
             ui.add_space(6.0);
@@ -1634,13 +1644,13 @@ impl CutBearApp {
                 RichText::new(
                     "RPSD handoffs keep editable vector, text, and raster layers for tracing.",
                 )
-                .small()
+                .size(15.0)
                 .color(TEXT_MUTED),
             );
 
             // Version and build identity before any project is open.
             ui.add_space(26.0);
-            ui.label(RichText::new("About").size(15.0).strong());
+            ui.label(RichText::new("About").size(18.0).strong());
             ui.add_space(2.0);
             cutbear_ui::show_about_facts(ui, false);
             ui.add_space(18.0);
@@ -2283,7 +2293,7 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
                         start,
                         Align2::CENTER_CENTER,
                         (index + 1).to_string(),
-                        FontId::proportional(9.0),
+                        FontId::proportional(11.0),
                         Color32::WHITE,
                     );
                 }
@@ -2301,7 +2311,7 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
             units.format_pair(sheet_width, sheet_height),
             units.format_pair(cut.layout.media_width_mm, cut.layout.media_height_mm)
         ),
-        FontId::proportional(12.0),
+        FontId::proportional(13.0),
         TEXT_MUTED,
     );
     if cut.tiling.is_some() {
@@ -2313,7 +2323,7 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
                 cut.sheet_index + 1,
                 cut.tiling.as_ref().map_or(0, |tiling| tiling.sheets.len())
             ),
-            FontId::proportional(12.0),
+            FontId::proportional(13.0),
             TEXT_MUTED,
         );
     }
