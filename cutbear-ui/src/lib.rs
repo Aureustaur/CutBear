@@ -5078,7 +5078,20 @@ fn show_preflight(ui: &mut egui::Ui, doc: &CanvasDoc, state: &CutBearState) {
         );
         return;
     }
-    for issue in report.issues.iter().take(8) {
+    // Open-path notes are informational: an open path cuts as a line. Keep them
+    // available but behind a count so the warnings that need a decision lead.
+    let (notes, findings): (Vec<_>, Vec<_>) = report
+        .issues
+        .iter()
+        .partition(|issue| issue.severity == Severity::Info);
+    if findings.is_empty() {
+        ui.label(
+            RichText::new("No warnings to fix; the notes below are informational.")
+                .small()
+                .color(Color32::from_rgb(130, 205, 135)),
+        );
+    }
+    for issue in findings.iter().take(8) {
         let color = match issue.severity {
             Severity::Error => Color32::from_rgb(225, 120, 120),
             Severity::Warning => Color32::from_rgb(225, 160, 80),
@@ -5086,16 +5099,30 @@ fn show_preflight(ui: &mut egui::Ui, doc: &CanvasDoc, state: &CutBearState) {
         };
         ui.label(RichText::new(&issue.message).small().color(color));
     }
-    if report.issues.len() > 8 {
+    if findings.len() > 8 {
         ui.label(
-            RichText::new(format!(
-                "...and {} more finding(s)",
-                report.issues.len() - 8
-            ))
-            .small()
-            .color(muted(ui)),
+            RichText::new(format!("...and {} more warning(s)", findings.len() - 8))
+                .small()
+                .color(muted(ui)),
         );
     }
+    if notes.is_empty() {
+        return;
+    }
+    let all_open = notes.len() == report.open_paths;
+    let label = if all_open {
+        format!("{} open-path note(s) — lines, not errors", notes.len())
+    } else {
+        format!("{} informational note(s)", notes.len())
+    };
+    egui::CollapsingHeader::new(RichText::new(label).small().color(muted(ui)))
+        .id_salt("cutbear_preflight_open_notes")
+        .default_open(false)
+        .show(ui, |ui| {
+            for issue in &notes {
+                ui.label(RichText::new(&issue.message).small().color(muted(ui)));
+            }
+        });
 }
 
 /// Save, load, and delete named CutBear repeat jobs. Returns whether a job was

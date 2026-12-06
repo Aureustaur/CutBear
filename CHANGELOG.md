@@ -93,6 +93,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Preflight now leads with the warnings that need a decision and keeps the
+  informational open-path notes behind a collapsed **"N open-path note(s)"**
+  count, so the list no longer reads as a wall of errors. Nothing is hidden:
+  opening the count lists every note.
 - The side panels open at a share of the window (17% design, 25% cutter, held
   between their minimum widths and 340/470 points) instead of a fixed 280 and
   390, so a laptop panel and a wide display both open with a sensible split.
