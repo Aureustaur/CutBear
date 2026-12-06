@@ -79,9 +79,9 @@ pub use print_cut::{
 };
 pub use production::{CleanupOptions, ProductionReport, ProductionSettings, apply_production};
 pub use profile::{
-    CAMM1_CM12, CAMM1_CM24, CAMM1_GX24, CUSTOM_CUTTER_ID, CUTTER_PROFILES, CustomCutter,
-    CutterLimits, CutterProfile, CutterSelection, CutterSettings, PNC900, ToolCommands,
-    cutter_profile,
+    BladeOffset, CAMM1_CM12, CAMM1_CM24, CAMM1_GX24, CUSTOM_CUTTER_ID, CUTTER_PROFILES,
+    CustomCutter, CutterLimits, CutterProfile, CutterSelection, CutterSettings, PNC900,
+    ToolCommands, cutter_profile,
 };
 pub use protocols::{Protocol, ProtocolError, encode_protocol, encode_protocol_chunks};
 pub use serial::{CM24_SERIAL_CONFIG, SerialConfig, SerialFlowControl, SerialParity};

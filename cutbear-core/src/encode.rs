@@ -372,16 +372,19 @@ mod tests {
             );
         }
 
-        // A GP-GL profile that asks for the host offset still sends nothing,
-        // because `!ZO` belongs to the HP-GL stream.
-        let gpgl = CutterProfile {
-            protocol: Protocol::Gpgl,
-            blade_offset: BladeOffset::Host,
-            ..CAMM1_CM24
-        };
-        let stream =
-            encode_protocol(Protocol::Gpgl, &gpgl, &square_job()).expect("GP-GL job should encode");
-        assert!(!stream.contains("!ZO"), "GP-GL stream: {stream}");
+        // A profile that asks for the host offset still sends nothing when
+        // its stream is not HP-GL, because `!ZO` belongs to that dialect.
+        for protocol in [Protocol::Gpgl, Protocol::Dmpl] {
+            let profile = CutterProfile {
+                protocol,
+                blade_offset: BladeOffset::Host,
+                ..CAMM1_CM24
+            };
+            assert_eq!(profile.blade_offset_command(), None, "{protocol:?}");
+            let stream = encode_protocol(protocol, &profile, &square_job())
+                .expect("non-HP-GL job should encode");
+            assert!(!stream.contains("!ZO"), "{protocol:?} stream: {stream}");
+        }
     }
 
     #[test]

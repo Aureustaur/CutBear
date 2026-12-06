@@ -73,7 +73,7 @@ pub struct SavedProfile {
     #[serde(default)]
     pub motor_hold: bool,
     #[serde(default)]
-    pub blade_offset: cutbear_core::profile::BladeOffset,
+    pub blade_offset: cutbear_core::BladeOffset,
     pub setup_note: String,
 }
 

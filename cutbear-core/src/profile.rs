@@ -236,34 +236,39 @@ impl CutterProfile {
         self.protocol.sends_force() && self.tool_commands.sends_force()
     }
 
+    /// Whether this profile's jobs are written as HP-GL.
+    ///
+    /// The CAMM-GL III device controls below (`ESC.B`, `ESC.K`, `!MC`, `!ZO`)
+    /// only exist in that stream, so this is the single gate every one of
+    /// them goes through.
+    const fn is_hpgl(self) -> bool {
+        matches!(self.protocol, Protocol::Hpgl)
+    }
+
     /// Whether a long job on this profile waits for documented buffer space.
     ///
-    /// The `ESC.B` query and the `ESC.K` abort are CAMM-GL III device
-    /// controls, so they belong to the HP-GL stream this build emits for a
-    /// `Station` profile. A machine file that pairs `tool_commands =
-    /// camm-gl3` with another dialect sends neither, because that stream is
-    /// not CAMM-GL III.
+    /// A machine file that pairs `tool_commands = camm-gl3` with another
+    /// dialect sends no `ESC.B`, because that stream is not CAMM-GL III.
     pub const fn queries_buffer(self) -> bool {
-        matches!(self.protocol, Protocol::Hpgl) && self.tool_commands.queries_buffer()
+        self.is_hpgl() && self.tool_commands.queries_buffer()
     }
 
     /// The device-control instruction that stops a cancelled job on this
     /// machine, when its manual documents one.
     pub const fn abort_command(self) -> Option<&'static [u8]> {
-        match self.protocol {
-            Protocol::Hpgl => self.tool_commands.abort_command(),
-            Protocol::Gpgl | Protocol::Dmpl => None,
+        if self.is_hpgl() {
+            self.tool_commands.abort_command()
+        } else {
+            None
         }
     }
 
     /// The command that turns the cutter's own blade-offset compensation off,
     /// when the profile asked for it.
     ///
-    /// `!ZO` is a CAMM-GL III instruction, so it only rides an HP-GL stream,
-    /// and only for a profile whose machine file says `blade_offset = host`.
+    /// Only a profile whose machine file says `blade_offset = host` sends it.
     pub const fn blade_offset_command(self) -> Option<&'static [u8]> {
-        if matches!(self.protocol, Protocol::Hpgl) && matches!(self.blade_offset, BladeOffset::Host)
-        {
+        if self.is_hpgl() && matches!(self.blade_offset, BladeOffset::Host) {
             Some(CAMM_GL3_BLADE_OFFSET_OFF_COMMAND)
         } else {
             None
@@ -275,7 +280,7 @@ impl CutterProfile {
     /// Only a profile that asked for `motor_hold` sends one, and only on the
     /// CAMM-GL III dialect whose manual documents `!MC`.
     pub const fn motor_hold_command(self) -> Option<&'static [u8]> {
-        if self.motor_hold && matches!(self.protocol, Protocol::Hpgl) {
+        if self.is_hpgl() && self.motor_hold {
             Some(CAMM_GL3_MOTOR_HOLD_COMMAND)
         } else {
             None
@@ -284,7 +289,7 @@ impl CutterProfile {
 
     /// The motor-release command written after the last path of a held job.
     pub const fn motor_release_command(self) -> Option<&'static [u8]> {
-        if self.motor_hold && matches!(self.protocol, Protocol::Hpgl) {
+        if self.is_hpgl() && self.motor_hold {
             Some(CAMM_GL3_MOTOR_RELEASE_COMMAND)
         } else {
             None
