@@ -171,6 +171,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   button, so the operator swaps vinyl and confirms instead of previewing each
   colour by hand. Copies per colour still apply, and every colour starts from
   the same origin with the layout and settings captured when the queue started.
+- The canvas shows the artwork, not empty sheet. The preview now zooms to the
+  cut geometry with a small margin instead of drawing a small design as a speck
+  in the middle of a 310 × 510 mm sheet, and every cut layer is painted under
+  its cut lines in its own fill colour. A black-and-red design therefore reads
+  as black letters and a red heart within one screen, while the blade lines stay
+  on top.
 - EPS colour separation. Each paint colour in a PostScript file becomes its own
   layer with that colour as its fill, so a black-and-red design arrives as two
   colour groups the cutter panel can preview and send one at a time, or all

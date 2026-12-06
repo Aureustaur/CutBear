@@ -1998,13 +1998,16 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
         ui.label(RichText::new(error).color(ERROR));
     }
 
+    // The view follows the job, not the whole sheet: a small design on a big
+    // vinyl would otherwise be a speck in empty space.
+    let art_bounds = paths.and_then(cut_bounds);
+    let view = content_view(art_bounds, sheet_width, sheet_height);
+    let view_width = (view[2] - view[0]).max(1.0);
+    let view_height = (view[3] - view[1]).max(1.0);
+
     let available = ui.available_size();
     let (outer, _) = ui.allocate_exact_size(available, Sense::hover());
-    let sheet_rect = fit_rect(
-        outer.shrink2(vec2(36.0, 24.0)),
-        sheet_width.max(1.0),
-        sheet_height.max(1.0),
-    );
+    let sheet_rect = fit_rect(outer.shrink2(vec2(36.0, 24.0)), view_width, view_height);
     let painter = ui.painter_at(sheet_rect.expand(12.0));
     painter.rect_filled(
         sheet_rect.expand(2.0),
@@ -2018,15 +2021,41 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
         egui::StrokeKind::Inside,
     );
 
-    let step = if sheet_width.max(sheet_height) <= 700.0 {
+    let project = |x: f32, y: f32| {
+        pos2(
+            sheet_rect.min.x + sheet_rect.width() * ((x - view[0]) / view_width),
+            sheet_rect.max.y - sheet_rect.height() * ((y - view[1]) / view_height),
+        )
+    };
+
+    // The artwork itself, in its paint colours, so the colours being cut are
+    // visible instead of only their outlines. It shares the preview's units so
+    // the fill sits exactly under the blade lines.
+    for fill in artwork_fills(doc, cut.layout) {
+        let color = Color32::from_rgba_unmultiplied(fill.color.r, fill.color.g, fill.color.b, 150);
+        for polygon in &fill.polygons {
+            if polygon.len() < 3 {
+                continue;
+            }
+            let points: Vec<egui::Pos2> = polygon.iter().map(|[x, y]| project(*x, *y)).collect();
+            painter.add(egui::Shape::Path(egui::epaint::PathShape {
+                points,
+                closed: true,
+                fill: color,
+                stroke: Stroke::NONE.into(),
+            }));
+        }
+    }
+
+    let step = if view_width.max(view_height) <= 700.0 {
         10.0
     } else {
         50.0
     };
     let grid = Stroke::new(0.5, Color32::from_rgb(190, 189, 182));
-    let mut x = step;
-    while x < sheet_width {
-        let screen_x = sheet_rect.min.x + sheet_rect.width() * (x / sheet_width);
+    let mut x = (view[0] / step).ceil() * step;
+    while x < view[2] {
+        let screen_x = project(x, 0.0).x;
         painter.line_segment(
             [
                 pos2(screen_x, sheet_rect.min.y),
@@ -2036,9 +2065,9 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
         );
         x += step;
     }
-    let mut y = step;
-    while y < sheet_height {
-        let screen_y = sheet_rect.max.y - sheet_rect.height() * (y / sheet_height);
+    let mut y = (view[1] / step).ceil() * step;
+    while y < view[3] {
+        let screen_y = project(0.0, y).y;
         painter.line_segment(
             [
                 pos2(sheet_rect.min.x, screen_y),
@@ -2050,12 +2079,7 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
     }
 
     if let Some(polylines) = paths {
-        let project = |point: &Point| {
-            pos2(
-                sheet_rect.min.x + sheet_rect.width() * (point.x / sheet_width),
-                sheet_rect.max.y - sheet_rect.height() * (point.y / sheet_height),
-            )
-        };
+        let project_point = |point: &Point| project(point.x, point.y);
         let simulating = cut.simulating || cut.simulation_mm > 0.0;
         let base_stroke = if simulating {
             Stroke::new(1.3, Color32::from_rgb(165, 162, 150))
@@ -2063,7 +2087,8 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
             Stroke::new(1.6, Color32::from_rgb(30, 30, 28))
         };
         for polyline in polylines {
-            let points: Vec<egui::Pos2> = display_points(polyline).iter().map(project).collect();
+            let points: Vec<egui::Pos2> =
+                display_points(polyline).iter().map(project_point).collect();
             if points.len() >= 2 {
                 painter.add(egui::Shape::line(points, base_stroke));
             }
@@ -2076,11 +2101,11 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
             for polyline in polylines {
                 let (prefix, head) = polyline_prefix(polyline, remaining);
                 if prefix.len() >= 2 {
-                    let points: Vec<egui::Pos2> = prefix.iter().map(project).collect();
+                    let points: Vec<egui::Pos2> = prefix.iter().map(project_point).collect();
                     painter.add(egui::Shape::line(points, done_stroke));
                 }
                 if let Some(head) = head {
-                    painter.circle_filled(project(&head), 4.0, cutter);
+                    painter.circle_filled(project_point(&head), 4.0, cutter);
                 }
                 remaining -= polyline_length(polyline);
             }
@@ -2094,14 +2119,14 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
                 let Some(first) = polyline.points.first() else {
                     continue;
                 };
-                let start = project(first);
+                let start = project_point(first);
                 if let Some(previous) = previous_end {
                     painter.line_segment([previous, start], travel);
                 }
                 previous_end = if polyline.closed {
                     Some(start)
                 } else {
-                    polyline.points.last().map(project)
+                    polyline.points.last().map(project_point)
                 };
                 if index < 200 {
                     painter.circle_filled(start, 7.0, badge);
@@ -2207,6 +2232,148 @@ fn write_capture(
 }
 
 /// Fits `width_mm` by `height_mm` inside `available`, preserving the aspect.
+/// The millimetre bounds of the cut geometry, with the handles folded in.
+fn cut_bounds(polylines: &[Polyline]) -> Option<[f32; 4]> {
+    let mut bounds: Option<[f32; 4]> = None;
+    for polyline in polylines {
+        for point in &polyline.points {
+            if !point.x.is_finite() || !point.y.is_finite() {
+                continue;
+            }
+            bounds = Some(match bounds {
+                None => [point.x, point.y, point.x, point.y],
+                Some([x0, y0, x1, y1]) => [
+                    x0.min(point.x),
+                    y0.min(point.y),
+                    x1.max(point.x),
+                    y1.max(point.y),
+                ],
+            });
+        }
+    }
+    bounds
+}
+
+/// The view rectangle in millimetres: the artwork with a small margin, or the
+/// whole sheet when there is nothing to draw.
+fn content_view(art: Option<[f32; 4]>, sheet_width: f32, sheet_height: f32) -> [f32; 4] {
+    match art {
+        Some([x0, y0, x1, y1]) if x1 > x0 && y1 > y0 => {
+            let margin = ((x1 - x0).max(y1 - y0) * 0.06).max(1.0);
+            [x0 - margin, y0 - margin, x1 + margin, y1 + margin]
+        }
+        _ => [0.0, 0.0, sheet_width, sheet_height],
+    }
+}
+
+/// One layer's outlines in millimetres, ready to fill in its paint colour.
+struct ArtworkFill {
+    color: ColorRgba8,
+    polygons: Vec<Vec<[f32; 2]>>,
+}
+
+/// Flattens the visible cut layers into preview polygons with their paint
+/// colours, so the canvas can show the artwork as drawn instead of only the
+/// lines the blade follows.
+fn artwork_fills(doc: &CanvasDoc, layout: cutbear_plotter::CutLayout) -> Vec<ArtworkFill> {
+    // Matches `CutPlan::preview_polylines`, which is what the canvas draws the
+    // blade lines from: document pixels at the job scale.
+    let factor = layout.scale_percent.max(0.0) / 100.0;
+    if !factor.is_finite() || factor <= 0.0 {
+        return Vec::new();
+    }
+    let mut fills = Vec::new();
+    // Preview geometry only: cap the work so a very dense file still paints.
+    let mut budget = 60_000usize;
+    for info in cut_layers(doc) {
+        if !info.visible || !info.cuttable {
+            continue;
+        }
+        let Some(color) = info.color else {
+            continue;
+        };
+        let Some(layer) = doc.layer(info.id) else {
+            continue;
+        };
+        let LayerKind::Vector(vector) = &layer.kind else {
+            continue;
+        };
+        let VectorContent::Path { path, .. } = &vector.content else {
+            continue;
+        };
+        let mut polygons = Vec::new();
+        for subpath in &path.subpaths {
+            let polygon =
+                flatten_subpath(&subpath.points, subpath.closed, vector.transform, factor);
+            if polygon.len() >= 3 && polygon.len() <= budget {
+                budget -= polygon.len();
+                polygons.push(polygon);
+            }
+        }
+        if !polygons.is_empty() {
+            fills.push(ArtworkFill { color, polygons });
+        }
+    }
+    fills
+}
+
+/// Samples one path's cubic segments into one preview polygon.
+fn flatten_subpath(
+    points: &[AnchorPoint],
+    closed: bool,
+    transform: Affine2D,
+    factor: f32,
+) -> Vec<[f32; 2]> {
+    const STEPS: usize = 12;
+    let map = |x: f32, y: f32| {
+        let mapped = transform.transform_point([x, y]);
+        [mapped[0] * factor, mapped[1] * factor]
+    };
+    let mut polygon = Vec::new();
+    for pair in points.windows(2) {
+        let from = pair[0];
+        let to = pair[1];
+        polygon.push(map(from.pos[0], from.pos[1]));
+        for step in 1..STEPS {
+            let t = step as f32 / STEPS as f32;
+            let point = cubic_at(from.pos, from.handle_out, to.handle_in, to.pos, t);
+            polygon.push(map(point[0], point[1]));
+        }
+    }
+    if let Some(last) = points.last() {
+        polygon.push(map(last.pos[0], last.pos[1]));
+        if closed && let Some(first) = points.first() {
+            for step in 1..STEPS {
+                let t = step as f32 / STEPS as f32;
+                let point = cubic_at(last.pos, last.handle_out, first.handle_in, first.pos, t);
+                polygon.push(map(point[0], point[1]));
+            }
+        }
+    }
+    polygon
+}
+
+/// The point at `t` along one cubic Bezier segment.
+fn cubic_at(
+    start: [f32; 2],
+    control_out: [f32; 2],
+    control_in: [f32; 2],
+    end: [f32; 2],
+    t: f32,
+) -> [f32; 2] {
+    let u = 1.0 - t;
+    [
+        u * u * u * start[0]
+            + 3.0 * u * u * t * control_out[0]
+            + 3.0 * u * t * t * control_in[0]
+            + t * t * t * end[0],
+        u * u * u * start[1]
+            + 3.0 * u * u * t * control_out[1]
+            + 3.0 * u * t * t * control_in[1]
+            + t * t * t * end[1],
+    ]
+}
+
 fn fit_rect(available: egui::Rect, width_mm: f32, height_mm: f32) -> egui::Rect {
     let scale = (available.width() / width_mm).min(available.height() / height_mm);
     let size = vec2(width_mm * scale, height_mm * scale);
@@ -2840,6 +3007,73 @@ mod tests {
         assert!(app.cut.continue_batch().is_some());
         assert_eq!(app.cut.batch_resume_from(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_canvas_view_follows_the_artwork() {
+        let view = content_view(Some([28.0, 14.0, 400.0, 195.0]), 310.0, 510.0);
+        assert!(
+            view[0] < 28.0 && view[1] < 14.0,
+            "a margin is added: {view:?}"
+        );
+        assert!(view[2] > 400.0 && view[3] > 195.0, "{view:?}");
+        assert!(
+            view[3] - view[1] < 250.0,
+            "the view is the artwork, not the 510 mm sheet: {view:?}"
+        );
+
+        assert_eq!(
+            content_view(None, 310.0, 510.0),
+            [0.0, 0.0, 310.0, 510.0],
+            "an empty sheet keeps the whole media in view"
+        );
+    }
+
+    #[test]
+    fn artwork_fills_map_a_layer_to_its_colour_and_millimetres() {
+        let mut doc = CanvasDoc::new_blank("Fills", 100, 100, None);
+        doc.dpi = 25.4;
+        let red = ColorRgba8::from_rgba(254, 0, 2, 255);
+        doc.add_vector_layer(
+            "Red",
+            VectorContent::Path {
+                path: VectorPath::rectangle(10.0, 20.0, 30.0, 40.0, 0.0),
+                fill: VectorFill::Solid(red),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+
+        let fills = artwork_fills(&doc, cutbear_plotter::CutLayout::default());
+
+        assert_eq!(fills.len(), 1);
+        assert_eq!((fills[0].color.r, fills[0].color.g), (254, 0));
+        let polygon = &fills[0].polygons[0];
+        let xs: Vec<f32> = polygon.iter().map(|point| point[0]).collect();
+        let ys: Vec<f32> = polygon.iter().map(|point| point[1]).collect();
+        let min_x = xs.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_x = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let min_y = ys.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_y = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_x - 10.0).abs() < 0.01, "{min_x}");
+        assert!((max_x - 40.0).abs() < 0.01, "{max_x}");
+        assert!((min_y - 20.0).abs() < 0.01, "{min_y}");
+        assert!((max_y - 60.0).abs() < 0.01, "{max_y}");
+    }
+
+    #[test]
+    fn cut_bounds_cover_every_polyline() {
+        let polyline = |points: [Point; 2]| Polyline {
+            points: points.to_vec(),
+            closed: false,
+        };
+        let polylines = vec![
+            polyline([Point::new(5.0, 7.0), Point::new(9.0, 3.0)]),
+            polyline([Point::new(2.0, 8.0), Point::new(6.0, 1.0)]),
+        ];
+
+        assert_eq!(cut_bounds(&polylines), Some([2.0, 1.0, 9.0, 8.0]));
+        assert_eq!(cut_bounds(&[]), None);
     }
 
     #[test]

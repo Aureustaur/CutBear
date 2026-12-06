@@ -303,7 +303,9 @@ Implemented in this repository:
   as both edges of its visible band, not as a line down the middle. Visible
   through-cut layers can be grouped by fill or stroke colour into one
   operator-confirmed job per colour, with a vinyl swap between jobs, while
-  oversized artwork stays with its tiled sheets instead. **Cut all colours**
+  oversized artwork stays with its tiled sheets instead. The canvas zooms to
+  the cut geometry and paints each cut layer in its fill colour under the blade
+  lines, so a black-and-red design is recognisable at a glance. **Cut all colours**
   queues the whole order in colour order in one click and names each colour and
   its place ("Colour 2 of 2 · Black") at every prompt, so no colour needs
   previewing by hand. Each colour can request 1–50 copies and be previewed on
