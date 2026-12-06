@@ -4,8 +4,6 @@
 //! of looks and repaint every surface at once. Panels ask for a colour by role
 //! (`text()`, `muted()`, `accent()`) rather than naming a constant.
 
-use std::sync::RwLock;
-
 use egui::{Color32, Stroke};
 use serde::{Deserialize, Serialize};
 
@@ -102,57 +100,88 @@ impl PaletteId {
     }
 }
 
-static ACTIVE: RwLock<Palette> = RwLock::new(DARK);
-
-/// The palette every panel and the app chrome currently draw with.
-pub fn palette() -> Palette {
-    *ACTIVE.read().unwrap_or_else(|error| error.into_inner())
+/// The palette lives in the egui context, so two contexts in one process — a
+/// dock and the standalone window, or two tests running side by side — cannot
+/// see each other's look.
+fn palette_id() -> egui::Id {
+    egui::Id::unique("cutbear.theme.palette")
 }
 
-/// Switches the look. The caller repaints, so the next frame uses it.
-pub fn set_palette(next: Palette) {
-    *ACTIVE.write().unwrap_or_else(|error| error.into_inner()) = next;
+/// The palette this context draws with.
+pub fn palette(ctx: &egui::Context) -> Palette {
+    ctx.data(|data| data.get_temp::<Palette>(palette_id()))
+        .unwrap_or(DARK)
+}
+
+/// Switches the look for one context. The caller repaints, so the next frame
+/// uses it.
+pub fn set(ctx: &egui::Context, next: Palette) {
+    ctx.data_mut(|data| data.insert_temp(palette_id(), next));
+}
+
+/// Anything a colour can be read from: a context, or a panel that knows its
+/// own context.
+pub trait InContext {
+    /// The egui context this is drawn in.
+    fn egui_context(&self) -> &egui::Context;
+}
+
+impl InContext for egui::Context {
+    fn egui_context(&self) -> &egui::Context {
+        self
+    }
+}
+
+impl InContext for egui::Ui {
+    fn egui_context(&self) -> &egui::Context {
+        self.ctx()
+    }
+}
+
+/// The palette of whatever is drawing.
+pub fn look(source: &impl InContext) -> Palette {
+    palette(source.egui_context())
 }
 
 /// Primary text.
-pub fn text() -> Color32 {
-    palette().text
+pub fn text(source: &impl InContext) -> Color32 {
+    look(source).text
 }
 
 /// Secondary text, hints, and units.
-pub fn muted() -> Color32 {
-    palette().muted
+pub fn muted(source: &impl InContext) -> Color32 {
+    look(source).muted
 }
 
 /// Panel borders and separators.
-pub fn border() -> Color32 {
-    palette().border
+pub fn border(source: &impl InContext) -> Color32 {
+    look(source).border
 }
 
 /// Window bars, panels and dialogs.
-pub fn bar_bg() -> Color32 {
-    palette().bar_bg
+pub fn bar_bg(source: &impl InContext) -> Color32 {
+    look(source).bar_bg
 }
 
 /// The artwork canvas behind the sheet.
-pub fn canvas_bg() -> Color32 {
-    palette().canvas_bg
+pub fn canvas_bg(source: &impl InContext) -> Color32 {
+    look(source).canvas_bg
 }
 
 /// Text field and well backgrounds.
-pub fn well_bg() -> Color32 {
-    palette().well_bg
+pub fn well_bg(source: &impl InContext) -> Color32 {
+    look(source).well_bg
 }
 
 /// The CutBear orange used for the title, marks and selections.
-pub fn accent() -> Color32 {
-    palette().accent
+pub fn accent(source: &impl InContext) -> Color32 {
+    look(source).accent
 }
 
 /// Points egui's own widgets at the palette, so buttons, pickers, windows and
 /// scroll bars match the panels they sit in.
 pub fn apply(ctx: &egui::Context) {
-    let palette = palette();
+    let palette = palette(ctx);
     let mut visuals = if palette.dark {
         egui::Visuals::dark()
     } else {
@@ -211,12 +240,22 @@ mod tests {
     }
 
     #[test]
-    fn the_active_palette_can_be_switched_and_read_back() {
-        let original = palette();
-        set_palette(PaletteId::Light.palette());
-        assert_eq!(text(), PaletteId::Light.palette().text);
-        assert!(!palette().dark);
-        set_palette(original);
-        assert_eq!(palette(), original);
+    fn each_context_keeps_its_own_palette() {
+        let first = egui::Context::default();
+        let second = egui::Context::default();
+        assert_eq!(
+            palette(&first),
+            DARK,
+            "a fresh context opens on the default"
+        );
+
+        set(&first, PaletteId::Light.palette());
+        assert_eq!(text(&first), PaletteId::Light.palette().text);
+        assert!(!palette(&first).dark);
+        assert_eq!(
+            palette(&second),
+            DARK,
+            "a palette change must not leak into another context"
+        );
     }
 }

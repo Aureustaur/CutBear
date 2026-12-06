@@ -80,7 +80,7 @@ const MAX_SCALE: f32 = 1.6;
 /// Points egui, the panels, and the app's own colours at one look.
 fn apply_look(ctx: &egui::Context, settings: &UiSettings) {
     let palette = settings.palette.palette();
-    look::set_palette(palette);
+    look::set(ctx, palette);
     ctx.set_theme(if palette.dark {
         egui::Theme::Dark
     } else {
@@ -597,7 +597,7 @@ impl CutBearApp {
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.set_min_width(450.0);
-                ui.label(RichText::new(file_name).size(16.0).strong().color(look::text()));
+                ui.label(RichText::new(file_name).size(16.0).strong().color(look::text(ui)));
                 let loaded = dialog.source_layer.is_some();
                 ui.label(
                     RichText::new(if loaded {
@@ -606,7 +606,7 @@ impl CutBearApp {
                         "This file has pixels, not cutter paths. CutBear can convert it here before adding it to the project."
                     })
                     .small()
-                    .color(look::muted()),
+                    .color(look::muted(ui)),
                 );
                 if let Some(companion) = &dialog.companion {
                     let name = companion
@@ -617,14 +617,14 @@ impl CutBearApp {
                     ui.label(
                         RichText::new(format!("Vector companion: {name}"))
                             .strong()
-                            .color(look::accent()),
+                            .color(look::accent(ui)),
                     );
                     ui.label(
                         RichText::new(
                             "The companion holds the artwork's true curves. Import it to cut those curves instead of tracing this image.",
                         )
                         .small()
-                        .color(look::muted()),
+                        .color(look::muted(ui)),
                     );
                     if ui.button("Use the vector file").clicked() {
                         use_companion = true;
@@ -677,14 +677,14 @@ impl CutBearApp {
                             }
                         })
                         .small()
-                        .color(look::muted()),
+                        .color(look::muted(ui)),
                     );
                     ui.label(
                         RichText::new(
                             "The source image is fitted to the project first, then traced at document resolution.",
                         )
                         .small()
-                        .color(look::muted()),
+                        .color(look::muted(ui)),
                     );
                 } else {
                     ui.label(
@@ -692,7 +692,7 @@ impl CutBearApp {
                             "The image stays editable as a raster layer and can be traced later from Cut Source.",
                         )
                         .small()
-                        .color(look::muted()),
+                        .color(look::muted(ui)),
                     );
                 }
                 if dialog.action == RasterImportAction::Trace {
@@ -706,7 +706,7 @@ impl CutBearApp {
                             "The source image stays in the project and is ignored by the cut.",
                         )
                         .small()
-                        .color(look::muted()),
+                        .color(look::muted(ui)),
                     );
                 }
                 if let Some(error) = &dialog.error {
@@ -873,7 +873,7 @@ impl CutBearApp {
                         "Creates a transparent project at 25.4 dpi. Add SVG, PDF, AI, DXF, or image artwork from the header.",
                     )
                     .small()
-                    .color(look::muted()),
+                    .color(look::muted(ui)),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1489,11 +1489,11 @@ impl CutBearApp {
         let mut export_requested = false;
         let mut settings_requested = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("CutBear").size(24.0).strong().color(look::accent()));
+            ui.label(RichText::new("CutBear").size(24.0).strong().color(look::accent(ui)));
             ui.label(
                 RichText::new("standalone cutter workspace")
                     .small()
-                    .color(look::muted()),
+                    .color(look::muted(ui)),
             );
             ui.separator();
             if ui.button("New Project...").clicked() {
@@ -1529,14 +1529,14 @@ impl CutBearApp {
                 }
             }
             if let Some(directory) = self.spool.directory() {
-                ui.label(RichText::new("Spool").small().color(look::muted()))
+                ui.label(RichText::new("Spool").small().color(look::muted(ui)))
                     .on_hover_text(format!(
                         "Watching {}\nSave an RPSD, SVG, PDF, AI, DXF, EPS, PS, or PSD there from another app.",
                         directory.display()
                     ));
             }
             if let Some(uri) = self.print.uri() {
-                ui.label(RichText::new("Print").small().color(look::muted()))
+                ui.label(RichText::new("Print").small().color(look::muted(ui)))
                     .on_hover_text(format!(
                         "Add {uri} as an IPP printer. A print job is stored in the spool and opened when the project is clean."
                     ));
@@ -1571,7 +1571,7 @@ impl CutBearApp {
                         doc.width,
                         doc.height
                     ))
-                    .color(look::text()),
+                    .color(look::text(ui)),
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1588,7 +1588,7 @@ impl CutBearApp {
                     ui.label(
                         RichText::new(status_summary(status))
                             .small()
-                            .color(look::muted()),
+                            .color(look::muted(ui)),
                     )
                     .on_hover_text(status);
                 }
@@ -1640,13 +1640,13 @@ impl CutBearApp {
                 .resizable(false)
                 .default_width(380.0)
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("Appearance").strong().color(look::text()));
+                    ui.label(RichText::new("Appearance").strong().color(look::text(ui)));
                     ui.label(
                         RichText::new(
                             "The palette repaints the panels, the canvas surround, and every control at once.",
                         )
                         .small()
-                        .color(look::muted()),
+                        .color(look::muted(ui)),
                     );
                     egui::ComboBox::from_id_salt("cutbear_palette")
                         .selected_text(self.settings.palette.label())
@@ -1659,7 +1659,7 @@ impl CutBearApp {
                             }
                         });
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Interface scale").strong().color(look::text()));
+                    ui.label(RichText::new("Interface scale").strong().color(look::text(ui)));
                     apply |= ui
                         .add(
                             egui::Slider::new(&mut self.settings.scale, MIN_SCALE..=MAX_SCALE)
@@ -1675,10 +1675,10 @@ impl CutBearApp {
                             "1.0 x leaves the layout alone; raise it on a small screen and lower it on a large one.",
                         )
                         .small()
-                        .color(look::muted()),
+                        .color(look::muted(ui)),
                     );
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Window").strong().color(look::text()));
+                    ui.label(RichText::new("Window").strong().color(look::text(ui)));
                     if ui
                         .button("Reset side panel widths")
                         .on_hover_text("Lay the design and cutter panels out again for this window")
@@ -1689,7 +1689,7 @@ impl CutBearApp {
                     ui.label(
                         RichText::new("Settings are saved as you change them.")
                             .small()
-                            .color(look::muted()),
+                            .color(look::muted(ui)),
                     );
                 });
             if apply {
@@ -1713,11 +1713,11 @@ impl CutBearApp {
             .show(ui, |ui| {
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.18).clamp(20.0, 140.0));
-            ui.label(RichText::new("CutBear").size(46.0).strong().color(look::accent()));
+            ui.label(RichText::new("CutBear").size(46.0).strong().color(look::accent(ui)));
             ui.label(
                 RichText::new("Standalone vinyl cutting for ImageBear projects")
                     .size(17.0)
-                    .color(look::text()),
+                    .color(look::text(ui)),
             );
             ui.add_space(18.0);
             if ui
@@ -1780,14 +1780,14 @@ impl CutBearApp {
                 RichText::new(
                     "Drop an ImageBear .rpsd, PSD, SVG, PDF, AI, DXF, EPS, or image into this window.",
                 )
-                    .color(look::muted()),
+                    .color(look::muted(ui)),
             );
             if let Some(directory) = self.spool.directory() {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!("Watched spool: {}", directory.display()))
                         .size(15.0)
-                        .color(look::muted()),
+                        .color(look::muted(ui)),
                 )
                 .on_hover_text(
                     "Save an RPSD, SVG, PDF, AI, DXF, EPS, PS, or PSD here from another app; CutBear opens it when the current project is clean.",
@@ -1798,7 +1798,7 @@ impl CutBearApp {
                 ui.label(
                     RichText::new(format!("Print endpoint: {uri}"))
                         .size(15.0)
-                        .color(look::muted()),
+                        .color(look::muted(ui)),
                 )
                 .on_hover_text(
                     "Add this URI as an IPP printer in a design app; a print job is stored in the spool and opened when the current project is clean.",
@@ -1810,7 +1810,7 @@ impl CutBearApp {
                     "From ImageBear, use File > Open in CutBear to hand off the current project in one click.",
                 )
                 .size(15.0)
-                .color(look::muted()),
+                .color(look::muted(ui)),
             );
             ui.add_space(6.0);
             ui.label(
@@ -1818,7 +1818,7 @@ impl CutBearApp {
                     "RPSD handoffs keep editable vector, text, and raster layers for tracing.",
                 )
                 .size(15.0)
-                .color(look::muted()),
+                .color(look::muted(ui)),
             );
 
             // Version and build identity before any project is open.
@@ -1885,8 +1885,8 @@ impl eframe::App for CutBearApp {
         egui::Panel::top("cutbear_header")
             .frame(
                 egui::Frame::NONE
-                    .fill(look::bar_bg())
-                    .stroke(Stroke::new(1.0, look::border()))
+                    .fill(look::bar_bg(ui))
+                    .stroke(Stroke::new(1.0, look::border(ui)))
                     .inner_margin(egui::Margin::symmetric(10, 6)),
             )
             .show(ui, |ui| {
@@ -1994,7 +1994,7 @@ impl eframe::App for CutBearApp {
 
         let mut welcome = WelcomeRequest::default();
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(look::canvas_bg()))
+            .frame(egui::Frame::NONE.fill(look::canvas_bg(ui)))
             .show(ui, |ui| {
                 if let Some(doc) = self.doc.as_ref() {
                     paint_document(ui, doc, &self.cut);
@@ -2296,11 +2296,11 @@ fn compose_affine(first: Affine2D, second: Affine2D) -> Affine2D {
 fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        ui.heading(RichText::new(&doc.name).color(look::text()));
+        ui.heading(RichText::new(&doc.name).color(look::text(ui)));
         ui.label(
             RichText::new(format!("{} x {} px", doc.width, doc.height))
                 .small()
-                .color(look::muted()),
+                .color(look::muted(ui)),
         );
         if let Some(plan) = &cut.preview {
             ui.label(
@@ -2309,7 +2309,7 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
                     plan.layer_count, plan.path_count
                 ))
                 .small()
-                .color(look::muted()),
+                .color(look::muted(ui)),
             );
         }
         if let Some(color) = cut.color_preview {
@@ -2317,7 +2317,7 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
                 Some((r, g, b)) => format!("Colour preview #{r:02X}{g:02X}{b:02X}"),
                 None => "Uncoloured preview".to_string(),
             };
-            ui.label(RichText::new(label).small().color(look::muted()));
+            ui.label(RichText::new(label).small().color(look::muted(ui)));
         }
     });
     ui.add_space(4.0);
@@ -2501,7 +2501,7 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
             units.format_pair(cut.layout.media_width_mm, cut.layout.media_height_mm)
         ),
         FontId::proportional(13.0),
-        look::muted(),
+        look::muted(ui),
     );
     if cut.tiling.is_some() {
         labels.text(
@@ -2513,7 +2513,7 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
                 cut.tiling.as_ref().map_or(0, |tiling| tiling.sheets.len())
             ),
             FontId::proportional(13.0),
-            look::muted(),
+            look::muted(ui),
         );
     }
 }
@@ -3191,12 +3191,13 @@ mod tests {
     /// the same panel under two palettes and compares the colours it drew.
     #[test]
     fn switching_the_palette_changes_the_colours_the_panel_draws() {
-        fn text_colours() -> Vec<Color32> {
+        fn text_colours(palette: cutbear_ui::theme::Palette) -> Vec<Color32> {
             let doc = probe_doc();
             let mut cut = CutBearState::default();
             cut.host_is_imagebear = false;
             let ctx = egui::Context::default();
             ctx.all_styles_mut(apply_text_styles);
+            look::set(&ctx, palette);
             look::apply(&ctx);
             let rect = egui::Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
@@ -3237,12 +3238,8 @@ mod tests {
             colours
         }
 
-        let original = look::palette();
-        look::set_palette(cutbear_ui::theme::DARK);
-        let dark = text_colours();
-        look::set_palette(cutbear_ui::theme::LIGHT);
-        let light = text_colours();
-        look::set_palette(original);
+        let dark = text_colours(cutbear_ui::theme::DARK);
+        let light = text_colours(cutbear_ui::theme::LIGHT);
 
         assert!(!dark.is_empty(), "the panel drew no text");
         assert_eq!(

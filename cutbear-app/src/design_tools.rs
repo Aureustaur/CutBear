@@ -119,7 +119,7 @@ impl DesignTools {
             ui.label(RichText::new(error).small().color(ERROR));
         }
         if let Some(message) = &self.type_message {
-            ui.label(RichText::new(message).small().color(look::muted()));
+            ui.label(RichText::new(message).small().color(look::muted(ui)));
         }
         let changed = self.show_type_fields(ui);
         let editing = self.bound;
@@ -171,7 +171,7 @@ impl DesignTools {
                     "The type cuts from the font's outlines. Convert it to outlines to edit the letters as paths.",
                 )
                 .small()
-                .color(look::muted()),
+                .color(look::muted(ui)),
             );
         } else {
             ui.label(
@@ -179,7 +179,7 @@ impl DesignTools {
                     "Pick a font, size, and tracking, then add the words. Select the type layer again to edit it.",
                 )
                 .small()
-                .color(look::muted()),
+                .color(look::muted(ui)),
             );
         }
 
@@ -189,7 +189,7 @@ impl DesignTools {
             ui.label(RichText::new(error).small().color(ERROR));
         }
         if let Some(message) = &self.offset_message {
-            ui.label(RichText::new(message).small().color(look::muted()));
+            ui.label(RichText::new(message).small().color(look::muted(ui)));
         }
         ui.horizontal(|ui| {
             ui.label("Distance");
@@ -214,7 +214,7 @@ impl DesignTools {
                 "Offsets the active vector layer into a new layer, so the original stays editable. Select a traced image or type outline first.",
             )
             .small()
-            .color(look::muted()),
+            .color(look::muted(ui)),
         );
 
         ui.add_space(6.0);
@@ -223,7 +223,7 @@ impl DesignTools {
             ui.label(RichText::new(error).small().color(ERROR));
         }
         if let Some(message) = &self.boolean_message {
-            ui.label(RichText::new(message).small().color(look::muted()));
+            ui.label(RichText::new(message).small().color(look::muted(ui)));
         }
         let subject = doc.active_layer_id;
         let subject_is_path = doc
@@ -285,7 +285,7 @@ impl DesignTools {
                 "Combines the active vector layer with the chosen layer and replaces both with the result. Only closed editable paths can be combined.",
             )
             .small()
-            .color(look::muted()),
+            .color(look::muted(ui)),
         );
 
         ui.add_space(6.0);
@@ -294,7 +294,7 @@ impl DesignTools {
             ui.label(RichText::new(error).small().color(ERROR));
         }
         if let Some(message) = &self.mark_message {
-            ui.label(RichText::new(message).small().color(look::muted()));
+            ui.label(RichText::new(message).small().color(look::muted(ui)));
         }
         if ui.button("Add print marks").clicked() {
             match add_print_marks(doc, cut) {
@@ -315,7 +315,7 @@ impl DesignTools {
                 "Mark size and inset come from Print & Cut. Print the project, then measure the two bottom marks in the cutter.",
             )
             .small()
-            .color(look::muted()),
+            .color(look::muted(ui)),
         );
 
         ui.add_space(6.0);
@@ -327,7 +327,7 @@ impl DesignTools {
             ui.label(RichText::new(warning).small().color(ERROR));
         }
         if let Some(message) = &self.scan_message {
-            ui.label(RichText::new(message).small().color(look::muted()));
+            ui.label(RichText::new(message).small().color(look::muted(ui)));
         }
         ui.horizontal(|ui| {
             ui.label("Resolution");
@@ -362,7 +362,7 @@ impl DesignTools {
                 "Scan the printed sheet at the resolution above. The check compares the print's own size and shape with the artwork; it cannot tell where the sheet sits on the cutter, so the two typed marks in Print & Cut stay the machine measurement.",
             )
             .small()
-            .color(look::muted()),
+            .color(look::muted(ui)),
         );
     }
 
@@ -588,7 +588,7 @@ impl DesignTools {
 
 fn section(ui: &mut egui::Ui, label: &str) {
     ui.add_space(5.0);
-    ui.label(RichText::new(label).strong().color(look::text()));
+    ui.label(RichText::new(label).strong().color(look::text(ui)));
     ui.separator();
 }
 
