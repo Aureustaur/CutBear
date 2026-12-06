@@ -136,6 +136,14 @@ cargo run -p cutbear-app --release
 Cargo fetches the pinned ImageBear `editor-core` tag on the first build. The
 desktop binary is written to `target/release/cutbear`.
 
+To use a checkout as the installed app while testing, run
+`make install-local` (or `scripts/install-local.sh`). It builds the release
+binary and installs it, its menu entry, and its icons under `~/.local`, with no
+root needed; `CUTBEAR_PREFIX` and `XDG_DATA_HOME` move that. Re-run it after a
+build, or use `scripts/install-local.sh --watch` to reinstall automatically on
+every new build until you stop it with Ctrl-C. `--debug` installs the debug
+build and `--no-build` installs the binary that is already built.
+
 ## Use
 
 At launch, use New Project... to create a blank project from a name and a
