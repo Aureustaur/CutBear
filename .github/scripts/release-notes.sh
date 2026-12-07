@@ -6,6 +6,7 @@ tag="${1:?usage: release-notes.sh TAG ARTIFACTS_DIR OUTPUT_FILE}"
 artifacts="${2:?usage: release-notes.sh TAG ARTIFACTS_DIR OUTPUT_FILE}"
 output="${3:?usage: release-notes.sh TAG ARTIFACTS_DIR OUTPUT_FILE}"
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
+repo_url="https://github.com/${repo}"
 version="${tag#v}"
 
 changes="$(mktemp)"
@@ -129,8 +130,8 @@ if [ -z "$checksum_files" ]; then
 fi
 
 {
-  printf '| Asset | SHA-256 |\n'
-  printf '| :--- | :--- |\n'
+  printf '| Asset | Size (bytes) | SHA-256 |\n'
+  printf '| :--- | ---: | :--- |\n'
   find "$artifacts" -maxdepth 1 -name 'SHA256SUMS-*.txt' -exec cat {} + \
     | awk 'NF >= 2 { print $2 "\t" $1 }' \
     | LC_ALL=C sort \
@@ -143,7 +144,13 @@ fi
           echo "Invalid SHA-256 for ${asset}: ${checksum}" >&2
           exit 1
         fi
-        printf '| `%s` | `%s` |\n' "$asset" "$checksum"
+        if [ -f "${artifacts}/${asset}" ]; then
+          size="$(wc -c < "${artifacts}/${asset}" | tr -d '[:space:]')"
+        else
+          size="-"
+        fi
+        printf '| [`%s`](%s/releases/download/%s/%s) | %s | `%s` |\n' \
+          "$asset" "$repo_url" "$tag" "$asset" "$size" "$checksum"
       done
 } > "$asset_table"
 
@@ -199,16 +206,44 @@ if [ -z "$compare_base" ]; then
   echo "Could not determine a base commit for the compare link." >&2
   exit 1
 fi
-compare_url="https://github.com/${repo}/compare/${compare_base}...${tag}"
+compare_url="${repo_url}/compare/${compare_base}...${tag}"
+readme_url="${repo_url}/blob/${tag}/README.md"
+install_url="${readme_url}#install"
+license_url="${repo_url}/blob/${tag}/LICENSE"
+issues_url="${repo_url}/issues"
 
 {
   printf '<p align="center">\n'
   printf '  <img src="https://raw.githubusercontent.com/%s/%s/assets/cutbear-logo.svg" alt="CutBear" width="440">\n' "$repo" "$tag"
   printf '</p>\n\n'
+  printf '# CutBear %s\n\n' "$tag"
   printf '%s\n\n' "$summary"
+  printf -- '---\n\n'
+
+  printf '## Download\n\n'
+  printf '| Platform | Asset | Install |\n'
+  printf '| :--- | :--- | :--- |\n'
+  printf '| Linux x86_64 | [`cutbear_%s_amd64.deb`](%s/releases/download/%s/cutbear_%s_amd64.deb) | `sudo apt install ./cutbear_%s_amd64.deb` |\n' "$version" "$repo_url" "$tag" "$version" "$version"
+  printf '| Linux x86_64 | [`cutbear-linux-x86_64.tar.gz`](%s/releases/download/%s/cutbear-linux-x86_64.tar.gz) | Extract, then run `./cutbear/cutbear` |\n' "$repo_url" "$tag"
+  printf '| Windows x86_64 | [`cutbear-windows-x86_64-setup.exe`](%s/releases/download/%s/cutbear-windows-x86_64-setup.exe) | Run the installer |\n' "$repo_url" "$tag"
+  printf '| Windows x86_64 | [`cutbear-windows-x86_64.zip`](%s/releases/download/%s/cutbear-windows-x86_64.zip) | Extract, then run `cutbear.exe` |\n' "$repo_url" "$tag"
+  printf '| macOS Apple Silicon | [`cutbear-macos-aarch64.zip`](%s/releases/download/%s/cutbear-macos-aarch64.zip) | Extract `CutBear.app` and drag it to Applications |\n\n' "$repo_url" "$tag"
+  printf 'The macOS and Windows builds are unsigned. On macOS first launch, right-click `CutBear.app` and choose **Open**, or run `xattr -dr com.apple.quarantine /Applications/CutBear.app`. See the [install notes](%s) for details.\n\n' "$install_url"
+
+  printf '## Related projects\n\n'
+  printf 'ImageBear is the raster and vector image editor on the shared `editor-core` engine at [github.com/morganlowe/ImageBear](https://github.com/morganlowe/ImageBear).\n'
+  printf 'InkBear is the painting-focused companion at [github.com/morganlowe/InkBear](https://github.com/morganlowe/InkBear).\n\n'
+  printf -- '---\n\n'
+
   printf '## Changes\n\n'
   cat "$changes"
-  printf '\n## Verification\n\n'
+  printf '\n---\n\n'
+
+  printf '## Verification\n\n'
+  printf 'Download the assets and `SHA256SUMS.txt` into one directory, then run:\n\n'
+  printf '```sh\nsha256sum -c SHA256SUMS.txt\n```\n\n'
+  printf 'To verify a downloaded asset against its GitHub build provenance:\n\n'
+  printf '```sh\ngh attestation verify cutbear_%s_amd64.deb --repo %s\n```\n\n' "$version" "$repo"
   printf -- '- `cargo fmt --all -- --check` passed for the tagged commit.\n'
   printf -- '- `make gate` passed (Clippy with warnings denied and the full offline test suite).\n'
   if [ "${#platforms[@]}" -gt 0 ]; then
@@ -217,13 +252,22 @@ compare_url="https://github.com/${repo}/compare/${compare_base}...${tag}"
   else
     printf -- '- Release packaging completed for the assets below.\n\n'
   fi
-  if [ "$version" = "0.1.4" ] || [ "$version" = "0.1.5" ] || [ "$version" = "0.1.6" ] || [ "$version" = "1.0.0" ]; then
-    printf '## Release process\n\n'
-    printf 'This release is published by the tag-triggered Release workflow. v0.1.3 was uploaded manually because its existing protected tag had to be retargeted after the CI fix; release tags remain protected for normal releases.\n\n'
-  fi
+  printf -- '---\n\n'
+
   printf '## Assets\n\n'
   cat "$asset_table"
-  printf '\nSHA-256 manifests are also published as `SHA256SUMS-*.txt` files.\n\n'
+  printf '\nSHA-256 manifests are also published as `SHA256SUMS-*.txt` files alongside the combined `SHA256SUMS.txt`.\n\n'
+  printf -- '---\n\n'
+
+  printf '## License\n\n'
+  printf 'CutBear is released under the [Apache License 2.0](%s).\n\n' "$license_url"
+
+  printf '## Privacy\n\n'
+  printf 'CutBear is completely local: no account, no telemetry, no update client, and no AI. Network transports connect strictly to the plotter address you supply, and the optional print spool IPP endpoint stays bound to loopback (`127.0.0.1`). See the [security and privacy section](%s#security-and-privacy) in the README.\n\n' "$readme_url"
+
+  printf '## Support\n\n'
+  printf 'Report bugs and ask questions in the [issue tracker](%s).\n\n' "$issues_url"
+
   printf '## Compare\n\n'
-  printf '[%s](%s)\n' "$compare_label" "$compare_url"
+  printf '**Full Changelog:** [%s](%s)\n' "$compare_label" "$compare_url"
 } > "$output"
