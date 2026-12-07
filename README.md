@@ -1,8 +1,8 @@
 <div align="center">
   <a id="readme-top"></a>
-  <img src="assets/cutbear-logo.svg" alt="CutBear logo" width="220" height="220" />
-
-  # CutBear
+  <h1>
+    <img src="assets/cutbear-logo.svg" alt="CutBear" width="440" />
+  </h1>
 
   **Completely local sign-vinyl cutting in Rust. No account, no AI, no nonsense.**
 
