@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The editor engine is ImageBear 2.0.0.** CutBear now builds against
+  `imagebear-editor-core` 2.0.0, the release that carries non-destructive
+  layer styles. The cutting side keeps its own SVG geometry and glyph
+  outlines, which 2.0 moved out of the engine, so nothing about cutting
+  depends on the new release.
+
 ### Fixed
 
 - **The Image screen paints when you pick a brush.** The canvas used to switch
@@ -31,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that runs as wide as the line needs. All three are live on the selected type
   layer, one undo step per edit, and remembered for the next layer. Bold,
   italic, alignment, line height, tracking, and the arc bend are unchanged.
+- **Type carries layer effects.** The Type page now has a **Stroke** with a
+  width in millimetres and an outside, centre, or inside edge, a **Shadow**
+  with an offset and a blur, and a **Glow** with a size, each with its own
+  colour. They are the engine's non-destructive layer styles, so the letters
+  stay editable, a drag previews live, and the edit undoes as one step. The
+  effects draw on the canvas; the cutter still follows the letter outlines,
+  and expanding the stroke and shadow into cut paths is the next piece.
 - **New documents open on a sign or decal canvas.** **New Project** now leads
   with a canvas preset — decal (4 × 6 in), bumper sticker (3 × 8 in), small
   sign (12 × 18 in), yard sign (18 × 24 in), storefront sign (24 × 36 in), or

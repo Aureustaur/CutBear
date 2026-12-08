@@ -24,8 +24,9 @@ use cutbear_ui::CutBearState;
 use editor_core::{
     AdjustmentOp, Affine2D, AnchorPoint, BUILTIN_BRUSH_PRESETS, BlendMode, BrushSettings,
     BrushTipShape, CanvasDoc, ColorRgba8, EyedropperSampleSize, FilterOp, FreeTransformQuad,
-    HistoryAction, HistoryEntry, HistoryStack, Layer, LayerId, LayerKind, MarqueeMode, PixelRect,
-    ResampleFilter, SelectionMask, SelectionOp, StrokeCap, StrokeJoin, TextAlign, TextLayer,
+    HistoryAction, HistoryEntry, HistoryStack, Layer, LayerId, LayerKind, LayerStyles, MarqueeMode,
+    PixelRect, ResampleFilter, SelectionMask, SelectionOp, StrokeCap, StrokeJoin, StrokePosition,
+    TextAlign, TextLayer,
     TextWarp, TileGrid, VectorContent, VectorFill, VectorPath, VectorStroke, VectorSubpath,
     apply_adjustment_commit, apply_adjustment_preview, apply_filter_commit, apply_filter_preview,
     list_system_font_families, raster_non_empty_bounds, resize_rgba8,
@@ -866,6 +867,14 @@ pub(crate) struct DesignTools {
     /// Wrap width of the selected type layer in millimetres; `None` is point
     /// text that runs as wide as the line needs.
     type_wrap_mm: Option<f32>,
+    /// Layer styles of the selected type layer: stroke, drop shadow, and outer
+    /// glow. The engine composites them, so they stay editable.
+    fx: LayerStyles,
+    /// Styles as they were before a live edit, so a drag is one undo step.
+    fx_before: Option<LayerStyles>,
+    /// Document millimetres per pixel, so effect sizes are entered in
+    /// millimetres on the vinyl like every other measurement in the panel.
+    doc_mm: f32,
     /// Offset distance in millimetres on the vinyl.
     offset_mm: f32,
     /// Type layer the controls are bound to.
@@ -966,6 +975,9 @@ impl Default for DesignTools {
             type_color: ColorRgba8::BLACK,
             type_rotation: 0.0,
             type_wrap_mm: None,
+            fx: LayerStyles::default(),
+            fx_before: None,
+            doc_mm: 25.4 / 96.0,
             offset_mm: 1.0,
             bound: None,
             before: None,
@@ -1835,10 +1847,14 @@ impl DesignTools {
                 if editing.is_some() {
                     if changed && let Some(id) = editing {
                         self.apply_live(doc, id);
+                        self.apply_fx(doc, id);
                         cut.layout_changed();
                     }
-                    if self.before.is_some() && ui.input(|input| input.pointer.any_released()) {
+                    if (self.before.is_some() || self.fx_before.is_some())
+                        && ui.input(|input| input.pointer.any_released())
+                    {
                         self.commit_live(doc);
+                        self.commit_fx(doc);
                         cut.layout_changed();
                     }
                     ui.label(
@@ -3118,6 +3134,7 @@ impl DesignTools {
     /// is newly bound, so the operator's edits are never overwritten.
     fn sync(&mut self, doc: &CanvasDoc) {
         let active = doc.active_layer_id;
+        self.doc_mm = mm_per_px(doc).max(f32::MIN_POSITIVE);
         let text = doc.layer(active).and_then(|layer| layer.as_text()).cloned();
         match text {
             Some(text) => {
@@ -3142,10 +3159,16 @@ impl DesignTools {
                 self.type_color = text.color;
                 self.type_rotation = normalise_degrees(text.rotation.to_degrees());
                 self.type_wrap_mm = text.box_width.map(|width| px_to_mm(width, mm));
+                self.fx = doc
+                    .layer(active)
+                    .map(|layer| layer.styles)
+                    .unwrap_or_default();
+                self.fx_before = None;
             }
             None => {
                 self.bound = None;
                 self.before = None;
+                self.fx_before = None;
             }
         }
     }
@@ -3345,6 +3368,184 @@ impl DesignTools {
             )
             .on_hover_text("Bend the baseline into an arc, like a badge or sign top")
             .changed();
+        changed |= self.show_type_effects(ui);
+        changed
+    }
+
+    /// Stroke, drop shadow, and outer glow on the selected type, driven by the
+    /// engine's non-destructive layer styles. Sizes are shown in millimetres
+    /// on the vinyl and handed to the engine in document pixels.
+    fn show_type_effects(&mut self, ui: &mut egui::Ui) -> bool {
+        let mm = self.doc_mm.max(f32::MIN_POSITIVE);
+        let mut changed = false;
+        section(ui, "Effects");
+
+        let mut stroke = self.fx.stroke;
+        let mut stroke_color = style_color(stroke.color);
+        let mut stroke_changed = ui
+            .horizontal(|ui| {
+                let mut row = ui
+                    .checkbox(&mut stroke.enabled, "Stroke")
+                    .on_hover_text("Draw a line around the letters")
+                    .changed();
+                row |= paint_color_button(ui, &mut stroke_color)
+                    .on_hover_text("Stroke colour")
+                    .changed();
+                row
+            })
+            .inner;
+        if stroke.enabled {
+            ui.indent("cutbear_fx_stroke", |ui| {
+                let mut width_mm = px_to_mm(stroke.size, mm).max(0.1);
+                if ui
+                    .horizontal(|ui| {
+                        ui.label("Width");
+                        ui.add(
+                            egui::DragValue::new(&mut width_mm)
+                                .range(0.1..=20.0)
+                                .speed(0.05)
+                                .max_decimals(1)
+                                .suffix(" mm"),
+                        )
+                        .on_hover_text("Stroke width on the vinyl")
+                        .changed()
+                    })
+                    .inner
+                {
+                    stroke.size = mm_to_px(width_mm, mm);
+                    stroke_changed = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Edge");
+                    for position in StrokePosition::ALL {
+                        if ui
+                            .selectable_label(stroke.position == position, position.label())
+                            .on_hover_text("Where the stroke sits against the letter edge")
+                            .clicked()
+                        {
+                            stroke.position = position;
+                            stroke_changed = true;
+                        }
+                    }
+                });
+            });
+        }
+        if stroke_changed {
+            stroke.color = style_bytes(stroke_color);
+            self.fx.stroke = stroke;
+            changed = true;
+        }
+
+        let mut shadow = self.fx.drop_shadow;
+        let mut shadow_color = style_color(shadow.color);
+        let mut shadow_changed = ui
+            .horizontal(|ui| {
+                let mut row = ui
+                    .checkbox(&mut shadow.enabled, "Shadow")
+                    .on_hover_text("Drop a soft shadow behind the letters")
+                    .changed();
+                row |= paint_color_button(ui, &mut shadow_color)
+                    .on_hover_text("Shadow colour")
+                    .changed();
+                row
+            })
+            .inner;
+        if shadow.enabled {
+            ui.indent("cutbear_fx_shadow", |ui| {
+                let mut distance_mm = px_to_mm(shadow.distance.abs(), mm);
+                let mut blur_mm = px_to_mm(shadow.size, mm).max(0.1);
+                let mut row = ui
+                    .horizontal(|ui| {
+                        ui.label("Offset");
+                        ui.add(
+                            egui::DragValue::new(&mut distance_mm)
+                                .range(0.0..=40.0)
+                                .speed(0.1)
+                                .max_decimals(1)
+                                .suffix(" mm"),
+                        )
+                        .on_hover_text("How far the shadow falls from the letters")
+                        .changed()
+                    })
+                    .inner;
+                row |= ui
+                    .horizontal(|ui| {
+                        ui.label("Blur");
+                        ui.add(
+                            egui::DragValue::new(&mut blur_mm)
+                                .range(0.1..=25.0)
+                                .speed(0.05)
+                                .max_decimals(1)
+                                .suffix(" mm"),
+                        )
+                        .on_hover_text("How soft the shadow is")
+                        .changed()
+                    })
+                    .inner;
+                if row {
+                    shadow.distance = mm_to_px(distance_mm, mm);
+                    shadow.size = mm_to_px(blur_mm, mm);
+                    shadow_changed = true;
+                }
+            });
+        }
+        if shadow_changed {
+            shadow.color = style_bytes(shadow_color);
+            self.fx.drop_shadow = shadow;
+            changed = true;
+        }
+
+        let mut glow = self.fx.outer_glow;
+        let mut glow_color = style_color(glow.color);
+        let mut glow_changed = ui
+            .horizontal(|ui| {
+                let mut row = ui
+                    .checkbox(&mut glow.enabled, "Glow")
+                    .on_hover_text("A soft halo outside the letters")
+                    .changed();
+                row |= paint_color_button(ui, &mut glow_color)
+                    .on_hover_text("Glow colour")
+                    .changed();
+                row
+            })
+            .inner;
+        if glow.enabled {
+            ui.indent("cutbear_fx_glow", |ui| {
+                let mut size_mm = px_to_mm(glow.size, mm).max(0.1);
+                if ui
+                    .horizontal(|ui| {
+                        ui.label("Size");
+                        ui.add(
+                            egui::DragValue::new(&mut size_mm)
+                                .range(0.1..=25.0)
+                                .speed(0.05)
+                                .max_decimals(1)
+                                .suffix(" mm"),
+                        )
+                        .on_hover_text("How far the glow reaches")
+                        .changed()
+                    })
+                    .inner
+                {
+                    glow.size = mm_to_px(size_mm, mm);
+                    glow_changed = true;
+                }
+            });
+        }
+        if glow_changed {
+            glow.color = style_bytes(glow_color);
+            self.fx.outer_glow = glow;
+            changed = true;
+        }
+        if self.fx.has_any_effect() {
+            ui.label(
+                RichText::new(
+                    "Effects draw on the canvas; the cutter still follows the letter outlines.",
+                )
+                .small()
+                .color(look::muted(ui)),
+            );
+        }
         changed
     }
 
@@ -3413,6 +3614,39 @@ impl DesignTools {
             layer.kind = LayerKind::Text(before);
         }
         doc.update_text_layer(id, "Edit Type", |text| *text = after);
+    }
+
+    /// Applies the effects to the bound type layer without recording history,
+    /// so a drag previews live and commits once on release.
+    fn apply_fx(&mut self, doc: &mut CanvasDoc, id: LayerId) {
+        if self.fx_before.is_none() {
+            self.fx_before = doc.layer(id).map(|layer| layer.styles);
+        }
+        if let Some(layer) = doc.layer_mut(id) {
+            layer.styles = self.fx;
+        }
+    }
+
+    /// Records an effect edit as one history step by putting the layer back the
+    /// way it was and letting the engine set the new styles, so undo returns
+    /// to the style before the edit rather than its last frame.
+    fn commit_fx(&mut self, doc: &mut CanvasDoc) {
+        let Some(before) = self.fx_before.take() else {
+            return;
+        };
+        let Some(id) = self.bound else {
+            return;
+        };
+        let Some(after) = doc.layer(id).map(|layer| layer.styles) else {
+            return;
+        };
+        if after == before {
+            return;
+        }
+        if let Some(layer) = doc.layer_mut(id) {
+            layer.styles = before;
+        }
+        doc.set_layer_styles(id, after);
     }
 
     fn offset_active(&mut self, doc: &mut CanvasDoc, sign: f32) {
@@ -3554,6 +3788,14 @@ fn percent_slider(
         *value = (percent / 100.0).clamp(min_percent / 100.0, max_percent / 100.0);
     }
     response
+}
+
+fn style_color(bytes: [u8; 4]) -> ColorRgba8 {
+    ColorRgba8::from_array(bytes)
+}
+
+fn style_bytes(color: ColorRgba8) -> [u8; 4] {
+    color.to_array()
 }
 
 fn paint_color_button(ui: &mut egui::Ui, color: &mut ColorRgba8) -> egui::Response {
@@ -5467,6 +5709,48 @@ mod tests {
         let expected = 0.1 / (25.4 / 72.0);
         assert!((transform.tx - expected).abs() < 1.0e-3, "{transform:?}");
         assert!(transform.ty.abs() < 1.0e-6);
+    }
+
+    /// A stroke and a shadow reach the layer's engine styles, preview without
+    /// history, and become one undo step on release.
+    #[test]
+    fn type_effects_apply_live_and_commit_as_one_step() {
+        let mut doc = CanvasDoc::new_blank("Effects", 400, 300, None);
+        let mut design = DesignTools::default();
+        design.set_document_epoch(1);
+        let id = add_text_layer(&mut doc, &design.text_spec("STROKE"), None).expect("type added");
+        design.sync(&doc);
+        let before = doc.layer(id).expect("the layer").styles;
+        let history = doc.history.current_index();
+
+        design.fx.stroke.enabled = true;
+        design.fx.stroke.size = 6.0;
+        design.fx.drop_shadow.enabled = true;
+        design.fx.drop_shadow.distance = 5.0;
+        design.apply_fx(&mut doc, id);
+        let live = doc.layer(id).expect("the layer").styles;
+        assert!(live.stroke.enabled && live.drop_shadow.enabled);
+        assert_eq!(
+            doc.history.current_index(),
+            history,
+            "a live effect edit records no history"
+        );
+
+        design.commit_fx(&mut doc);
+        let committed = doc.layer(id).expect("the layer").styles;
+        assert!(committed.stroke.enabled && committed.drop_shadow.enabled);
+        assert_eq!(
+            doc.history.current_index(),
+            history + 1,
+            "releasing records one undo step"
+        );
+
+        assert!(doc.undo());
+        assert_eq!(
+            doc.layer(id).expect("the layer").styles,
+            before,
+            "undo returns to the styles before the edit"
+        );
     }
 
     #[test]
