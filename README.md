@@ -341,7 +341,7 @@ Report a suspected vulnerability privately through [GitHub Security Advisories](
 
 ## License & Acknowledgements
 
-Copyright © 2026 **Morgan Lowe**. Licensed under the [**Apache License, Version 2.0**](LICENSE).
+Copyright © 2026 **Aureus K'Tharr**. Licensed under the [**Apache License, Version 2.0**](LICENSE).
 
 CutBear is an independent project and is not affiliated with, endorsed by, or sponsored by Adobe, Roland, or Graphtec. Photoshop and PSD are trademarks of Adobe Inc.
 
@@ -350,7 +350,7 @@ CutBear is an independent project and is not affiliated with, endorsed by, or sp
 
 ### Primary Author & Systems Architecture
 
-* **Morgan Lowe** — Creator, systems architecture, geometry/plotter pipeline design, multi-platform packaging, and engineering direction.
+* **Aureus K'Tharr** — Creator, systems architecture, geometry/plotter pipeline design, multi-platform packaging, and engineering direction.
 * **Aureus K'Tharr** — Testing, packaging, and UI engineering.
 
 ### AI Model Collaborators
@@ -387,6 +387,6 @@ CutBear is an independent project and is not affiliated with, endorsed by, or sp
 <source media="(prefers-color-scheme: light)" srcset="assets/bear-built-logo-light.png" />
 <img src="assets/bear-built-logo-dark.png" alt="Bear Built" width="180" />
 </picture>
-<p><strong>Created and Engineered by Morgan Lowe</strong></p>
+<p><strong>Created and Engineered by Aureus K'Tharr</strong></p>
 <p><a href="#readme-top">↑ Back to top</a></p>
 </div>
