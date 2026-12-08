@@ -350,7 +350,7 @@ CutBear is an independent project and is not affiliated with, endorsed by, or sp
 
 ### Primary Author & Systems Architecture
 
-* **Aureus K'Tharr** — Creator, systems architecture, geometry/plotter pipeline design, multi-platform packaging, and engineering direction.
+* **Morgan Lowe** — Creator, systems architecture, geometry/plotter pipeline design, multi-platform packaging, and engineering direction.
 * **Aureus K'Tharr** — Testing, packaging, and UI engineering.
 
 ### AI Model Collaborators
