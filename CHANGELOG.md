@@ -5,7 +5,7 @@ All notable changes to **CutBear** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-08
 
 ### Changed
 
@@ -1176,6 +1176,7 @@ baseline. The changes since 0.1.6 are below.
 - CutBear now consumes PhotoBear's `editor-core` document engine at the tagged `v1.1.0` release instead of sharing a workspace with the PhotoBear application.
 - CutBear releases no longer depend on PhotoBear's release workflow or archive names.
 
+[1.1.0]: https://github.com/Aureustaur/CutBear/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Aureustaur/CutBear/releases/tag/v1.0.0
 [0.1.6]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.6
 [0.1.5]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.5
