@@ -32,11 +32,12 @@ use crate::queue_store::QueueStore;
 use crate::spool_watch::SpoolWatcher;
 use crate::ui_store::UiStore;
 use editor_core::{
-    Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, EraserMode, GradientSettings, HistoryAction,
-    HistoryEntry, Layer, LayerId, LayerKind, MarqueeMode, PixelRect, ResampleFilter, SelectionOp,
-    StrokeCap, StrokeJoin, StrokeMode, StrokeSession, TileCoord, VectorContent, VectorFill,
-    VectorPath, VectorStroke, VectorSubpath, apply_paint_bucket, composite_tiles_parallel,
-    load_image_file, load_rpsd_file, raster_non_empty_bounds, save_rpsd_file,
+    Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, EraserMode, GradientSettings, GuideAxis,
+    HistoryAction, HistoryEntry, Layer, LayerId, LayerKind, MarqueeMode, PixelRect, ResampleFilter,
+    SelectionOp, StrokeCap, StrokeJoin, StrokeMode, StrokeSession, TileCoord, VectorContent,
+    VectorFill, VectorPath, VectorStroke, VectorSubpath, apply_paint_bucket,
+    composite_tiles_parallel, load_image_file, load_rpsd_file, raster_non_empty_bounds,
+    save_rpsd_file,
 };
 use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
@@ -495,6 +496,8 @@ struct LiveImagePreview<'a> {
 pub(crate) struct CanvasViewOptions {
     pub(crate) rulers: bool,
     pub(crate) grid: bool,
+    /// Cyan guides dragged out of the rulers.
+    pub(crate) guides: bool,
     /// Draw the sheet as white vinyl instead of a transparent checkerboard.
     pub(crate) white_paper: bool,
 }
@@ -504,6 +507,7 @@ impl Default for CanvasViewOptions {
         Self {
             rulers: true,
             grid: false,
+            guides: true,
             white_paper: true,
         }
     }
@@ -552,6 +556,11 @@ struct ImagePreview {
     /// Bumped for every live dab. History only moves when the stroke ends, so
     /// the texture cache needs its own revision to repaint during a drag.
     live_revision: u64,
+    /// The last display scale the canvas drew at, for the status bar's zoom
+    /// readout. Fit mode has no fixed zoom until the canvas measures itself.
+    last_scale: Option<f32>,
+    /// The guide being dragged out of a ruler, or moved with Alt.
+    guide_drag: Option<GuideDrag>,
 }
 
 #[derive(Clone, Copy)]
@@ -559,6 +568,12 @@ struct ImageMarquee {
     start: [f32; 2],
     current: [f32; 2],
     op: SelectionOp,
+}
+
+#[derive(Clone, Copy)]
+struct GuideDrag {
+    id: u64,
+    axis: GuideAxis,
 }
 
 /// What one frame on the artwork canvas changed. A picked colour updates the
@@ -1209,6 +1224,7 @@ impl CutBearApp {
         enum ViewShortcut {
             Rulers,
             Grid,
+            Guides,
             Zoom(CanvasZoom),
         }
         if self.view != AppView::Image
@@ -1231,6 +1247,8 @@ impl CutBearApp {
                 Some(ViewShortcut::Rulers)
             } else if input.key_pressed(egui::Key::Quote) {
                 Some(ViewShortcut::Grid)
+            } else if input.key_pressed(egui::Key::Semicolon) {
+                Some(ViewShortcut::Guides)
             } else if input.key_pressed(egui::Key::Plus) || input.key_pressed(egui::Key::Equals) {
                 Some(ViewShortcut::Zoom(CanvasZoom::In))
             } else if input.key_pressed(egui::Key::Minus) {
@@ -1246,6 +1264,7 @@ impl CutBearApp {
         match view_shortcut {
             Some(ViewShortcut::Rulers) => self.canvas_view.rulers = !self.canvas_view.rulers,
             Some(ViewShortcut::Grid) => self.canvas_view.grid = !self.canvas_view.grid,
+            Some(ViewShortcut::Guides) => self.canvas_view.guides = !self.canvas_view.guides,
             Some(ViewShortcut::Zoom(request)) => {
                 self.image_preview.zoom_request = Some(request);
             }
@@ -3239,6 +3258,15 @@ impl CutBearApp {
                     ui.close();
                 }
                 if ui
+                    .checkbox(&mut self.canvas_view.guides, "Guides")
+                    .on_hover_text(
+                        "Drag from a ruler to add a cyan guide; Alt-drag it to move it (Ctrl+;)",
+                    )
+                    .changed()
+                {
+                    ui.close();
+                }
+                if ui
                     .checkbox(&mut self.canvas_view.white_paper, "White canvas")
                     .on_hover_text(
                         "Show the sheet as white vinyl; turn it off for the transparency checkerboard",
@@ -3699,6 +3727,22 @@ impl CutBearApp {
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if view == AppView::Image {
+                        let percent = self.image_preview.last_scale.unwrap_or(1.0) * 100.0;
+                        let zoom = if percent < 1.0 {
+                            format!("{percent:.1}%")
+                        } else {
+                            format!("{percent:.0}%")
+                        };
+                        ui.label(RichText::new(zoom).small().color(look::muted(ui)));
+                        if ui.small_button("100%").clicked() {
+                            self.image_preview.zoom_request = Some(CanvasZoom::Actual);
+                        }
+                        if ui.small_button("Fit").clicked() {
+                            self.image_preview.zoom_request = Some(CanvasZoom::Fit);
+                        }
+                        ui.separator();
+                    }
                     let state = if dirty { "Unsaved changes" } else { "Saved" };
                     ui.label(RichText::new(state).small().color(look::muted(ui)));
                     ui.separator();
@@ -6934,6 +6978,8 @@ const IMAGE_RULER_LEFT: f32 = 34.0;
 /// White vinyl, not pure white, so a white brush stroke and the paper can be
 /// told apart at a glance.
 const PAPER_COLOR: Color32 = Color32::from_rgb(250, 249, 245);
+/// The cyan ImageBear uses for guides and the ruler cursor marks.
+const IMAGE_GUIDE: Color32 = Color32::from_rgb(0, 216, 255);
 
 /// The document preview and view state the artwork canvas draws. Bundled so
 /// the renderer keeps one argument per concern instead of a long tail of
@@ -6973,45 +7019,20 @@ fn paint_image_editor(
     let painter = ui.painter_at(outer);
     painter.rect_filled(outer, 0, look::canvas_bg(ui));
     let name = short_layer_name(&layer.name);
-    painter.text(
-        outer.min + vec2(18.0, 10.0),
-        Align2::LEFT_TOP,
-        format!("Image · {name}"),
-        FontId::proportional(18.0),
-        look::text(ui),
-    );
-    let control_hint = match paint.tool {
-        ImageTool::Select => "drag select · Shift adds · Alt subtracts",
-        ImageTool::Brush => "drag to paint · [ and ] resize the brush",
-        ImageTool::Eraser => "drag to erase · [ and ] resize the eraser",
-        ImageTool::Eyedropper => "click to sample a colour",
-        ImageTool::Fill => "click to flood-fill a matching area",
-        ImageTool::SmartFill => "click inside line art to fill it",
-    };
-    painter.text(
-        outer.min + vec2(18.0, 34.0),
-        Align2::LEFT_TOP,
-        format!(
-            "{} · {control_hint} · right-click for options · scroll zoom · Space/middle-drag pan",
-            paint.tool.label()
-        ),
-        FontId::proportional(12.0),
-        look::muted(ui),
-    );
     if preview.document.is_some() {
         let reduced = preview
             .bounds
             .zip(content_bounds)
             .is_some_and(|(preview, real)| preview != real);
         painter.text(
-            pos2(outer.max.x - 18.0, outer.min.y + 12.0),
+            pos2(outer.max.x - 12.0, outer.min.y + 10.0),
             Align2::RIGHT_TOP,
             if reduced {
                 "LIVE PREVIEW · REDUCED"
             } else {
                 "LIVE PREVIEW"
             },
-            FontId::proportional(12.0),
+            FontId::proportional(11.0),
             look::accent(ui),
         );
     }
@@ -7022,10 +7043,9 @@ fn paint_image_editor(
     // stops erasing the edge from re-fitting the artwork on release.
     let bounds = PixelRect::new(0, 0, doc.width, doc.height);
     let preview_display_bounds = content_bounds.unwrap_or(bounds);
-    // The ruler strips frame the canvas, so the sheet is fitted inside them
-    // rather than under them.
-    let panel =
-        egui::Rect::from_min_max(outer.min + vec2(14.0, 52.0), outer.max - vec2(14.0, 34.0));
+    // Like ImageBear, the canvas fills the workspace and the rulers overlay its
+    // top and left edges; no title or hint strip pushes the sheet down.
+    let panel = outer;
     let ruler_left = if canvas_view.rulers {
         IMAGE_RULER_LEFT
     } else {
@@ -7040,6 +7060,8 @@ fn paint_image_editor(
     if area.width() <= 1.0 || area.height() <= 1.0 {
         return ImageEditOutcome::default();
     }
+    let top_ruler = egui::Rect::from_min_max(panel.min, pos2(panel.max.x, area.min.y));
+    let left_ruler = egui::Rect::from_min_max(panel.min, pos2(area.min.x, panel.max.y));
     if cache
         .key
         .as_ref()
@@ -7053,8 +7075,10 @@ fn paint_image_editor(
     if paint.tool != ImageTool::Select {
         cache.marquee = None;
     }
-    let fit_scale = (area.width() / bounds.w.max(1) as f32)
-        .min(area.height() / bounds.h.max(1) as f32)
+    // ImageBear fits with a 36 point pad, so the sheet reads as a sheet on the
+    // table instead of touching the rulers.
+    let fit_scale = ((area.width() - 36.0).max(32.0) / bounds.w.max(1) as f32)
+        .min((area.height() - 36.0).max(32.0) / bounds.h.max(1) as f32)
         .clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM);
     // A View-menu, keyboard, or canvas-menu zoom is applied here, where the
     // current fit scale is known.
@@ -7159,6 +7183,17 @@ fn paint_image_editor(
         ui.separator();
         ui.checkbox(&mut canvas_view.rulers, "Rulers");
         ui.checkbox(&mut canvas_view.grid, "Grid");
+        ui.checkbox(&mut canvas_view.guides, "Guides");
+        if ui
+            .add_enabled(
+                !doc.guides.is_empty(),
+                egui::Button::new(format!("Clear guides ({})", doc.guides.len())),
+            )
+            .clicked()
+        {
+            doc.clear_guides();
+            ui.close();
+        }
         ui.checkbox(&mut canvas_view.white_paper, "White canvas");
         ui.separator();
         if ui.button("Tool settings...").clicked() {
@@ -7170,40 +7205,9 @@ fn paint_image_editor(
         cache.tool_settings_request = Some(at);
     }
 
-    let fit_button =
-        egui::Rect::from_min_size(pos2(area.max.x - 98.0, area.min.y + 8.0), vec2(42.0, 20.0));
-    let actual_button =
-        egui::Rect::from_min_size(pos2(area.max.x - 52.0, area.min.y + 8.0), vec2(44.0, 20.0));
-    let fit_clicked = ui
-        .interact(fit_button, ui.scope_id().with("image_fit"), Sense::click())
-        .on_hover_text("Fit the whole sheet in the window")
-        .clicked();
-    let actual_clicked = ui
-        .interact(
-            actual_button,
-            ui.scope_id().with("image_actual"),
-            Sense::click(),
-        )
-        .on_hover_text("Show the image at one screen point per pixel")
-        .clicked();
-    if fit_clicked {
-        cache.zoom = None;
-        cache.pan = egui::Vec2::ZERO;
-        cache.marquee = None;
-    }
-    if actual_clicked {
-        cache.zoom = Some(1.0);
-        cache.pan = egui::Vec2::ZERO;
-        cache.marquee = None;
-    }
-
     let pointer_over_canvas = ui
         .input(|input| input.pointer.hover_pos())
-        .is_some_and(|pointer| {
-            area.contains(pointer)
-                && !fit_button.contains(pointer)
-                && !actual_button.contains(pointer)
-        });
+        .is_some_and(|pointer| area.contains(pointer));
     if response.hovered() && pointer_over_canvas {
         let (pinch, wheel) = ui.input(|input| {
             (
@@ -7225,9 +7229,19 @@ fn paint_image_editor(
     }
     let space_down = ui.input(|input| input.key_down(egui::Key::Space));
     let nav = cache.nav;
-    let panning = response.dragged_by(egui::PointerButton::Middle)
-        || (space_down && response.dragged_by(egui::PointerButton::Primary))
-        || (nav == CanvasNav::Hand && response.dragged_by(egui::PointerButton::Primary));
+    // A press on a ruler belongs to the guide, not to the Hand tool.
+    let over_ruler = ui
+        .input(|input| input.pointer.interact_pos())
+        .is_some_and(|pos| {
+            canvas_view.rulers
+                && ((pos.y < area.min.y && pos.x >= area.min.x)
+                    || (pos.x < area.min.x && pos.y >= area.min.y))
+        });
+    let panning = cache.guide_drag.is_none()
+        && !over_ruler
+        && (response.dragged_by(egui::PointerButton::Middle)
+            || (space_down && response.dragged_by(egui::PointerButton::Primary))
+            || (nav == CanvasNav::Hand && response.dragged_by(egui::PointerButton::Primary)));
     if panning {
         cache.zoom.get_or_insert(fit_scale);
         cache.pan += response.drag_delta();
@@ -7245,6 +7259,75 @@ fn paint_image_editor(
         cache.pan = clamp_image_pan(cache.pan, image_size, area);
     }
     let image_rect = egui::Rect::from_center_size(area.center() + cache.pan, image_size);
+    let pointer = ui.input(|input| input.pointer.interact_pos());
+    let primary_pressed = ui.input(|input| input.pointer.primary_pressed());
+    let primary_released = ui.input(|input| input.pointer.primary_released());
+    let primary_down = ui.input(|input| input.pointer.primary_down());
+    let alt_held = ui.input(|input| input.modifiers.alt);
+
+    // Rulers are not just a scale: dragging out of one drops a guide, exactly
+    // as ImageBear does. Alt-drag an existing guide to move it, and drag it
+    // back into the ruler to remove it.
+    let mut guide_activity = false;
+    if primary_pressed
+        && !space_down
+        && !panning
+        && let Some(pos) = pointer
+    {
+        let doc_value = |axis: GuideAxis, pos: egui::Pos2| match axis {
+            GuideAxis::Horizontal => ((pos.y - image_rect.min.y) / scale)
+                .round()
+                .clamp(0.0, bounds.h as f32),
+            GuideAxis::Vertical => ((pos.x - image_rect.min.x) / scale)
+                .round()
+                .clamp(0.0, bounds.w as f32),
+        };
+        if canvas_view.rulers && pos.y < area.min.y && pos.x >= area.min.x {
+            let id = doc.add_guide(GuideAxis::Horizontal, doc_value(GuideAxis::Horizontal, pos));
+            cache.guide_drag = Some(GuideDrag {
+                id,
+                axis: GuideAxis::Horizontal,
+            });
+            canvas_view.guides = true;
+            guide_activity = true;
+        } else if canvas_view.rulers && pos.x < area.min.x && pos.y >= area.min.y {
+            let id = doc.add_guide(GuideAxis::Vertical, doc_value(GuideAxis::Vertical, pos));
+            cache.guide_drag = Some(GuideDrag {
+                id,
+                axis: GuideAxis::Vertical,
+            });
+            canvas_view.guides = true;
+            guide_activity = true;
+        } else if alt_held
+            && canvas_view.guides
+            && area.contains(pos)
+            && let Some(drag) = guide_near(doc, pos, image_rect, scale)
+        {
+            cache.guide_drag = Some(drag);
+            guide_activity = true;
+        }
+    }
+    if let Some(drag) = cache.guide_drag {
+        guide_activity = true;
+        if primary_down && let Some(pos) = pointer {
+            let value = match drag.axis {
+                GuideAxis::Horizontal => (pos.y - image_rect.min.y) / scale,
+                GuideAxis::Vertical => (pos.x - image_rect.min.x) / scale,
+            };
+            doc.move_guide(drag.id, value);
+        }
+        if primary_released {
+            let removed = pointer.is_some_and(|pos| match drag.axis {
+                GuideAxis::Horizontal => pos.y < area.min.y,
+                GuideAxis::Vertical => pos.x < area.min.x,
+            });
+            if removed {
+                doc.remove_guide(drag.id);
+            }
+            cache.guide_drag = None;
+        }
+    }
+
     let area_painter = ui.painter_at(area);
     if canvas_view.white_paper {
         // A sign sheet is white vinyl, so the artwork sits on paper rather than
@@ -7261,7 +7344,30 @@ fn paint_image_editor(
     }
 
     // Keep the bytes moving under the cursor, not the blank window around it.
-    if response.hovered() && nav == CanvasNav::Hand {
+    if let Some(drag) = cache.guide_drag {
+        ui.ctx().set_cursor_icon(match drag.axis {
+            GuideAxis::Horizontal => egui::CursorIcon::ResizeVertical,
+            GuideAxis::Vertical => egui::CursorIcon::ResizeHorizontal,
+        });
+    } else if response.hovered()
+        && canvas_view.rulers
+        && pointer.is_some_and(|pos| top_ruler.contains(pos) && pos.x >= area.min.x)
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    } else if response.hovered()
+        && canvas_view.rulers
+        && pointer.is_some_and(|pos| left_ruler.contains(pos) && pos.y >= area.min.y)
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    } else if response.hovered()
+        && alt_held
+        && canvas_view.guides
+        && pointer.is_some_and(|pos| {
+            area.contains(pos) && guide_near(doc, pos, image_rect, scale).is_some()
+        })
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    } else if response.hovered() && nav == CanvasNav::Hand {
         ui.ctx().set_cursor_icon(if panning {
             egui::CursorIcon::Grabbing
         } else {
@@ -7285,11 +7391,10 @@ fn paint_image_editor(
     // The zoom tool: a click zooms around the pointer, Alt-click zooms out.
     if nav == CanvasNav::Zoom
         && !panning
+        && !guide_activity
         && response.clicked_by(egui::PointerButton::Primary)
         && let Some(pointer) = ui.input(|input| input.pointer.interact_pos())
         && area.contains(pointer)
-        && !fit_button.contains(pointer)
-        && !actual_button.contains(pointer)
     {
         let factor = if ui.input(|input| input.modifiers.alt) {
             0.8
@@ -7380,8 +7485,39 @@ fn paint_image_editor(
         Stroke::new(1.0, look::border(ui)),
         egui::StrokeKind::Inside,
     );
+    if scale >= 4.0 {
+        draw_image_pixel_grid(&area_painter, image_rect, bounds, scale);
+    }
     if canvas_view.grid {
         draw_image_grid(&area_painter, image_rect, bounds, scale, doc.dpi, units);
+    }
+    if canvas_view.guides && !doc.guides.is_empty() {
+        let guide_stroke = Stroke::new(1.0, IMAGE_GUIDE);
+        // Keep guides inside the sheet: the canvas painter is wider than the
+        // viewport, and a guide must not run across the inspector.
+        let guide_painter = area_painter.with_clip_rect(image_rect);
+        for guide in &doc.guides {
+            match guide.axis {
+                GuideAxis::Horizontal => {
+                    let y = image_rect.min.y + guide.position * scale;
+                    if y >= image_rect.min.y && y <= image_rect.max.y {
+                        guide_painter.line_segment(
+                            [pos2(image_rect.min.x, y), pos2(image_rect.max.x, y)],
+                            guide_stroke,
+                        );
+                    }
+                }
+                GuideAxis::Vertical => {
+                    let x = image_rect.min.x + guide.position * scale;
+                    if x >= image_rect.min.x && x <= image_rect.max.x {
+                        guide_painter.line_segment(
+                            [pos2(x, image_rect.min.y), pos2(x, image_rect.max.y)],
+                            guide_stroke,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     if !doc.selection.is_empty() {
@@ -7443,19 +7579,13 @@ fn paint_image_editor(
         committed: menu_committed,
         ..Default::default()
     };
-    let over_controls = fit_button.union(actual_button).contains(
-        ui.input(|input| input.pointer.interact_pos())
-            .unwrap_or(egui::Pos2::ZERO),
-    );
-    let pointer = ui.input(|input| input.pointer.interact_pos());
-    let primary_pressed = ui.input(|input| input.pointer.primary_pressed());
-    let primary_released = ui.input(|input| input.pointer.primary_released());
-    let primary_down = ui.input(|input| input.pointer.primary_down());
-    let painting_allowed = preview.document.is_none() && nav == CanvasNav::None;
+    let painting_allowed = preview.document.is_none()
+        && nav == CanvasNav::None
+        && !guide_activity
+        && cache.guide_drag.is_none();
     if primary_pressed
         && !space_down
         && painting_allowed
-        && !over_controls
         && pointer.is_some_and(|pointer| area.contains(pointer) && image_rect.contains(pointer))
     {
         let pointer = pointer.expect("the pointer is inside the canvas");
@@ -7529,7 +7659,7 @@ fn paint_image_editor(
         }
     }
 
-    if paint.tool == ImageTool::Select && nav == CanvasNav::None {
+    if paint.tool == ImageTool::Select && painting_allowed {
         if let Some(marquee) = &mut cache.marquee {
             if !space_down
                 && response.dragged_by(egui::PointerButton::Primary)
@@ -7561,7 +7691,6 @@ fn paint_image_editor(
         }
         if response.clicked_by(egui::PointerButton::Primary)
             && !space_down
-            && !over_controls
             && pointer.is_some_and(|pointer| area.contains(pointer))
         {
             cache.marquee = None;
@@ -7571,7 +7700,7 @@ fn paint_image_editor(
 
     if let Some(stroke) = cache.stroke.as_mut()
         && !space_down
-        && nav == CanvasNav::None
+        && painting_allowed
         && response.dragged_by(egui::PointerButton::Primary)
         && let Some(pointer) = pointer
     {
@@ -7584,61 +7713,17 @@ fn paint_image_editor(
         outcome.committed = true;
     }
 
-    for (rect, label) in [(fit_button, "Fit"), (actual_button, "100%")] {
-        let hovered = ui
-            .input(|input| input.pointer.hover_pos())
-            .is_some_and(|pointer| rect.contains(pointer));
-        if hovered {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        painter.rect_filled(
-            rect,
-            CornerRadius::same(3),
-            if hovered {
-                look::well_bg(ui)
-            } else {
-                look::bar_bg(ui)
-            },
-        );
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(3),
-            Stroke::new(1.0, look::border(ui)),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(11.0),
-            look::text(ui),
-        );
-    }
-    let zoom_percent = scale * 100.0;
-    let zoom_label = if zoom_percent < 1.0 {
-        format!("{zoom_percent:.1}%")
-    } else {
-        format!("{zoom_percent:.0}%")
-    };
-    let zoom_rect = egui::Rect::from_min_size(area.min + vec2(8.0, 8.0), vec2(52.0, 20.0));
-    painter.rect_filled(zoom_rect, CornerRadius::same(3), look::bar_bg(ui));
-    painter.text(
-        zoom_rect.center(),
-        Align2::CENTER_CENTER,
-        zoom_label,
-        FontId::proportional(11.0),
-        look::muted(ui),
-    );
-
+    cache.last_scale = Some(scale);
     if canvas_view.rulers {
-        draw_image_rulers(ui, panel, area, image_rect, bounds, scale, doc.dpi, units);
+        draw_image_rulers(
+            ui, panel, area, image_rect, bounds, scale, doc.dpi, units, pointer,
+        );
     }
 
     if paint.tool.paints()
-        && nav == CanvasNav::None
+        && painting_allowed
         && !panning
         && preview.document.is_none()
-        && !over_controls
         && let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
         && area.contains(pointer)
         && image_rect.contains(pointer)
@@ -7653,20 +7738,34 @@ fn paint_image_editor(
         area_painter.circle_filled(pointer, 1.0, Color32::WHITE);
     }
 
-    painter.text(
-        pos2(outer.min.x + 18.0, outer.max.y - 24.0),
-        Align2::LEFT_TOP,
-        format!(
-            "{} × {} px · {:.0} dpi · {} · finish in Cut when the pixels are final",
-            bounds.w,
-            bounds.h,
-            doc.dpi,
-            paint.tool.label()
-        ),
-        FontId::proportional(12.0),
-        look::muted(ui),
-    );
     outcome
+}
+
+/// The guide within five points of the pointer, if any. Used by Alt-drag and
+/// by the cursor so a guide feels like an object, not a painted line.
+fn guide_near(
+    doc: &CanvasDoc,
+    pointer: egui::Pos2,
+    image_rect: egui::Rect,
+    scale: f32,
+) -> Option<GuideDrag> {
+    let mut best: Option<(f32, GuideDrag)> = None;
+    for guide in &doc.guides {
+        let distance = match guide.axis {
+            GuideAxis::Horizontal => (image_rect.min.y + guide.position * scale - pointer.y).abs(),
+            GuideAxis::Vertical => (image_rect.min.x + guide.position * scale - pointer.x).abs(),
+        };
+        if distance <= 5.0 && best.is_none_or(|(nearest, _)| distance < nearest) {
+            best = Some((
+                distance,
+                GuideDrag {
+                    id: guide.id,
+                    axis: guide.axis,
+                },
+            ));
+        }
+    }
+    best.map(|(_, drag)| drag)
 }
 
 /// Zooms around the pointer, so the pixel under it stays under it.
@@ -7700,6 +7799,46 @@ fn round_grid_step(minimum: f32) -> f32 {
         .into_iter()
         .find(|step| *step >= minimum)
         .unwrap_or(50.0)
+}
+
+/// The single-pixel grid ImageBear shows from 400% up, so a brush dab can be
+/// placed against the pixel it will change.
+fn draw_image_pixel_grid(
+    painter: &egui::Painter,
+    image_rect: egui::Rect,
+    bounds: PixelRect,
+    scale: f32,
+) {
+    let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(128, 128, 128, 55));
+    let painter = painter.with_clip_rect(image_rect.intersect(painter.clip_rect()));
+    let first_x = (((painter.clip_rect().min.x - image_rect.min.x) / scale).floor() as i32)
+        .clamp(0, bounds.w as i32);
+    let last_x = (((painter.clip_rect().max.x - image_rect.min.x) / scale).ceil() as i32)
+        .clamp(0, bounds.w as i32);
+    for x in first_x..=last_x {
+        let screen = image_rect.min.x + x as f32 * scale;
+        painter.line_segment(
+            [
+                pos2(screen, image_rect.min.y),
+                pos2(screen, image_rect.max.y),
+            ],
+            stroke,
+        );
+    }
+    let first_y = (((painter.clip_rect().min.y - image_rect.min.y) / scale).floor() as i32)
+        .clamp(0, bounds.h as i32);
+    let last_y = (((painter.clip_rect().max.y - image_rect.min.y) / scale).ceil() as i32)
+        .clamp(0, bounds.h as i32);
+    for y in first_y..=last_y {
+        let screen = image_rect.min.y + y as f32 * scale;
+        painter.line_segment(
+            [
+                pos2(image_rect.min.x, screen),
+                pos2(image_rect.max.x, screen),
+            ],
+            stroke,
+        );
+    }
 }
 
 /// Paints the optional alignment grid over the sheet. The lines are physical,
@@ -7763,6 +7902,7 @@ fn draw_image_rulers(
     scale: f32,
     dpi: f32,
     units: CutUnits,
+    pointer: Option<egui::Pos2>,
 ) {
     let top = egui::Rect::from_min_max(panel.min, pos2(panel.max.x, area.min.y));
     let left = egui::Rect::from_min_max(panel.min, pos2(area.min.x, panel.max.y));
@@ -7786,13 +7926,17 @@ fn draw_image_rulers(
 
     let mm_per_px = 25.4 / dpi.max(1.0);
     let units_per_px = units.from_mm(mm_per_px);
-    let step_units = round_grid_step((72.0 / scale) * units_per_px);
+    // ImageBear's continuous 1/2/5 picker, not a short fixed list: at a fit
+    // zoom this lands on 20 mm where the old list jumped to 50 mm and left the
+    // ruler almost empty.
+    let step_units = ruler_step_units(scale / units_per_px.max(1.0e-4));
     let step_px = units.to_mm(step_units) / mm_per_px;
     if !step_px.is_finite() || step_px <= 0.0 {
         return;
     }
     let tick = Stroke::new(1.0, look::muted(ui).gamma_multiply(0.75));
     let label_color = look::muted(ui);
+    let font = FontId::proportional(9.5);
 
     let first_x = (((area.min.x - image_rect.min.x) / scale) / step_px).floor() * step_px;
     let mut x = first_x.max(0.0);
@@ -7800,15 +7944,29 @@ fn draw_image_rulers(
         let screen = image_rect.min.x + x * scale;
         if screen >= area.min.x - 0.5 && screen <= area.max.x + 0.5 {
             painter.line_segment(
-                [pos2(screen, top.max.y - 4.0), pos2(screen, top.max.y)],
+                [pos2(screen, top.max.y - 6.0), pos2(screen, top.max.y)],
                 tick,
             );
             painter.text(
-                pos2(screen + 2.0, top.min.y + 2.0),
+                pos2(screen + 2.0, top.min.y + 1.0),
                 Align2::LEFT_TOP,
-                units.format_length_value(units.from_mm(x * mm_per_px)),
-                FontId::proportional(10.0),
+                units.format_length_value(x * mm_per_px),
+                font.clone(),
                 label_color,
+            );
+        }
+        let mid = x + step_px * 0.5;
+        let mid_screen = image_rect.min.x + mid * scale;
+        if mid <= bounds.w as f32
+            && mid_screen >= area.min.x - 0.5
+            && mid_screen <= area.max.x + 0.5
+        {
+            painter.line_segment(
+                [
+                    pos2(mid_screen, top.max.y - 3.5),
+                    pos2(mid_screen, top.max.y),
+                ],
+                tick,
             );
         }
         x += step_px;
@@ -7820,19 +7978,64 @@ fn draw_image_rulers(
         let screen = image_rect.min.y + y * scale;
         if screen >= area.min.y - 0.5 && screen <= area.max.y + 0.5 {
             painter.line_segment(
-                [pos2(left.max.x - 4.0, screen), pos2(left.max.x, screen)],
+                [pos2(left.max.x - 6.0, screen), pos2(left.max.x, screen)],
                 tick,
             );
             painter.text(
-                pos2(left.max.x - 5.0, screen),
-                Align2::RIGHT_CENTER,
-                units.format_length_value(units.from_mm(y * mm_per_px)),
-                FontId::proportional(10.0),
+                pos2(left.min.x + 2.0, screen + 1.0),
+                Align2::LEFT_TOP,
+                units.format_length_value(y * mm_per_px),
+                font.clone(),
                 label_color,
+            );
+        }
+        let mid = y + step_px * 0.5;
+        let mid_screen = image_rect.min.y + mid * scale;
+        if mid <= bounds.h as f32
+            && mid_screen >= area.min.y - 0.5
+            && mid_screen <= area.max.y + 0.5
+        {
+            painter.line_segment(
+                [
+                    pos2(left.max.x - 3.5, mid_screen),
+                    pos2(left.max.x, mid_screen),
+                ],
+                tick,
             );
         }
         y += step_px;
     }
+
+    // The cursor marks in both rulers make the scale usable while painting.
+    if let Some(pointer) = pointer.filter(|pointer| area.contains(*pointer)) {
+        let marker = Stroke::new(1.0, IMAGE_GUIDE);
+        painter.line_segment(
+            [pos2(pointer.x, top.min.y), pos2(pointer.x, top.max.y)],
+            marker,
+        );
+        painter.line_segment(
+            [pos2(left.min.x, pointer.y), pos2(left.max.x, pointer.y)],
+            marker,
+        );
+    }
+}
+
+/// ImageBear's 1/2/5 ruler step: a round unit value that keeps major labels
+/// about 70 points apart at the current zoom.
+fn ruler_step_units(point_per_unit: f32) -> f32 {
+    let raw = 70.0 / point_per_unit.max(1.0e-4);
+    let pow10 = 10_f32.powf(raw.log10().floor());
+    let norm = raw / pow10;
+    let nice = if norm < 1.5 {
+        1.0
+    } else if norm < 3.5 {
+        2.0
+    } else if norm < 7.5 {
+        5.0
+    } else {
+        10.0
+    };
+    (nice * pow10).max(0.1)
 }
 
 fn paint_image_message(ui: &mut egui::Ui, message: &str) {
@@ -9585,7 +9788,7 @@ mod tests {
             for expected in [
                 "Artwork",
                 "Brush",
-                "Preset",
+                "Hard Round",
                 "Hardness",
                 "Opacity",
                 "Send to cut →",
@@ -9790,6 +9993,57 @@ mod tests {
             preview_step_for(20_000, 10_000, IMAGE_PREVIEW_MAX_PIXELS),
             3
         );
+    }
+
+    #[test]
+    fn ruler_steps_are_readable_at_fit_and_native_zoom() {
+        // 4 px/mm at 102 dpi, fitted at 0.63 and at 100%.
+        assert_eq!(
+            ruler_step_units(2.53),
+            20.0,
+            "a fitted mm ruler labels 20 mm"
+        );
+        assert_eq!(ruler_step_units(4.02), 20.0, "100% still reads 20 mm");
+        // 102 px/in, fitted and native. The old fixed list jumped to 2 in and
+        // left the ruler with almost no labels.
+        assert_eq!(
+            ruler_step_units(64.3),
+            1.0,
+            "a fitted inch ruler labels 1 in"
+        );
+        assert!(
+            (ruler_step_units(102.0) - 0.5).abs() < 1.0e-4,
+            "100% labels every half inch"
+        );
+
+        for points_per_unit in [2.53, 4.02, 64.3, 102.0, 12.0, 250.0] {
+            let spacing = ruler_step_units(points_per_unit) * points_per_unit;
+            assert!(
+                (35.0..=105.0).contains(&spacing),
+                "labels stay between 35 and 105 points apart, got {spacing} for {points_per_unit}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_guide_is_found_only_near_its_line() {
+        let mut doc = CanvasDoc::new_blank("Guides", 100, 80, None);
+        let horizontal = doc.add_guide(GuideAxis::Horizontal, 30.0);
+        let vertical = doc.add_guide(GuideAxis::Vertical, 50.0);
+        let image_rect = egui::Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 160.0));
+        let scale = 2.0;
+
+        let near = guide_near(&doc, pos2(120.0, 20.0 + 60.0 + 3.0), image_rect, scale)
+            .expect("three points below the horizontal guide");
+        assert_eq!(near.id, horizontal);
+        let near = guide_near(&doc, pos2(10.0 + 100.0 - 4.0, 100.0), image_rect, scale)
+            .expect("four points left of the vertical guide");
+        assert_eq!(near.id, vertical);
+        assert!(
+            guide_near(&doc, pos2(120.0, 100.0), image_rect, scale).is_none(),
+            "a point away from both guides must not grab one"
+        );
+        assert!(CanvasViewOptions::default().guides);
     }
 
     #[test]

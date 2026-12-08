@@ -15,8 +15,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   outlines, which 2.0 moved out of the engine, so nothing about cutting
   depends on the new release.
 
+- **The Image workspace follows ImageBear's canvas and rulers.** The canvas
+  now fills the workspace with the rulers overlaid on its top and left, and
+  the old in-canvas title, hint bar, footer, and floating Fit/100% badge are
+  gone; fit uses ImageBear's 36-point pad and the zoom controls moved into
+  the status bar. Rulers pick a readable 1/2/5 step at every zoom, draw major
+  and minor ticks in the document unit, and mark the pointer in cyan. Drag a
+  guide out of either ruler, Alt-drag to move it, drop it back on a ruler to
+  delete it, and toggle guides from View > Guides or Ctrl+;. A pixel grid
+  appears at 400% and above.
+- **Brush presets are picked from painted previews.** The options bar shows
+  the current brush's preview, name, and size, and opens a grouped picker
+  (General, Calligraphy, Dry Media) whose rows carry a painted tip, name, and
+  diameter, with size and hardness at the foot. Editing any brush value
+  labels the brush **Custom** instead of leaving a preset name over different
+  settings. The duplicate preset list in the dock is gone, and the inspector's
+  long explanatory paragraphs were trimmed so the brush controls stay in view.
+
 ### Fixed
 
+- **Ruler labels were double-converted.** An inch ruler read 0.079, 0.157,
+  0.236 instead of 2, 4, 6 because the display conversion ran twice; labels
+  now come from the document position in millimetres converted once.
+- **Guides painted across the inspector.** Guide lines ran the full width of
+  the canvas painter, through the side panel and status bar; they are now
+  clipped to the sheet.
 - **Area-text cuts clip at the box edge, mid glyph.** A text box with a height
   used to drop any line whose baseline sat below the bottom from the cut, so a
   line the canvas showed half-clipped disappeared from the blade entirely. The

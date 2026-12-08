@@ -22,15 +22,16 @@ use cutbear_plotter::text_outline::outline_paths;
 use cutbear_plotter::{build_cut_plan, cut_layers};
 use cutbear_ui::CutBearState;
 use editor_core::{
-    AdjustmentOp, Affine2D, AnchorPoint, BUILTIN_BRUSH_PRESETS, BlendMode, BrushSettings,
-    BrushTipShape, CanvasDoc, ColorRgba8, EyedropperSampleSize, FilterOp, FreeTransformQuad,
-    HistoryAction, HistoryEntry, HistoryStack, Layer, LayerId, LayerKind, LayerStyles, MarqueeMode,
-    PixelRect, ResampleFilter, SelectionMask, SelectionOp, StrokeCap, StrokeJoin, StrokePosition,
-    TextAlign, TextLayer, TextWarp, TileGrid, VectorContent, VectorFill, VectorPath, VectorStroke,
-    VectorSubpath, apply_adjustment_commit, apply_adjustment_preview, apply_filter_commit,
-    apply_filter_preview, list_system_font_families, raster_non_empty_bounds, resize_rgba8,
+    AdjustmentOp, Affine2D, AnchorPoint, BUILTIN_BRUSH_PRESETS, BlendMode, BrushPreset,
+    BrushSettings, BrushTipShape, CanvasDoc, ColorRgba8, EyedropperSampleSize, FilterOp,
+    FreeTransformQuad, HistoryAction, HistoryEntry, HistoryStack, Layer, LayerId, LayerKind,
+    LayerStyles, MarqueeMode, PixelRect, ResampleFilter, SelectionMask, SelectionOp, StrokeCap,
+    StrokeJoin, StrokePosition, TextAlign, TextLayer, TextWarp, TileGrid, VectorContent,
+    VectorFill, VectorPath, VectorStroke, VectorSubpath, apply_adjustment_commit,
+    apply_adjustment_preview, apply_filter_commit, apply_filter_preview, list_system_font_families,
+    raster_non_empty_bounds, resize_rgba8,
 };
-use egui::{Color32, RichText};
+use egui::{Color32, Pos2, RichText, Shape, Stroke, pos2, vec2};
 
 use crate::app::{ERROR, compose_affine, polylines_to_vector_path};
 use cutbear_ui::theme as look;
@@ -1194,6 +1195,8 @@ impl DesignTools {
     /// or tolerance, contiguity, opacity, and colour for the fill. Escape or
     /// the window's close button puts it away.
     fn show_tool_settings(&mut self, ctx: &egui::Context) {
+        let brush_before = self.brush;
+        let preset_before = self.brush_preset;
         let Some(at) = self.tool_settings_at else {
             return;
         };
@@ -1281,12 +1284,24 @@ impl DesignTools {
         if !open || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.tool_settings_at = None;
         }
+        self.mark_custom_brush_if_changed(brush_before, preset_before);
+    }
+
+    /// Editing any brush value by hand means the selected preset no longer
+    /// describes the brush. ImageBear labels that state Custom instead of
+    /// leaving a preset name over different settings.
+    fn mark_custom_brush_if_changed(&mut self, before: BrushSettings, preset_before: usize) {
+        if self.brush != before && self.brush_preset == preset_before {
+            self.brush_preset = BUILTIN_BRUSH_PRESETS.len();
+        }
     }
 
     /// The compact tool controls that sit in the options bar while the Image
     /// page is open. It mirrors ImageBear's preset / size / hardness / opacity /
     /// flow / spacing strip without taking space from the canvas.
     pub(crate) fn show_paint_options(&mut self, ui: &mut egui::Ui) {
+        let brush_before = self.brush;
+        let preset_before = self.brush_preset;
         ui.label(
             RichText::new(self.image_tool.label())
                 .size(15.0)
@@ -1302,7 +1317,7 @@ impl DesignTools {
                 );
             }
             ImageTool::Brush | ImageTool::Eraser => {
-                brush_preset_combo(ui, &mut self.brush_preset, &mut self.brush, true);
+                brush_preset_combo(ui, &mut self.brush_preset, &mut self.brush);
                 if self.image_tool == ImageTool::Brush {
                     ui.label("Mode");
                     blend_mode_combo(ui, &mut self.brush.blend_mode, "cutbear_top_brush_mode");
@@ -1366,12 +1381,15 @@ impl DesignTools {
                     .on_hover_text("Fill colour; click to open the colour picker");
             }
         }
+        self.mark_custom_brush_if_changed(brush_before, preset_before);
     }
 
     /// The full Draw section on the Image page: the same tools as the rail,
     /// the colour picker and swatches, and every brush parameter the engine
     /// exposes for the selected tool.
     fn show_draw_controls(&mut self, ui: &mut egui::Ui) {
+        let brush_before = self.brush;
+        let preset_before = self.brush_preset;
         section(ui, "Draw");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -1421,7 +1439,6 @@ impl DesignTools {
             }
         });
         if self.image_tool.paints() {
-            self.show_brush_presets(ui);
             if self.image_tool == ImageTool::Brush {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Mode");
@@ -1498,14 +1515,6 @@ impl DesignTools {
                 "Close breaks up to this wide in the visible outlines before the fill spreads",
             );
             percent_slider(ui, "Fill opacity", &mut self.fill_opacity, 0.0, 100.0);
-        } else {
-            ui.label(
-                RichText::new(
-                    "Drag on the canvas to select. Shift adds, Alt subtracts, and a click without a drag clears the selection. Brush and fill respect the selection.",
-                )
-                .small()
-                .color(look::muted(ui)),
-            );
         }
         if self.image_live_preview.is_some() {
             ui.label(
@@ -1516,57 +1525,7 @@ impl DesignTools {
                 .color(look::accent(ui)),
             );
         }
-    }
-
-    /// The engine's named brushes, listed instead of buried in a combo. A
-    /// preset replaces the whole brush (tip, spacing, and all), so the library
-    /// and the options bar never disagree about what "Hard Round" means.
-    fn show_brush_presets(&mut self, ui: &mut egui::Ui) {
-        if BUILTIN_BRUSH_PRESETS.is_empty() {
-            return;
-        }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Brushes").strong().color(look::text(ui)));
-            ui.label(
-                RichText::new("engine presets")
-                    .small()
-                    .color(look::muted(ui)),
-            );
-        });
-        egui::ScrollArea::vertical()
-            .id_salt("cutbear_brush_library")
-            .max_height(150.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                let mut category = "";
-                for (index, preset) in BUILTIN_BRUSH_PRESETS.iter().enumerate() {
-                    if preset.category != category {
-                        category = preset.category;
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(category).small().color(look::muted(ui)));
-                    }
-                    let selected = self.brush_preset == index;
-                    let response = ui
-                        .add_sized(
-                            [ui.available_width().max(80.0), 21.0],
-                            egui::Button::new(RichText::new(preset.name).size(12.0))
-                                .selected(selected)
-                                .truncate(),
-                        )
-                        .on_hover_text(format!(
-                            "{} · {} px · {}% hardness · {} flow",
-                            preset.category,
-                            preset.settings.diameter.round(),
-                            (preset.settings.hardness * 100.0).round(),
-                            (preset.settings.flow * 100.0).round()
-                        ));
-                    if response.clicked() {
-                        self.brush_preset = index;
-                        self.brush = preset.settings;
-                    }
-                }
-            });
+        self.mark_custom_brush_if_changed(brush_before, preset_before);
     }
 
     /// Opens the type page and puts the caret in the words field, so the Type
@@ -2828,24 +2787,16 @@ impl DesignTools {
         let bounds = self
             .active_image_bounds(doc)
             .unwrap_or_else(|| PixelRect::new(0, 0, doc.width, doc.height));
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!("{name} · image"))
-                    .small()
-                    .color(look::muted(ui)),
-            )
-            .truncate(),
-        )
-        .on_hover_text(format!("{name} · image"));
-        ui.label(
-            RichText::new(format!(
-                "{} × {} px · {:.0} dpi",
-                bounds.w, bounds.h, doc.dpi
-            ))
-            .small()
-            .color(look::muted(ui)),
+        let info = format!(
+            "{name} · {} × {} px · {:.0} dpi",
+            bounds.w, bounds.h, doc.dpi
         );
         ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::Label::new(RichText::new(&info).small().color(look::muted(ui)))
+                    .truncate(),
+            )
+            .on_hover_text(&info);
             if ui
                 .button("Vectorize")
                 .on_hover_text(
@@ -2870,27 +2821,6 @@ impl DesignTools {
         });
         self.show_draw_controls(ui);
         if doc.selection.is_empty() {
-            let hint = match self.image_tool {
-                ImageTool::Select => {
-                    "Drag on the image to select an area. Hold Shift to add or Alt to subtract. This selection limits pixel edits here; the cut source stays as chosen in Cut."
-                }
-                ImageTool::Brush => {
-                    "Drag on the image to paint. The brush obeys the colour, size, hardness, flow, and selection above; right-click the canvas for the brush settings."
-                }
-                ImageTool::Eraser => {
-                    "Drag on the image to lift pixels. Hardness, opacity, and flow soften the eraser."
-                }
-                ImageTool::Eyedropper => {
-                    "Click the image to sample its composited colour; the brush and fill use it immediately."
-                }
-                ImageTool::Fill => {
-                    "Click a matching area to flood-fill it. Tolerance and Contiguous decide how far the fill spreads."
-                }
-                ImageTool::SmartFill => {
-                    "Click inside line art to fill it. The visible artwork is the boundary, so outlines on other layers hold the fill, and Gap tolerance closes small breaks."
-                }
-            };
-            ui.label(RichText::new(hint).small().color(look::muted(ui)));
             ui.horizontal_wrapped(|ui| {
                 if ui.small_button("Select all").clicked() {
                     doc.select_all();
@@ -2907,22 +2837,18 @@ impl DesignTools {
             });
         } else {
             let selected = doc.selection.bounds();
-            ui.label(
-                RichText::new(format!(
-                    "Adjustments, filters, brush strokes, and fills apply inside the {} × {} px selection.",
-                    selected.w, selected.h
-                ))
-                .small()
-                .color(look::accent(ui)),
-            );
-            ui.label(
-                RichText::new(
-                    "Scale, rotate, flip, and crop to image act on the whole image or sheet. The cut source stays as chosen in Cut.",
-                )
-                .small()
-                .color(look::muted(ui)),
-            );
             ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Selection {} × {} px",
+                        selected.w, selected.h
+                    ))
+                    .small()
+                    .color(look::accent(ui)),
+                )
+                .on_hover_text(
+                    "Adjustments, filters, brush strokes, and fills apply inside the selection; scale, rotate, flip, and crop act on the whole image.",
+                );
                 if ui.small_button("Select all").clicked() {
                     doc.select_all();
                     self.image_error = None;
@@ -3061,13 +2987,6 @@ impl DesignTools {
                 self.report_image(result, cut);
             }
         });
-        ui.label(
-            RichText::new(
-                "Scaling and rotation resample the pixels about the document centre; parts pushed outside the sheet are clipped. Each edit is one undo step.",
-            )
-            .small()
-            .color(look::muted(ui)),
-        );
 
         section(ui, "Adjust");
         if self.image_scroll_to == Some(ImageSection::Adjust) {
@@ -4063,47 +3982,257 @@ impl DesignTools {
     }
 }
 
+/// A small painted sample of a brush tip, ported from ImageBear's preset
+/// picker. The same preview sits in the options bar and in every library row,
+/// so a preset can be recognised by its edge and texture, not only its name.
+fn draw_brush_preview(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    settings: BrushSettings,
+    color: Color32,
+) {
+    let radius =
+        (rect.width().min(rect.height()) * 0.38).clamp(2.0, rect.width().min(rect.height()) * 0.42);
+    let center = rect.center();
+    let roundness = settings.roundness.clamp(0.15, 1.0);
+    let angle = settings.angle_deg.to_radians();
+    let (sa, ca) = angle.sin_cos();
+    let soft = 1.0 - settings.hardness.clamp(0.0, 1.0);
+    let rings = if soft > 0.15 && settings.tip_shape == BrushTipShape::Round {
+        3
+    } else {
+        1
+    };
+
+    match settings.tip_shape {
+        BrushTipShape::Square => {
+            let hw = radius * 0.85;
+            let hh = hw * roundness;
+            let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
+            let points: Vec<Pos2> = corners
+                .into_iter()
+                .map(|(x, y)| pos2(center.x + x * ca - y * sa, center.y + x * sa + y * ca))
+                .collect();
+            painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+        }
+        BrushTipShape::Spatter => {
+            for (ox, oy, sr) in [
+                (-0.45, -0.25, 0.28),
+                (0.30, -0.45, 0.24),
+                (0.05, 0.05, 0.34),
+                (-0.30, 0.45, 0.22),
+                (0.50, 0.32, 0.26),
+            ] {
+                painter.circle_filled(
+                    pos2(center.x + ox * radius, center.y + oy * radius),
+                    (radius * sr).max(1.2),
+                    color,
+                );
+            }
+        }
+        BrushTipShape::Chalk | BrushTipShape::Charcoal => {
+            let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 190);
+            painter.circle_filled(center, radius * 0.82, fill);
+            for (sx, sy) in [(-0.4, -0.3), (0.35, -0.2), (-0.15, 0.4), (0.4, 0.35)] {
+                painter.circle_filled(
+                    pos2(center.x + sx * radius, center.y + sy * radius),
+                    (radius * 0.2).max(1.0),
+                    Color32::from_rgba_unmultiplied(20, 20, 20, 140),
+                );
+            }
+        }
+        BrushTipShape::WetEdge => {
+            let inner = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 110);
+            painter.circle_filled(center, radius, inner);
+            painter.circle_stroke(center, radius * 0.88, Stroke::new(1.5, color));
+        }
+        BrushTipShape::Round => {
+            for ring in (0..rings).rev() {
+                let fraction = (ring + 1) as f32 / rings as f32;
+                let ring_radius = radius * (1.0 - (rings - 1 - ring) as f32 * 0.22);
+                let alpha = if rings == 1 {
+                    245
+                } else {
+                    (230.0 * (1.0 - fraction * 0.55 * soft)) as u8
+                };
+                let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+                if (roundness - 1.0).abs() < 0.05 {
+                    painter.circle_filled(center, ring_radius, fill);
+                } else {
+                    let steps = 16;
+                    let points: Vec<Pos2> = (0..steps)
+                        .map(|index| {
+                            let theta = (index as f32 / steps as f32) * std::f32::consts::TAU;
+                            let local_x = theta.cos() * ring_radius;
+                            let local_y = theta.sin() * ring_radius * roundness;
+                            pos2(
+                                center.x + local_x * ca - local_y * sa,
+                                center.y + local_x * sa + local_y * ca,
+                            )
+                        })
+                        .collect();
+                    painter.add(Shape::convex_polygon(points, fill, Stroke::NONE));
+                }
+            }
+        }
+    }
+}
+
 /// The named brush presets from the engine. Choosing one replaces the full
 /// brush configuration, including tip shape and spacing, so the options bar
 /// and inspector never disagree about what "Hard Round" means.
-fn brush_preset_combo(
-    ui: &mut egui::Ui,
-    selected: &mut usize,
-    brush: &mut BrushSettings,
-    compact: bool,
-) {
+fn brush_preset_combo(ui: &mut egui::Ui, selected: &mut usize, brush: &mut BrushSettings) {
     if BUILTIN_BRUSH_PRESETS.is_empty() {
         return;
     }
-    let id = if compact {
-        "cutbear_brush_preset_top"
-    } else {
-        "cutbear_brush_preset"
-    };
     let current = BUILTIN_BRUSH_PRESETS
         .get(*selected)
         .map_or("Custom", |preset| preset.name);
-    ui.label("Preset");
-    egui::ComboBox::from_id_salt(id)
-        .width(if compact { 132.0 } else { 210.0 })
-        .selected_text(current)
-        .show_ui(ui, |ui| {
-            for (index, preset) in BUILTIN_BRUSH_PRESETS.iter().enumerate() {
-                if ui
-                    .selectable_label(*selected == index, preset.name)
-                    .on_hover_text(format!(
-                        "{} px · {}% hardness · {} category",
-                        preset.settings.diameter,
-                        (preset.settings.hardness * 100.0).round(),
-                        preset.category
-                    ))
-                    .clicked()
-                {
-                    *selected = index;
-                    *brush = preset.settings;
+    let (preview, _) = ui.allocate_exact_size(vec2(26.0, 24.0), egui::Sense::hover());
+    ui.painter().rect_filled(
+        preview,
+        egui::CornerRadius::same(2),
+        Color32::from_rgb(38, 38, 38),
+    );
+    ui.painter().rect_stroke(
+        preview,
+        egui::CornerRadius::same(2),
+        Stroke::new(1.0, look::border(ui)),
+        egui::StrokeKind::Inside,
+    );
+    draw_brush_preview(ui.painter(), preview.shrink(2.0), *brush, look::text(ui));
+    ui.menu_button(format!("{current} ({:.0} px) ▾", brush.diameter), |ui| {
+        ui.set_width(300.0);
+        ui.strong("Brush Presets");
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("cutbear_brush_preset_scroll")
+            .max_height(300.0)
+            .show(ui, |ui| {
+                let mut category = "";
+                for (index, preset) in BUILTIN_BRUSH_PRESETS.iter().enumerate() {
+                    if preset.category != category {
+                        category = preset.category;
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(category).small().color(look::muted(ui)));
+                    }
+                    if brush_preset_row(ui, preset, *selected == index) {
+                        *selected = index;
+                        *brush = preset.settings;
+                        ui.close();
+                    }
                 }
+            });
+        ui.separator();
+        let mut diameter = brush.diameter;
+        if ui
+            .add(
+                egui::Slider::new(&mut diameter, 1.0..=5000.0)
+                    .logarithmic(true)
+                    .suffix(" px")
+                    .text("Size"),
+            )
+            .changed()
+        {
+            brush.diameter = diameter;
+            *selected = BUILTIN_BRUSH_PRESETS.len();
+        }
+        let mut hardness = brush.hardness * 100.0;
+        if ui
+            .add(
+                egui::Slider::new(&mut hardness, 0.0..=100.0)
+                    .fixed_decimals(0)
+                    .suffix("%")
+                    .text("Hardness"),
+            )
+            .changed()
+        {
+            brush.hardness = hardness / 100.0;
+            *selected = BUILTIN_BRUSH_PRESETS.len();
+        }
+    });
+}
+
+/// One preview row shared by the options-bar picker and the dock library.
+fn brush_preset_row(ui: &mut egui::Ui, preset: &BrushPreset, selected: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width().max(80.0), 28.0),
+        egui::Sense::click(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(3),
+        if selected {
+            look::well_bg(ui)
+        } else if response.hovered() {
+            look::bar_bg(ui)
+        } else {
+            Color32::TRANSPARENT
+        },
+    );
+    if selected {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(3),
+            Stroke::new(1.0, look::accent(ui).gamma_multiply(0.6)),
+            egui::StrokeKind::Inside,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(rect.min, pos2(rect.min.x + 2.0, rect.max.y)),
+            egui::CornerRadius::ZERO,
+            look::accent(ui),
+        );
+    }
+    let preview = egui::Rect::from_min_size(rect.min + vec2(3.0, 2.0), vec2(28.0, 24.0));
+    painter.rect_filled(
+        preview,
+        egui::CornerRadius::same(2),
+        Color32::from_rgb(38, 38, 38),
+    );
+    painter.rect_stroke(
+        preview,
+        egui::CornerRadius::same(2),
+        Stroke::new(1.0, look::border(ui)),
+        egui::StrokeKind::Inside,
+    );
+    draw_brush_preview(
+        &painter,
+        preview.shrink(2.0),
+        preset.settings,
+        look::text(ui),
+    );
+    painter.text(
+        pos2(rect.min.x + 38.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        preset.name,
+        egui::FontId::proportional(12.0),
+        look::text(ui),
+    );
+    painter.text(
+        pos2(rect.max.x - 5.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        format!("{:.0}px", preset.settings.diameter),
+        egui::FontId::proportional(9.5),
+        look::muted(ui),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+        .on_hover_text(format!(
+            "{} · {} px · {}% hardness · {} flow{}",
+            preset.category,
+            preset.settings.diameter.round(),
+            (preset.settings.hardness * 100.0).round(),
+            (preset.settings.flow * 100.0).round(),
+            if preset.settings.scatter > 0.0 {
+                format!(" · {:.0}% scatter", preset.settings.scatter * 100.0)
+            } else {
+                String::new()
             }
-        });
+        ))
+        .clicked()
 }
 
 /// A percentage control backed by a `0.0..=1.0` engine value, with its own
