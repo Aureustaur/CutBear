@@ -104,6 +104,14 @@ pub fn outline_paths(layer: &TextLayer) -> VectorPath {
         buffer.shape_until_scroll(&mut eng.font_system, false);
 
         for run in buffer.layout_runs() {
+            // A text box with a height clips the copy below its bottom edge on
+            // the canvas, so those lines must not reach the blade either.
+            if layer
+                .box_height
+                .is_some_and(|height| run.line_y > height.max(0.0))
+            {
+                break;
+            }
             let mut track_offset = 0.0_f32;
             for glyph in run.glyphs {
                 let gx = layer.pos[0] + track_offset;
@@ -213,6 +221,33 @@ fn finish_subpath(path: &mut VectorPath, points: &mut Vec<AnchorPoint>, closed: 
 mod tests {
     use super::*;
     use editor_core::list_system_font_families;
+
+    #[test]
+    fn a_text_box_height_clips_the_lines_past_its_bottom() {
+        if list_system_font_families().is_empty() {
+            return;
+        }
+        let mut layer = TextLayer::new(
+            "ONE TWO THREE FOUR",
+            [10.0, 40.0],
+            editor_core::ColorRgba8::BLACK,
+            400,
+            400,
+        );
+        layer.font_size = 40.0;
+        layer.box_width = Some(110.0);
+        let wrapped = outline_paths(&layer);
+        assert!(!wrapped.subpaths.is_empty(), "the wrapped copy outlines");
+
+        layer.box_height = Some(50.0);
+        let clipped = outline_paths(&layer);
+        assert!(
+            clipped.subpaths.len() < wrapped.subpaths.len(),
+            "clipping kept every contour: {} of {}",
+            clipped.subpaths.len(),
+            wrapped.subpaths.len()
+        );
+    }
 
     #[test]
     fn outlines_keep_holes_as_opposite_wound_subpaths() {

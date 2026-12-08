@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Area text with a real box.** Type can now live in a box with a width and a
+  height: long copy wraps to the width and is clipped at the bottom edge, using
+  the engine's `box_height`. The Type page's Wrap control is now **Text box**
+  with width and height in millimetres, and **Clip** turns the height off again
+  for a box that grows downwards. Dragging with the **Type** tool draws the box
+  out on the sheet and types into it, while a plain click still places point
+  text. The cut follows the box, so copy clipped on the canvas is not cut.
 - **Type effects cut as real paths.** The stroke and drop shadow on a type
   layer are no longer canvas-only. The cut grows the letters by an outside
   stroke's full width or a centre stroke's half, so the counters shrink by the

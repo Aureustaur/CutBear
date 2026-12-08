@@ -4124,6 +4124,19 @@ impl CutBearApp {
                                     Err(error) => self.status = Some(error),
                                 }
                             }
+                            if let Some((origin, size)) = outcome.type_box {
+                                match self.design.place_text_box(doc, origin, size) {
+                                    Ok(_) => {
+                                        self.canvas_tools.set_tool(CanvasTool::Select);
+                                        self.cut.layout_changed();
+                                        self.status = Some(
+                                            "Text box added — long copy wraps and clips inside it"
+                                                .to_string(),
+                                        );
+                                    }
+                                    Err(error) => self.status = Some(error),
+                                }
+                            }
                             if let Some(notice) = outcome.notice {
                                 self.status = Some(notice);
                             }
@@ -5800,6 +5813,9 @@ fn job_to_svg(job: &CutJob) -> Result<String, String> {
 struct CanvasOutcome {
     picked: Option<LayerId>,
     type_at: Option<[f32; 2]>,
+    /// A text box dragged out on the canvas: its top-left corner and its size
+    /// in document pixels.
+    type_box: Option<([f32; 2], [f32; 2])>,
     changed: bool,
     notice: Option<String>,
 }
@@ -6096,7 +6112,26 @@ fn paint_document(
     match tool {
         CanvasTool::Select => {}
         CanvasTool::Type => {
-            if clicked {
+            if canvas.drag_started_by(egui::PointerButton::Primary) {
+                canvas_tools.shape_start = document_point;
+            }
+            if canvas.drag_stopped_by(egui::PointerButton::Primary) {
+                if let (Some(start), Some(end)) =
+                    (canvas_tools.shape_start.take(), document_point)
+                {
+                    let (width, height) = (end[0] - start[0], end[1] - start[1]);
+                    if width.abs() >= 6.0 && height.abs() >= 6.0 {
+                        // A real drag draws a text box; anything smaller is a
+                        // click that misplaced the pointer.
+                        outcome.type_box = Some((
+                            [start[0].min(end[0]), start[1].min(end[1])],
+                            [width.abs(), height.abs()],
+                        ));
+                    } else {
+                        outcome.type_at = Some(start);
+                    }
+                }
+            } else if clicked {
                 outcome.type_at = document_point;
             }
         }

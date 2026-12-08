@@ -867,6 +867,9 @@ pub(crate) struct DesignTools {
     /// Wrap width of the selected type layer in millimetres; `None` is point
     /// text that runs as wide as the line needs.
     type_wrap_mm: Option<f32>,
+    /// Height of the selected type layer's text box in millimetres, so copy
+    /// past the bottom is clipped; `None` lets the box grow with the copy.
+    type_box_mm: Option<f32>,
     /// Layer styles of the selected type layer: stroke, drop shadow, and outer
     /// glow. The engine composites them, so they stay editable.
     fx: LayerStyles,
@@ -978,6 +981,7 @@ impl Default for DesignTools {
             type_color: ColorRgba8::BLACK,
             type_rotation: 0.0,
             type_wrap_mm: None,
+            type_box_mm: None,
             fx: LayerStyles::default(),
             fx_before: None,
             doc_mm: 25.4 / 96.0,
@@ -1095,7 +1099,22 @@ impl DesignTools {
             color: self.type_color,
             rotation_deg: self.type_rotation,
             wrap_mm: self.type_wrap_mm,
+            box_h_mm: self.type_box_mm,
         }
+    }
+
+    /// Drags out a text box on the canvas: the drag's rectangle becomes the
+    /// box's width and height, so long copy wraps and clips inside it.
+    pub(crate) fn place_text_box(
+        &mut self,
+        doc: &mut CanvasDoc,
+        origin: [f32; 2],
+        size: [f32; 2],
+    ) -> Result<LayerId, String> {
+        let mm = mm_per_px(doc).max(f32::MIN_POSITIVE);
+        self.type_wrap_mm = Some(px_to_mm(size[0].max(8.0), mm).max(5.0));
+        self.type_box_mm = Some(px_to_mm(size[1].max(8.0), mm).max(5.0));
+        self.place_text_at(doc, origin)
     }
 
     /// Places a new live type layer at a point on the sheet. The Type tool
@@ -3278,6 +3297,7 @@ impl DesignTools {
                 self.type_color = text.color;
                 self.type_rotation = normalise_degrees(text.rotation.to_degrees());
                 self.type_wrap_mm = text.box_width.map(|width| px_to_mm(width, mm));
+                self.type_box_mm = text.box_height.map(|height| px_to_mm(height, mm));
                 self.fx = doc
                     .layer(active)
                     .map(|layer| layer.styles)
@@ -3457,13 +3477,17 @@ impl DesignTools {
                 .changed();
         });
         ui.horizontal(|ui| {
-            let mut wrap = self.type_wrap_mm.is_some();
+            let mut boxed = self.type_wrap_mm.is_some();
             if ui
-                .checkbox(&mut wrap, "Wrap")
-                .on_hover_text("Keep the type inside a text box so long lines wrap")
+                .checkbox(&mut boxed, "Text box")
+                .on_hover_text("Keep the type inside a text box so long copy wraps")
                 .changed()
             {
-                self.type_wrap_mm = wrap.then_some(100.0);
+                (self.type_wrap_mm, self.type_box_mm) = if boxed {
+                    (Some(100.0), Some(40.0))
+                } else {
+                    (None, None)
+                };
                 changed = true;
             }
             if let Some(width) = &mut self.type_wrap_mm {
@@ -3473,10 +3497,31 @@ impl DesignTools {
                             .range(5.0..=2_000.0)
                             .speed(0.5)
                             .max_decimals(1)
-                            .suffix(" mm"),
+                            .suffix(" mm wide"),
                     )
                     .on_hover_text("Width of the text box; longer lines wrap inside it")
                     .changed();
+                let mut clip = self.type_box_mm.is_some();
+                if ui
+                    .checkbox(&mut clip, "Clip")
+                    .on_hover_text("Give the box a height so copy past its bottom is cut off")
+                    .changed()
+                {
+                    self.type_box_mm = clip.then_some(40.0);
+                    changed = true;
+                }
+                if let Some(height) = &mut self.type_box_mm {
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(height)
+                                .range(5.0..=2_000.0)
+                                .speed(0.5)
+                                .max_decimals(1)
+                                .suffix(" mm tall"),
+                        )
+                        .on_hover_text("Height of the text box; lines past it are clipped")
+                        .changed();
+                }
             }
         });
         changed |= ui
@@ -3698,6 +3743,7 @@ impl DesignTools {
             layer.color = self.type_color;
             layer.rotation = self.type_rotation.to_radians();
             layer.box_width = self.type_wrap_mm.map(|width| mm_to_px(width, mm).max(8.0));
+            layer.box_height = self.type_box_mm.map(|height| mm_to_px(height, mm).max(8.0));
             layer.rasterize(width, height);
         }
     }
@@ -3726,6 +3772,7 @@ impl DesignTools {
             && after.color == before.color
             && (after.rotation - before.rotation).abs() <= 1.0e-6
             && after.box_width == before.box_width
+            && after.box_height == before.box_height
         {
             return;
         }
@@ -4573,6 +4620,7 @@ struct TextSpec {
     color: ColorRgba8,
     rotation_deg: f32,
     wrap_mm: Option<f32>,
+    box_h_mm: Option<f32>,
 }
 
 /// The same angle folded into `-180..=180`, so a stored rotation reads as the
@@ -4639,6 +4687,7 @@ fn add_text_layer(
     layer.color = spec.color;
     layer.rotation = spec.rotation_deg.to_radians();
     layer.box_width = spec.wrap_mm.map(|wrap| mm_to_px(wrap, mm).max(8.0));
+    layer.box_height = spec.box_h_mm.map(|height| mm_to_px(height, mm).max(8.0));
     layer.rasterize(width, height);
     if pos.is_none() {
         layer.pos[0] = ((width as f32 - layer.bounds[2]) * 0.5).max(0.0);
@@ -6210,6 +6259,55 @@ mod tests {
             text.bounds[3]
         );
         assert!((text.bounds[2] - 45.0).abs() < 1.0e-4);
+    }
+
+    /// Dragging a rectangle with the Type tool gives the layer a box whose
+    /// width wraps the copy and whose height clips it, and the panel reads the
+    /// box back in millimetres.
+    #[test]
+    fn a_dragged_text_box_wraps_and_clips_to_its_rectangle() {
+        let mut doc = doc();
+        let mut design = tool("ONE TWO THREE FOUR FIVE SIX");
+        design.size_mm = 12.0;
+
+        let id = design
+            .place_text_box(&mut doc, [40.0, 40.0], [90.0, 60.0])
+            .expect("the text box is placed");
+
+        let text = doc
+            .layer(id)
+            .and_then(|layer| layer.as_text())
+            .expect("a text layer")
+            .clone();
+        let width = text.box_width.expect("a box width");
+        let height = text.box_height.expect("a box height");
+        assert!(width > 0.0 && height > 0.0);
+        assert!(
+            text.bounds[2] - text.pos[0] <= width + 1.0,
+            "the copy runs past the box's right edge: {} > {width}",
+            text.bounds[2] - text.pos[0]
+        );
+        assert!(
+            text.bounds[3] - text.pos[1] <= height + 1.0,
+            "the copy runs past the box's bottom: {} > {height}",
+            text.bounds[3] - text.pos[1]
+        );
+
+        // The panel shows the dragged box, and a live edit can turn the height
+        // off again for a box that grows downwards.
+        let mut design = tool("ONE TWO THREE FOUR FIVE SIX");
+        design.sync(&doc);
+        assert_eq!(design.bound, Some(id));
+        assert!(design.type_wrap_mm.is_some());
+        assert!(design.type_box_mm.is_some());
+        design.type_box_mm = None;
+        design.apply_live(&mut doc, id);
+        let text = doc
+            .layer(id)
+            .and_then(|layer| layer.as_text())
+            .expect("a text layer");
+        assert_eq!(text.box_height, None);
+        assert!(text.box_width.is_some(), "the width stays a box");
     }
 
     #[test]
