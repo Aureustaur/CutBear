@@ -1139,6 +1139,16 @@ impl DesignTools {
         size: [f32; 2],
     ) -> Result<LayerId, String> {
         let mm = mm_per_px(doc).max(f32::MIN_POSITIVE);
+        let font_px = mm_to_px(self.size_mm, mm).max(1.0);
+        let line_px = font_px * self.line_height.max(0.5);
+        // A box shorter than one line, or narrower than a couple of glyphs,
+        // clips the text into unreadable fragments. Treat that small drag as a
+        // point-text placement instead, the way a click already does.
+        if size[0] < font_px * 1.5 || size[1] < line_px * 1.05 {
+            self.type_wrap_mm = None;
+            self.type_box_mm = None;
+            return self.place_text_at(doc, origin);
+        }
         self.type_wrap_mm = Some(px_to_mm(size[0].max(8.0), mm).max(5.0));
         self.type_box_mm = Some(px_to_mm(size[1].max(8.0), mm).max(5.0));
         self.place_text_at(doc, origin)
@@ -6518,6 +6528,43 @@ mod tests {
             "text box should be centred: {left}..{right}"
         );
         assert!(layer.name.starts_with("Type: "));
+    }
+
+    #[test]
+    fn a_text_box_too_small_for_one_line_places_point_text() {
+        let mut doc = doc();
+        let mut design = tool("Bears!");
+        design.size_mm = 12.0;
+        design.line_height = 1.25;
+        design.type_wrap_mm = Some(40.0);
+        design.type_box_mm = Some(40.0);
+
+        design
+            .place_text_box(&mut doc, [10.0, 10.0], [15.0, 8.0])
+            .expect("the point text is added");
+
+        assert!(design.type_wrap_mm.is_none(), "a tiny box must not clip");
+        assert!(design.type_box_mm.is_none());
+        let text = doc
+            .layer(doc.active_layer_id)
+            .and_then(|layer| layer.as_text())
+            .expect("a text layer");
+        assert_eq!(text.text, "Bears!");
+    }
+
+    #[test]
+    fn a_text_box_that_fits_a_line_keeps_its_wrap() {
+        let mut doc = doc();
+        let mut design = tool("Bears!");
+        design.size_mm = 12.0;
+        design.line_height = 1.25;
+
+        design
+            .place_text_box(&mut doc, [10.0, 10.0], [60.0, 30.0])
+            .expect("the text box is added");
+
+        assert!((design.type_wrap_mm.unwrap_or_default() - 60.0).abs() < 1.0e-4);
+        assert!((design.type_box_mm.unwrap_or_default() - 30.0).abs() < 1.0e-4);
     }
 
     #[test]

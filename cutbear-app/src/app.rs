@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use cutbear_core::Point;
 use cutbear_core::{
-    CaptureFlow, CutJob, CutterCondition, CutterProfile, CutterSettings, MAX_SAVED_VINYL, Point,
-    Polyline, SavedVinyl, SessionCapture, VinylStock, check_import_file, encode_protocol, load_dxf,
-    load_eps, load_machine_profiles, load_pdf, machines_directory, polyline_length,
+    CaptureFlow, CutJob, CutterCondition, CutterProfile, CutterSettings, MAX_SAVED_VINYL, Polyline,
+    SavedVinyl, SessionCapture, VinylStock, check_import_file, encode_protocol, load_dxf, load_eps,
+    load_machine_profiles, load_pdf, machines_directory,
 };
 use cutbear_plotter::{
     CutLayout, JobHandle, MAX_TRACE_COLOURS, MIN_TRACE_COLOURS, RasterTraceMode,
@@ -4431,6 +4433,11 @@ impl CutBearApp {
                                 &mut self.status,
                                 &mut self.canvas_tools,
                                 color,
+                                DocumentCanvasFrame {
+                                    document_epoch,
+                                    cache: &mut self.image_preview,
+                                    view_options: &self.canvas_view,
+                                },
                             );
                             if outcome.changed {
                                 self.cut.layout_changed();
@@ -4455,7 +4462,7 @@ impl CutBearApp {
                                         self.canvas_tools.set_tool(CanvasTool::Select);
                                         self.cut.layout_changed();
                                         self.status = Some(
-                                            "Text box added — long copy wraps and clips inside it"
+                                            "Type added — set the words and style in the Type panel"
                                                 .to_string(),
                                         );
                                     }
@@ -6036,6 +6043,7 @@ impl Placement {
     }
 
     /// Document point to placed millimetres for one copy.
+    #[cfg(test)]
     fn forward(self, point: [f32; 2], copy_x: u32, copy_y: u32) -> [f32; 2] {
         let x = if self.mirror_horizontal {
             self.mirror_sum - point[0]
@@ -6145,6 +6153,14 @@ struct CanvasOutcome {
     notice: Option<String>,
 }
 
+/// The shared texture cache and view switches the non-raster Image canvas
+/// needs, bundled so the paint call stays readable.
+struct DocumentCanvasFrame<'a> {
+    document_epoch: u64,
+    cache: &'a mut ImagePreview,
+    view_options: &'a CanvasViewOptions,
+}
+
 fn paint_document(
     ui: &mut egui::Ui,
     doc: &mut CanvasDoc,
@@ -6152,67 +6168,30 @@ fn paint_document(
     status: &mut Option<String>,
     canvas_tools: &mut CanvasToolState,
     color: ColorRgba8,
+    frame: DocumentCanvasFrame<'_>,
 ) -> CanvasOutcome {
+    let DocumentCanvasFrame {
+        document_epoch,
+        cache,
+        view_options,
+    } = frame;
     ui.add_space(8.0);
 
-    // The sheet is the placement the preview was built with, so a colour
-    // preview shows that colour's own cut area rather than the whole layout's.
-    let area = cut.preview_layout();
-    let (sheet_width, sheet_height, paths) = if let Some(tiling) = cut.tiling.as_ref() {
-        if let Some(sheet) = tiling.sheets.get(cut.sheet_index) {
-            (
-                sheet.width_mm,
-                sheet.height_mm,
-                Some(sheet.job.polylines.as_slice()),
-            )
-        } else {
-            (area.media_width_mm, area.media_height_mm, None)
-        }
-    } else {
-        (
-            area.media_width_mm,
-            area.media_height_mm,
-            cut.preview
-                .as_ref()
-                .map(|plan| plan.job.polylines.as_slice()),
-        )
-    };
+    // The Image workspace shows the document's own sheet, not the loaded
+    // vinyl. Type and vector tools draw here while a text layer is active, and
+    // switching to the cutter's tiled media would move the sheet under the
+    // pointer and refit the view to the new text.
+    let dpi = doc.dpi.max(1.0);
+    let sheet_width = doc.width as f32 * 25.4 / dpi;
+    let sheet_height = doc.height as f32 * 25.4 / dpi;
 
     if let Some(error) = &cut.preview_error {
         ui.label(RichText::new(error).color(ERROR));
     }
-    // A document larger than the loaded sheet is tiled, which the Design view
-    // otherwise shows as one unexplained sheet: say so and offer the one-click
-    // way back to a single piece.
-    let mut fit_to_sheet = false;
-    if let Some(sheets) = cut
-        .tiling
-        .as_ref()
-        .map(|tiling| tiling.sheets.len())
-        .filter(|sheets| *sheets > 1)
-    {
-        let shown = cut.sheet_index.min(sheets - 1) + 1;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "Larger than the sheet, so it is tiled: showing sheet {shown} of {sheets}."
-                ))
-                .color(Color32::from_rgb(225, 160, 80)),
-            );
-            if ui
-                .button("Fit to sheet")
-                .on_hover_text("Scale the artwork down so the whole job cuts as one piece")
-                .clicked()
-            {
-                fit_to_sheet = true;
-            }
-        });
-    }
 
-    // The view follows the job, not the whole sheet: a small design on a big
-    // vinyl would otherwise be a speck in empty space.
-    let art_bounds = paths.and_then(cut_bounds);
-    let view = content_view(art_bounds, sheet_width, sheet_height);
+    // Keep the whole sheet in view so adding a text layer never refits the
+    // canvas to the new glyphs.
+    let view = content_view(None, sheet_width, sheet_height);
     let view_width = (view[2] - view[0]).max(1.0);
     let view_height = (view[3] - view[1]).max(1.0);
     let placement = canvas_placement(doc, cut);
@@ -6223,11 +6202,7 @@ fn paint_document(
     let sheet_rect = fit_rect(plot.shrink2(vec2(24.0, 20.0)), view_width, view_height);
     let tool = canvas_tools.tool;
     let clicked = canvas.clicked();
-    if clicked
-        && tool == CanvasTool::Select
-        && placement.is_none()
-        && paths.is_some_and(|paths| !paths.is_empty())
-    {
+    if clicked && tool == CanvasTool::Select && placement.is_none() {
         *status =
             Some("Canvas picking is off for this layout; choose the object in Layers".to_string());
     }
@@ -6264,6 +6239,47 @@ fn paint_document(
         egui::StrokeKind::Inside,
     );
 
+    // The Type and vector tools share the Image workspace, so draw the same
+    // visible composite the pixel canvas shows underneath their outlines. A
+    // text layer is part of that composite, which keeps the sheet, the photo,
+    // and the new words together instead of swapping in the cutter's layout.
+    let full = PixelRect::new(0, 0, doc.width, doc.height);
+    let key = ImagePreviewKey {
+        document: document_epoch,
+        layer: doc.active_layer_id,
+        revision: doc.history.revision(),
+        paint: 0,
+        paint_proxy: false,
+        preview: 0,
+        bounds: full,
+    };
+    if cache.key != Some(key) {
+        cache.key = Some(key);
+        match raster_preview_image(doc, doc.active_layer_id, full) {
+            Some(image) => {
+                if let Some(texture) = cache.texture.as_mut() {
+                    texture.set(image, egui::TextureOptions::LINEAR);
+                } else {
+                    cache.texture = Some(ui.ctx().load_texture(
+                        "cutbear_vector_canvas",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            None => cache.texture = None,
+        }
+    }
+    if let Some(texture) = &cache.texture {
+        let mut mesh = egui::Mesh::with_texture(texture.id());
+        mesh.add_rect_with_uv(
+            sheet_rect,
+            egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
     let project = |x: f32, y: f32| {
         pos2(
             sheet_rect.min.x + sheet_rect.width() * ((x - view[0]) / view_width),
@@ -6271,138 +6287,36 @@ fn paint_document(
         )
     };
 
-    // The artwork itself, in its paint colours, so the colours being cut are
-    // visible instead of only their outlines. It shares the preview's units so
-    // the fill sits exactly under the blade lines.
-    for fill in preview_fills(doc, cut) {
-        let color = Color32::from_rgba_unmultiplied(fill.color.r, fill.color.g, fill.color.b, 150);
-        for polygon in &fill.polygons {
-            let points: Vec<[f32; 2]> = polygon
-                .iter()
-                .map(|[x, y]| {
-                    let point = project(*x, *y);
-                    [point.x, point.y]
-                })
-                .collect();
-            if let Some(mesh) = fill_mesh(&points, color) {
-                painter.add(egui::Shape::mesh(mesh));
-            }
-        }
-    }
-
-    let step = if view_width.max(view_height) <= 700.0 {
-        10.0
-    } else {
-        50.0
-    };
-    let grid = Stroke::new(0.5, Color32::from_rgb(190, 189, 182));
-    let mut x = (view[0] / step).ceil() * step;
-    while x < view[2] {
-        let screen_x = project(x, 0.0).x;
-        painter.line_segment(
-            [
-                pos2(screen_x, sheet_rect.min.y),
-                pos2(screen_x, sheet_rect.max.y),
-            ],
-            grid,
-        );
-        x += step;
-    }
-    let mut y = (view[1] / step).ceil() * step;
-    while y < view[3] {
-        let screen_y = project(0.0, y).y;
-        painter.line_segment(
-            [
-                pos2(sheet_rect.min.x, screen_y),
-                pos2(sheet_rect.max.x, screen_y),
-            ],
-            grid,
-        );
-        y += step;
-    }
-
-    if let Some(polylines) = paths {
-        let project_point = |point: &Point| project(point.x, point.y);
-        let simulating = cut.simulating || cut.simulation_mm > 0.0;
-        let base_stroke = if simulating {
-            Stroke::new(1.3, Color32::from_rgb(165, 162, 150))
+    if view_options.grid {
+        let step = if view_width.max(view_height) <= 700.0 {
+            10.0
         } else {
-            Stroke::new(1.6, Color32::from_rgb(30, 30, 28))
+            50.0
         };
-        for polyline in polylines {
-            let points: Vec<egui::Pos2> =
-                display_points(polyline).iter().map(project_point).collect();
-            if points.len() >= 2 {
-                painter.add(egui::Shape::line(points, base_stroke));
-            }
+        let grid = Stroke::new(0.5, Color32::from_rgb(190, 189, 182));
+        let mut x = (view[0] / step).ceil() * step;
+        while x < view[2] {
+            let screen_x = project(x, 0.0).x;
+            painter.line_segment(
+                [
+                    pos2(screen_x, sheet_rect.min.y),
+                    pos2(screen_x, sheet_rect.max.y),
+                ],
+                grid,
+            );
+            x += step;
         }
-
-        if simulating {
-            let cutter = Color32::from_rgb(232, 146, 74);
-            let done_stroke = Stroke::new(2.0, cutter);
-            let mut remaining = cut.simulation_mm.max(0.0);
-            for polyline in polylines {
-                let (prefix, head) = polyline_prefix(polyline, remaining);
-                if prefix.len() >= 2 {
-                    let points: Vec<egui::Pos2> = prefix.iter().map(project_point).collect();
-                    painter.add(egui::Shape::line(points, done_stroke));
-                }
-                if let Some(head) = head {
-                    painter.circle_filled(project_point(&head), 4.0, cutter);
-                }
-                remaining -= polyline_length(polyline);
-            }
-        }
-
-        if cut.show_cut_order {
-            let travel = Stroke::new(1.0, Color32::from_rgb(90, 160, 225));
-            let badge = Color32::from_rgb(70, 140, 210);
-            let mut previous_end = None;
-            for (index, polyline) in polylines.iter().enumerate() {
-                let Some(first) = polyline.points.first() else {
-                    continue;
-                };
-                let start = project_point(first);
-                if let Some(previous) = previous_end {
-                    painter.line_segment([previous, start], travel);
-                }
-                previous_end = if polyline.closed {
-                    Some(start)
-                } else {
-                    polyline.points.last().map(project_point)
-                };
-                if index < 200 {
-                    painter.circle_filled(start, 7.0, badge);
-                    painter.text(
-                        start,
-                        Align2::CENTER_CENTER,
-                        (index + 1).to_string(),
-                        FontId::proportional(11.0),
-                        Color32::WHITE,
-                    );
-                }
-            }
-        }
-    }
-
-    if let Some(placement) = placement
-        && let Some(bounds) = object_bounds(doc, doc.active_layer_id)
-        && doc
-            .layer(doc.active_layer_id)
-            .is_some_and(|layer| layer.visible)
-    {
-        for copy_y in 0..placement.copies_y {
-            for copy_x in 0..placement.copies_x {
-                let a = placement.forward([bounds[0], bounds[1]], copy_x, copy_y);
-                let b = placement.forward([bounds[2], bounds[3]], copy_x, copy_y);
-                let rect = egui::Rect::from_two_pos(project(a[0], a[1]), project(b[0], b[1]));
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(1),
-                    Stroke::new(1.3, look::accent(ui)),
-                    egui::StrokeKind::Outside,
-                );
-            }
+        let mut y = (view[1] / step).ceil() * step;
+        while y < view[3] {
+            let screen_y = project(0.0, y).y;
+            painter.line_segment(
+                [
+                    pos2(sheet_rect.min.x, screen_y),
+                    pos2(sheet_rect.max.x, screen_y),
+                ],
+                grid,
+            );
+            y += step;
         }
     }
 
@@ -6560,19 +6474,6 @@ fn paint_document(
                 }
             }
         }
-    }
-
-    // The button above only sets a flag: the sheet geometry borrows `cut` for
-    // the whole paint, so the fit is applied once that borrow has ended.
-    if fit_to_sheet {
-        let fitted = cut.fit_to_media(doc);
-        *status = Some(if fitted {
-            "Fitted the artwork to the loaded vinyl".to_string()
-        } else {
-            "The artwork already fills the loaded vinyl".to_string()
-        });
-        cut.layout_changed();
-        cut.ensure_preview(doc);
     }
 
     outcome
@@ -8320,6 +8221,7 @@ fn pick_object(doc: &CanvasDoc, point: [f32; 2], placement: Placement) -> Option
 
 /// Vertices to draw for the full path, with the closing edge included for a
 /// closed loop. The encoder adds that edge itself, so the preview must too.
+#[cfg(test)]
 fn display_points(polyline: &Polyline) -> Vec<Point> {
     let mut points = polyline.points.clone();
     if polyline.closed && points.len() > 1 && points.first() != points.last() {
@@ -8330,6 +8232,7 @@ fn display_points(polyline: &Polyline) -> Vec<Point> {
 
 /// The part of `polyline` reached by `distance_mm` of cutting, plus the cutter
 /// head when it stops inside the path. Closed loops include their closing edge.
+#[cfg(test)]
 fn polyline_prefix(polyline: &Polyline, distance_mm: f32) -> (Vec<Point>, Option<Point>) {
     let points = &polyline.points;
     if distance_mm <= 0.0 || points.len() < 2 {
@@ -8415,6 +8318,7 @@ fn content_view(art: Option<[f32; 4]>, sheet_width: f32, sheet_height: f32) -> [
 }
 
 /// One layer's outlines in millimetres, ready to fill in its paint colour.
+#[cfg(test)]
 struct ArtworkFill {
     color: ColorRgba8,
     polygons: Vec<Vec<[f32; 2]>>,
@@ -8423,6 +8327,7 @@ struct ArtworkFill {
 /// Flattens the visible cut layers into preview polygons with their paint
 /// colours, so the canvas can show the artwork as drawn instead of only the
 /// lines the blade follows.
+#[cfg(test)]
 fn artwork_fills(doc: &CanvasDoc, layout: CutLayout, art_bounds: [f32; 4]) -> Vec<ArtworkFill> {
     // `art_bounds` is the cut geometry in document pixels before the job is
     // flipped onto the media, which is what `CutPlan::preview_polylines`
@@ -8530,6 +8435,7 @@ fn artwork_fills(doc: &CanvasDoc, layout: CutLayout, art_bounds: [f32; 4]) -> Ve
 }
 
 /// Whether `point` is inside the closed polygon, by the even-odd rule.
+#[cfg(test)]
 fn contains_point(polygon: &[[f32; 2]], point: [f32; 2]) -> bool {
     let mut inside = false;
     for index in 0..polygon.len() {
@@ -8548,6 +8454,7 @@ fn contains_point(polygon: &[[f32; 2]], point: [f32; 2]) -> bool {
 /// Splices a counter into its outline through a zero-width bridge. One ring is
 /// easier to fill than a ring with a hole, and walking the counter the other
 /// way keeps its inside out of the fill.
+#[cfg(test)]
 fn punch_hole(ring: Vec<[f32; 2]>, hole: &[[f32; 2]]) -> Vec<[f32; 2]> {
     if hole.len() < 3 || ring.len() < 3 {
         return ring;
@@ -8590,6 +8497,7 @@ fn punch_hole(ring: Vec<[f32; 2]>, hole: &[[f32; 2]]) -> Vec<[f32; 2]> {
 }
 
 /// The signed area of a closed polygon, whose sign gives its winding.
+#[cfg(test)]
 fn polygon_area(points: &[[f32; 2]]) -> f32 {
     let mut area = 0.0;
     for pair in points.windows(2) {
@@ -8605,6 +8513,7 @@ fn polygon_area(points: &[[f32; 2]]) -> f32 {
 /// only covers a convex outline; a concave glyph would overlap itself and show
 /// darker wedges where the triangles double up, so the fill is triangulated
 /// here instead.
+#[cfg(test)]
 fn fill_mesh(points: &[[f32; 2]], color: Color32) -> Option<egui::Mesh> {
     let ring = simple_ring(points);
     if ring.len() < 3 || polygon_area(&ring).abs() <= 1.0e-6 {
@@ -8626,6 +8535,7 @@ fn fill_mesh(points: &[[f32; 2]], color: Color32) -> Option<egui::Mesh> {
 
 /// A closed polygon without repeated points, wound counter-clockwise so the
 /// corners can be tested with one sign.
+#[cfg(test)]
 fn simple_ring(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
     let mut ring: Vec<[f32; 2]> = Vec::with_capacity(points.len());
     for point in points {
@@ -8644,6 +8554,7 @@ fn simple_ring(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
 
 /// Splits a simple polygon into triangles by clipping ears. The triangles never
 /// overlap, so a translucent fill has the same density everywhere.
+#[cfg(test)]
 fn ear_clip(ring: &[[f32; 2]]) -> Vec<[u32; 3]> {
     if ring.len() < 3 {
         return Vec::new();
@@ -8693,44 +8604,21 @@ fn ear_clip(ring: &[[f32; 2]]) -> Vec<[u32; 3]> {
 
 /// Twice the signed area of the triangle `a`, `b`, `c`; positive for a
 /// left turn on a counter-clockwise ring.
+#[cfg(test)]
 fn corner_cross(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
 /// Whether `point` is strictly inside the counter-clockwise triangle.
+#[cfg(test)]
 fn inside_triangle(point: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
     corner_cross(a, b, point) > 0.0
         && corner_cross(b, c, point) > 0.0
         && corner_cross(c, a, point) > 0.0
 }
 
-/// The artwork fills for the canvas, or nothing when the job is placed per
-/// sheet or copy and one placement would put them somewhere else.
-fn preview_fills(doc: &CanvasDoc, cut: &CutBearState) -> Vec<ArtworkFill> {
-    // The fills are built from unrotated document geometry, so a rotated job
-    // shows its blade lines only rather than a fill that would not line up.
-    if cut.tiling.is_some()
-        || cut.layout.nest_copies
-        || cut.print_cut_enabled
-        || (cut.layout.rotation_degrees.is_finite()
-            && cut.layout.rotation_degrees.rem_euclid(360.0) > 1.0e-3)
-    {
-        return Vec::new();
-    }
-    let Some(plan) = cut.preview.as_ref() else {
-        return Vec::new();
-    };
-    let Some(bounds) = cut_bounds(&plan.preview_polylines) else {
-        return Vec::new();
-    };
-    let mut fills = artwork_fills(doc, cut.layout, bounds);
-    if let Some(Some(rgb)) = cut.color_preview {
-        fills.retain(|fill| (fill.color.r, fill.color.g, fill.color.b) == rgb);
-    }
-    fills
-}
-
 /// Samples one path's cubic segments into one preview polygon.
+#[cfg(test)]
 fn flatten_subpath(
     points: &[AnchorPoint],
     closed: bool,
@@ -8865,6 +8753,7 @@ fn draw_rulers(
 }
 
 /// The point at `t` along one cubic Bezier segment.
+#[cfg(test)]
 fn cubic_at(
     start: [f32; 2],
     control_out: [f32; 2],

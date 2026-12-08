@@ -34,6 +34,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Adding type kept the Image sheet in place and stopped the zoom jump.**
+  Choosing Type or dropping a text layer used to swap the white image sheet
+  for the cutter's tiled media and then refit the view to the new glyphs, so a
+  small text box filled the whole viewport while the status bar still read
+  Fit 64%. The Type and vector fallback now draws the document's own sheet and
+  visible composite at the same fit, with no cut paths or duplicate text on
+  top. A drag shorter than one line or narrower than a couple of glyphs places
+  point text instead of a box that clips the words into fragments, and text
+  dropped at the pointer stays at that point on the sheet.
 - **Ruler labels were double-converted.** An inch ruler read 0.079, 0.157,
   0.236 instead of 2, 4, 6 because the display conversion ran twice; labels
   now come from the document position in millimetres converted once.
