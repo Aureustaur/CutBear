@@ -31,6 +31,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A right-click on the canvas opens the tool settings** where the pointer
+  is: size, hardness, opacity, flow, spacing, blend mode, and colour for the
+  brush and eraser, and tolerance, contiguity, opacity, and colour for the
+  fill. Escape or the close button puts it away. This is ImageBear's
+  right-click brush popup, on the Image canvas.
+- **Vectorize and Rasterize in one click.** The Image page traces the active
+  image into editable vector layers, one per colour (up to six), for the cut;
+  and rasterizes a type, vector, or smart layer into pixels so it can be
+  painted on for retouching. Rasterize does not bake layer effects, and the
+  button says so.
+- **A new project opens landscape.** Signs are wider than tall, so the New
+  Project dialog starts on an 18 × 12 in board instead of the stock 12 × 18;
+  the presets keep their real trade sizes, and the dialog's Orientation and
+  **Match vinyl cut area** controls turn or size the canvas from there.
 - **Type gains a real style block.** The Type page now carries a **Fill**
   colour well with the twelve paint swatches, a **Rotation** angle that turns
   the selected layer about its own centre (type used to have to be converted

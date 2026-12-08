@@ -928,6 +928,9 @@ pub(crate) struct DesignTools {
     image_filter_op: FilterOp,
     image_message: Option<String>,
     image_error: Option<String>,
+    /// Where a right-click on the image canvas asked for the floating tool
+    /// settings, so the brush can be tuned without leaving the canvas.
+    tool_settings_at: Option<egui::Pos2>,
     /// Layer the image feedback belongs to, so selecting another image does
     /// not leave a message about the previous one on screen.
     image_feedback_layer: Option<LayerId>,
@@ -1018,6 +1021,7 @@ impl Default for DesignTools {
             image_filter_op: ImageFilter::default().default_op(),
             image_message: None,
             image_error: None,
+            tool_settings_at: None,
             image_feedback_layer: None,
             image_document_epoch: 0,
             image_scroll_to: None,
@@ -1132,6 +1136,85 @@ impl DesignTools {
     pub(crate) fn nudge_brush_size(&mut self, larger: bool) {
         let factor = if larger { 1.1 } else { 1.0 / 1.1 };
         self.brush.diameter = (self.brush.diameter * factor).clamp(1.0, 5000.0);
+    }
+
+    /// Asks for the floating tool settings at a screen position. The Image
+    /// canvas calls this on a right-click, the way ImageBear's brush popup works.
+    pub(crate) fn open_tool_settings(&mut self, at: egui::Pos2) {
+        self.tool_settings_at = Some(at);
+    }
+
+    /// The floating tool settings a right-click opens over the canvas: size,
+    /// hardness, opacity, flow, spacing, and colour for the brush and eraser,
+    /// or tolerance, contiguity, opacity, and colour for the fill. Escape or
+    /// the window's close button puts it away.
+    fn show_tool_settings(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.tool_settings_at else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(format!("{} settings", self.image_tool.label()))
+            .default_pos(at)
+            .current_pos(at)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(240.0);
+                match self.image_tool {
+                    ImageTool::Brush | ImageTool::Eraser => {
+                        ui.add(
+                            egui::Slider::new(&mut self.brush.diameter, 1.0..=5000.0)
+                                .logarithmic(true)
+                                .suffix(" px")
+                                .text("Size"),
+                        );
+                        percent_slider(ui, "Hardness", &mut self.brush.hardness, 0.0, 100.0);
+                        percent_slider(ui, "Opacity", &mut self.brush.opacity, 0.0, 100.0);
+                        percent_slider(ui, "Flow", &mut self.brush.flow, 0.0, 100.0);
+                        percent_slider(ui, "Spacing", &mut self.brush.spacing, 1.0, 400.0);
+                        blend_mode_combo(
+                            ui,
+                            &mut self.brush.blend_mode,
+                            "cutbear_tool_settings_blend",
+                        );
+                        if self.image_tool == ImageTool::Brush {
+                            ui.horizontal(|ui| {
+                                ui.label("Colour");
+                                paint_color_button(ui, &mut self.paint_color)
+                                    .on_hover_text("The brush colour");
+                            });
+                        }
+                    }
+                    ImageTool::Fill => {
+                        ui.add(
+                            egui::Slider::new(&mut self.fill_tolerance, 0..=255)
+                                .text("Tolerance")
+                                .max_decimals(0),
+                        );
+                        ui.checkbox(&mut self.fill_contiguous, "Contiguous")
+                            .on_hover_text("Fill only the connected area under the click");
+                        percent_slider(ui, "Opacity", &mut self.fill_opacity, 0.0, 100.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Colour");
+                            paint_color_button(ui, &mut self.paint_color)
+                                .on_hover_text("The fill colour");
+                        });
+                    }
+                    _ => {
+                        ui.label(
+                            RichText::new(
+                                "Pick the brush, eraser, or fill to tune it here. The popup follows the active tool.",
+                            )
+                            .small()
+                            .color(look::muted(ui)),
+                        );
+                    }
+                }
+            });
+        if !open || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.tool_settings_at = None;
+        }
     }
 
     /// The compact tool controls that sit in the options bar while the Image
@@ -2482,6 +2565,7 @@ impl DesignTools {
     /// light or filter change is visible before it is traced for the cutter.
     fn show_image(&mut self, ui: &mut egui::Ui, doc: &mut CanvasDoc, cut: &mut CutBearState) {
         self.maintain_image_preview(doc, true);
+        self.show_tool_settings(ui.ctx());
         let id = doc.active_layer_id;
         if self.image_feedback_layer.is_some_and(|layer| layer != id) {
             self.clear_image_feedback();
@@ -2509,6 +2593,18 @@ impl DesignTools {
                 .small()
                 .color(look::muted(ui)),
             );
+            if ui
+                .button("Rasterize layer")
+                .on_hover_text(
+                    "Turn this text, vector, or smart layer into pixels you can paint on. Layer effects are not baked.",
+                )
+                .clicked()
+                && doc.rasterize_layer(id)
+            {
+                self.image_error = None;
+                self.image_message = Some("Rasterized the layer to pixels".to_string());
+                cut.layout_changed();
+            }
             self.show_canvas_controls(ui, doc, cut);
             return;
         }
@@ -2539,6 +2635,29 @@ impl DesignTools {
             .small()
             .color(look::muted(ui)),
         );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Vectorize")
+                .on_hover_text(
+                    "Trace this image into editable vector layers, one per colour, in one step",
+                )
+                .clicked()
+            {
+                match crate::app::trace_raster_colours_to_layers(doc, id, 6) {
+                    Ok((layers, contours)) => {
+                        self.image_error = None;
+                        self.image_message = Some(format!(
+                            "Vectorized into {layers} vector layer(s) with {contours} outlined shape(s)"
+                        ));
+                        cut.layout_changed();
+                    }
+                    Err(error) => {
+                        self.image_message = None;
+                        self.image_error = Some(error);
+                    }
+                }
+            }
+        });
         self.show_draw_controls(ui);
         if doc.selection.is_empty() {
             let hint = match self.image_tool {
@@ -2546,7 +2665,7 @@ impl DesignTools {
                     "Drag on the image to select an area. Hold Shift to add or Alt to subtract. This selection limits pixel edits here; the cut source stays as chosen in Cut."
                 }
                 ImageTool::Brush => {
-                    "Drag on the image to paint. The brush obeys the colour, size, hardness, flow, and selection above."
+                    "Drag on the image to paint. The brush obeys the colour, size, hardness, flow, and selection above; right-click the canvas for the brush settings."
                 }
                 ImageTool::Eraser => {
                     "Drag on the image to lift pixels. Hardness, opacity, and flow soften the eraser."

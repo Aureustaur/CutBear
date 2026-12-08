@@ -255,12 +255,14 @@ struct NewProjectDialog {
 }
 
 impl Default for NewProjectDialog {
-    /// Opens on a 12 × 18 in sign board, so a new document starts as a real
-    /// canvas instead of an arbitrary size.
+    /// Opens on an 18 × 12 in sign board, so a new document starts as a real
+    /// canvas instead of an arbitrary size. Signs are usually wider than tall,
+    /// so the board's stock 12 × 18 is turned to landscape.
     fn default() -> Self {
         let (width, height) = CanvasPreset::SmallSign
             .size_mm()
             .expect("the default preset has a size");
+        let (width, height) = (height, width);
         Self {
             open: false,
             name: CanvasPreset::SmallSign.label().to_string(),
@@ -486,6 +488,8 @@ struct LiveImagePreview<'a> {
 
 #[derive(Default)]
 struct ImagePreview {
+    /// A right-click on the canvas asked for the floating tool settings here.
+    tool_settings_request: Option<egui::Pos2>,
     key: Option<ImagePreviewKey>,
     texture: Option<egui::TextureHandle>,
     /// `None` follows the window size; `Some` is display points per image pixel.
@@ -4081,6 +4085,9 @@ impl CutBearApp {
                             if let Some(notice) = outcome.notice {
                                 self.status = Some(notice);
                             }
+                            if let Some(at) = self.image_preview.tool_settings_request.take() {
+                                self.design.open_tool_settings(at);
+                            }
                             if let Some(color) = outcome.picked_color {
                                 self.design.set_paint_color(color);
                                 self.status = Some(format!(
@@ -4704,7 +4711,7 @@ fn trace_raster_to_vector(
 
 /// Traces a raster layer into one editable fill layer per distinct colour, so
 /// a multi-colour decal keeps its colours instead of flattening to one outline.
-fn trace_raster_colours_to_layers(
+pub(crate) fn trace_raster_colours_to_layers(
     doc: &mut CanvasDoc,
     source: LayerId,
     max_colours: usize,
@@ -6370,6 +6377,9 @@ fn paint_image_editor(
         return ImageEditOutcome::default();
     }
     let (outer, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    if response.secondary_clicked() {
+        cache.tool_settings_request = ui.ctx().pointer_latest_pos();
+    }
     let painter = ui.painter_at(outer);
     painter.rect_filled(outer, 0, look::canvas_bg(ui));
     let name = short_layer_name(&layer.name);
@@ -7751,6 +7761,20 @@ const CUTTER_PANEL_MAX_DEFAULT: f32 = 470.0;
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_new_project_opens_landscape_because_signs_are_wide() {
+        let dialog = NewProjectDialog::default();
+        assert_eq!(dialog.preset, CanvasPreset::SmallSign);
+        assert!(
+            dialog.width > dialog.height,
+            "a new project opens {} × {} rather than landscape",
+            dialog.width,
+            dialog.height
+        );
+        assert!((dialog.width - 457.2).abs() < 0.01, "{}", dialog.width);
+        assert!((dialog.height - 304.8).abs() < 0.01, "{}", dialog.height);
+    }
+
     fn app_for_new_project(name: &str, width: f32, height: f32, units: CutUnits) -> CutBearApp {
         CutBearApp {
             doc: None,
@@ -7898,13 +7922,13 @@ mod tests {
         assert!(app.new_project.open);
         assert_eq!(app.new_project.units, CutUnits::Inches);
         assert!(
-            (app.new_project.width - 12.0).abs() < 0.01,
-            "304.8 mm is 12 in, got {}",
+            (app.new_project.width - 18.0).abs() < 0.01,
+            "457.2 mm is 18 in, got {}",
             app.new_project.width
         );
         assert!(
-            (app.new_project.height - 18.0).abs() < 0.01,
-            "457.2 mm is 18 in, got {}",
+            (app.new_project.height - 12.0).abs() < 0.01,
+            "304.8 mm is 12 in, got {}",
             app.new_project.height
         );
 
@@ -7997,7 +8021,7 @@ mod tests {
         assert!(
             labels
                 .iter()
-                .any(|label| label.contains("304.8 x 457.2 mm")),
+                .any(|label| label.contains("457.2 x 304.8 mm")),
             "the canvas preview does not show its size: {labels:?}"
         );
     }
@@ -8013,7 +8037,7 @@ mod tests {
         app.create_new_project();
 
         let doc = app.doc.as_ref().expect("a canvas");
-        assert_eq!((doc.width, doc.height), (305, 457));
+        assert_eq!((doc.width, doc.height), (457, 305));
         assert_eq!(doc.dpi, 25.4);
         assert_eq!(doc.name, "Small sign");
         assert_eq!(app.view, AppView::Image);
@@ -8032,7 +8056,7 @@ mod tests {
         app.create_new_project();
 
         let doc = app.doc.as_ref().expect("a canvas");
-        assert_eq!((doc.width, doc.height), (1219, 1829));
+        assert_eq!((doc.width, doc.height), (1829, 1219));
         assert!((doc.dpi - 101.6).abs() < 0.01, "dpi {}", doc.dpi);
     }
 
