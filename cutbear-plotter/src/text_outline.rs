@@ -104,13 +104,14 @@ pub fn outline_paths(layer: &TextLayer) -> VectorPath {
         buffer.shape_until_scroll(&mut eng.font_system, false);
 
         for run in buffer.layout_runs() {
-            // A text box with a height clips the copy below its bottom edge on
-            // the canvas, so those lines must not reach the blade either.
+            // A line whose highest glyph sits below the box's bottom edge is
+            // clipped away entirely; lines that cross the edge keep their glyphs
+            // here and are cut along it when the outlines are flattened.
             if layer
                 .box_height
-                .is_some_and(|height| run.line_y > height.max(0.0))
+                .is_some_and(|height| run.line_y - font_size > height.max(0.0))
             {
-                break;
+                continue;
             }
             let mut track_offset = 0.0_f32;
             for glyph in run.glyphs {

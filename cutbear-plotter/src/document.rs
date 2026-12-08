@@ -782,6 +782,19 @@ fn styled_text_polylines(
     if base.is_empty() {
         return (base, Vec::new());
     }
+    // The canvas clips a text box's copy at its bottom edge, mid-glyph where
+    // the edge crosses one; the cut has to follow that edge rather than keep
+    // the whole glyph or drop it.
+    let base = match text.box_height {
+        Some(height) => {
+            let bottom = transform.transform_point([0.0, text.pos[1] + height.max(0.0)])[1];
+            clip_to_bottom(base, bottom)
+        }
+        None => base,
+    };
+    if base.is_empty() {
+        return (base, Vec::new());
+    }
 
     let mut warnings = Vec::new();
     let mut polylines = base;
@@ -890,6 +903,47 @@ fn grow_filled_region(polylines: &[Polyline], distance: f32) -> (Vec<Polyline>, 
     } else {
         (grown, expanded)
     }
+}
+
+/// Cuts polylines at the half-plane `y <= bottom`, the way a text box clips its
+/// copy on the canvas. Each crossing edge gets a vertex on the line, so a glyph
+/// that straddles the edge keeps its visible part with a straight cut edge, and
+/// a contour entirely below the edge disappears.
+fn clip_to_bottom(polylines: Vec<Polyline>, bottom: f32) -> Vec<Polyline> {
+    let mut clipped = Vec::with_capacity(polylines.len());
+    for polyline in polylines {
+        let points = &polyline.points;
+        if points.is_empty() {
+            continue;
+        }
+        let mut kept: Vec<Point> = Vec::with_capacity(points.len() + 2);
+        for (index, current) in points.iter().enumerate() {
+            let previous = if index == 0 {
+                points[points.len() - 1]
+            } else {
+                points[index - 1]
+            };
+            let current_inside = current.y <= bottom;
+            let previous_inside = previous.y <= bottom;
+            if current_inside != previous_inside {
+                let t = (bottom - previous.y) / (current.y - previous.y);
+                kept.push(Point::new(
+                    previous.x + (current.x - previous.x) * t,
+                    bottom,
+                ));
+            }
+            if current_inside {
+                kept.push(*current);
+            }
+        }
+        if kept.len() >= 3 {
+            clipped.push(Polyline {
+                points: kept,
+                closed: polyline.closed,
+            });
+        }
+    }
+    clipped
 }
 
 /// Twice the signed area of a closed contour; the sign is its winding.
@@ -1616,6 +1670,53 @@ mod tests {
         let mut doc = CanvasDoc::new_blank("Cut test", width, height, None);
         doc.dpi = 25.4;
         doc
+    }
+
+    /// A text box's height cuts the glyph outlines at its bottom edge, mid
+    /// glyph, the way the canvas clips the copy — not by dropping whole lines.
+    #[test]
+    fn a_text_box_clips_glyph_outlines_at_its_bottom_edge() {
+        if editor_core::list_system_font_families().is_empty() {
+            return;
+        }
+        let mut doc = path_doc(200, 200);
+        let mut text = TextLayer::new("HELLO", [10.0, 90.0], ColorRgba8::BLACK, 200, 200);
+        text.font_size = 80.0;
+        text.box_width = Some(180.0);
+        text.box_height = Some(40.0);
+        let id = doc.add_text_layer("Type", text);
+        let layer = doc.layer(id).expect("the text layer");
+        let text = layer.as_text().expect("text");
+
+        let polylines = styled_text_polylines(
+            text,
+            &layer.styles,
+            Affine2D::IDENTITY,
+            CUT_TOLERANCE_MM,
+            1.0,
+        )
+        .0;
+
+        assert!(!polylines.is_empty(), "part of the glyphs remains");
+        let bottom = text.pos[1] + 40.0;
+        for polyline in &polylines {
+            for point in &polyline.points {
+                assert!(
+                    point.y <= bottom + 0.01,
+                    "a cut point at {} is below the box bottom {bottom}",
+                    point.y
+                );
+            }
+        }
+        assert!(
+            polylines
+                .iter()
+                .any(|polyline| polyline
+                    .points
+                    .iter()
+                    .any(|point| (point.y - bottom).abs() < 0.01)),
+            "no contour follows the box's bottom edge"
+        );
     }
 
     /// Type effects reach the blade. Outside stroke widens the cut by its full

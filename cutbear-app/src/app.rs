@@ -6118,6 +6118,20 @@ fn paint_document(
             if canvas.drag_started_by(egui::PointerButton::Primary) {
                 canvas_tools.shape_start = document_point;
             }
+            // The box being dragged out is previewed as the rectangle it will
+            // become, so the width and height are visible before the release.
+            if canvas.dragged_by(egui::PointerButton::Primary)
+                && let (Some(start), Some(end)) = (canvas_tools.shape_start, document_point)
+            {
+                let preview =
+                    egui::Rect::from_two_pos(project(start[0], start[1]), project(end[0], end[1]));
+                painter.rect_stroke(
+                    preview,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.3, look::accent(ui)),
+                    egui::StrokeKind::Inside,
+                );
+            }
             if canvas.drag_stopped_by(egui::PointerButton::Primary) {
                 if let (Some(start), Some(end)) =
                     (canvas_tools.shape_start.take(), document_point)
