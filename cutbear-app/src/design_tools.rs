@@ -220,15 +220,19 @@ pub(crate) enum ImageTool {
     Eraser,
     Eyedropper,
     Fill,
+    /// Fills the area bounded by the visible artwork, not just the active
+    /// layer, so line art on another layer holds the fill in place.
+    SmartFill,
 }
 
 impl ImageTool {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Select,
         Self::Brush,
         Self::Eraser,
         Self::Eyedropper,
         Self::Fill,
+        Self::SmartFill,
     ];
 
     pub(crate) const fn label(self) -> &'static str {
@@ -238,6 +242,7 @@ impl ImageTool {
             Self::Eraser => "Eraser",
             Self::Eyedropper => "Eyedropper",
             Self::Fill => "Fill",
+            Self::SmartFill => "Smart fill",
         }
     }
 
@@ -248,6 +253,7 @@ impl ImageTool {
             Self::Eraser => "E",
             Self::Eyedropper => "I",
             Self::Fill => "G",
+            Self::SmartFill => "H",
         }
     }
 
@@ -258,6 +264,9 @@ impl ImageTool {
             Self::Eraser => "Rub pixels out of the active image layer.",
             Self::Eyedropper => "Click the canvas to make the pixel under it the paint colour.",
             Self::Fill => "Click to flood-fill a matching area with the paint colour.",
+            Self::SmartFill => {
+                "Click inside line art to fill it, using all the visible layers as the boundary."
+            }
         }
     }
 
@@ -359,6 +368,9 @@ pub(crate) struct ImagePaintContext {
     pub(crate) fill_tolerance: u8,
     pub(crate) fill_contiguous: bool,
     pub(crate) fill_opacity: f32,
+    /// How many pixels of break in an outline the smart fill closes before it
+    /// spreads, so a fill does not leak through a hairline gap.
+    pub(crate) smart_gap: u32,
 }
 
 impl Default for ImagePaintContext {
@@ -371,6 +383,7 @@ impl Default for ImagePaintContext {
             fill_tolerance: 32,
             fill_contiguous: true,
             fill_opacity: 1.0,
+            smart_gap: 2,
         }
     }
 }
@@ -923,6 +936,8 @@ pub(crate) struct DesignTools {
     fill_tolerance: u8,
     fill_contiguous: bool,
     fill_opacity: f32,
+    /// Break in the visible outlines the smart fill closes before it spreads.
+    smart_gap: u32,
     /// The adjustment tool chosen in the Image page, and its live parameters.
     image_adjustment: ImageAdjustment,
     image_adjustment_op: AdjustmentOp,
@@ -1019,6 +1034,7 @@ impl Default for DesignTools {
             fill_tolerance: 32,
             fill_contiguous: true,
             fill_opacity: 1.0,
+            smart_gap: 2,
             image_adjustment: ImageAdjustment::default(),
             image_adjustment_op: ImageAdjustment::default().default_op(),
             image_filter: ImageFilter::default(),
@@ -1077,6 +1093,7 @@ impl DesignTools {
             fill_tolerance: self.fill_tolerance,
             fill_contiguous: self.fill_contiguous,
             fill_opacity: self.fill_opacity,
+            smart_gap: self.smart_gap,
         }
     }
 
@@ -1220,6 +1237,27 @@ impl DesignTools {
                                 .on_hover_text("The fill colour");
                         });
                     }
+                    ImageTool::SmartFill => {
+                        ui.add(
+                            egui::Slider::new(&mut self.fill_tolerance, 0..=255)
+                                .text("Tolerance")
+                                .max_decimals(0),
+                        )
+                        .on_hover_text("How far a colour may differ from the click and still fill");
+                        ui.add(
+                            egui::DragValue::new(&mut self.smart_gap)
+                                .range(0..=40)
+                                .speed(1)
+                                .suffix(" px gap"),
+                        )
+                        .on_hover_text("Close breaks up to this wide in the outlines before filling");
+                        percent_slider(ui, "Opacity", &mut self.fill_opacity, 0.0, 100.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Colour");
+                            paint_color_button(ui, &mut self.paint_color)
+                                .on_hover_text("The fill colour");
+                        });
+                    }
                     _ => {
                         ui.label(
                             RichText::new(
@@ -1294,6 +1332,26 @@ impl DesignTools {
                 .on_hover_text("How far a colour may differ and still be filled");
                 ui.checkbox(&mut self.fill_contiguous, "Contiguous")
                     .on_hover_text("Fill only the connected area under the click");
+                percent_drag(ui, "Opacity", &mut self.fill_opacity, 0.0, 100.0);
+                paint_color_button(ui, &mut self.paint_color)
+                    .on_hover_text("Fill colour; click to open the colour picker");
+            }
+            ImageTool::SmartFill => {
+                ui.label("Tolerance");
+                ui.add(
+                    egui::DragValue::new(&mut self.fill_tolerance)
+                        .range(0..=255)
+                        .speed(1),
+                )
+                .on_hover_text("How far a colour may differ from the click and still fill");
+                ui.label("Gap");
+                ui.add(
+                    egui::DragValue::new(&mut self.smart_gap)
+                        .range(0..=40)
+                        .speed(1)
+                        .suffix(" px"),
+                )
+                .on_hover_text("Close breaks in the outlines up to this wide");
                 percent_drag(ui, "Opacity", &mut self.fill_opacity, 0.0, 100.0);
                 paint_color_button(ui, &mut self.paint_color)
                     .on_hover_text("Fill colour; click to open the colour picker");
@@ -1413,6 +1471,23 @@ impl DesignTools {
                 .on_hover_text(
                     "Fill only the connected area under the click; off fills every match",
                 );
+            percent_slider(ui, "Fill opacity", &mut self.fill_opacity, 0.0, 100.0);
+        } else if self.image_tool == ImageTool::SmartFill {
+            ui.add(
+                egui::Slider::new(&mut self.fill_tolerance, 0..=255)
+                    .text("Tolerance")
+                    .max_decimals(0),
+            )
+            .on_hover_text("How far a colour may differ from the click and still fill");
+            ui.add(
+                egui::DragValue::new(&mut self.smart_gap)
+                    .range(0..=40)
+                    .speed(1)
+                    .suffix(" px gap"),
+            )
+            .on_hover_text(
+                "Close breaks up to this wide in the visible outlines before the fill spreads",
+            );
             percent_slider(ui, "Fill opacity", &mut self.fill_opacity, 0.0, 100.0);
         } else {
             ui.label(
@@ -2694,6 +2769,9 @@ impl DesignTools {
                 }
                 ImageTool::Fill => {
                     "Click a matching area to flood-fill it. Tolerance and Contiguous decide how far the fill spreads."
+                }
+                ImageTool::SmartFill => {
+                    "Click inside line art to fill it. The visible artwork is the boundary, so outlines on other layers hold the fill, and Gap tolerance closes small breaks."
                 }
             };
             ui.label(RichText::new(hint).small().color(look::muted(ui)));

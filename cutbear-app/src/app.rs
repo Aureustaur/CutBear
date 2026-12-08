@@ -32,6 +32,7 @@ use crate::queue_store::QueueStore;
 use crate::spool_watch::SpoolWatcher;
 use crate::ui_store::UiStore;
 use editor_core::{
+    HistoryAction, HistoryEntry,
     Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, EraserMode, GradientSettings, Layer, LayerId,
     LayerKind, MarqueeMode, PixelRect, ResampleFilter, SelectionOp, StrokeCap, StrokeJoin,
     StrokeMode, StrokeSession, TileCoord, VectorContent, VectorFill, VectorPath, VectorStroke,
@@ -1156,6 +1157,7 @@ impl CutBearApp {
                 (egui::Key::E, Choice::Raster(ImageTool::Eraser)),
                 (egui::Key::I, Choice::Raster(ImageTool::Eyedropper)),
                 (egui::Key::G, Choice::Raster(ImageTool::Fill)),
+                (egui::Key::H, Choice::Raster(ImageTool::SmartFill)),
             ] {
                 if input.key_pressed(key) {
                     return Some(tool);
@@ -3348,6 +3350,7 @@ impl CutBearApp {
                 (ImageTool::Eraser, RailIcon::Eraser),
                 (ImageTool::Eyedropper, RailIcon::Eyedropper),
                 (ImageTool::Fill, RailIcon::Fill),
+                (ImageTool::SmartFill, RailIcon::Fill),
             ] {
                 let selected = image_page && self.design.image_tool() == tool;
                 if tool_button(
@@ -6333,6 +6336,227 @@ fn begin_image_stroke(
     StrokeSession::begin(doc, point, mode, paint.brush.sanitized())
 }
 
+/// Fills the area under the pointer using the visible artwork as the boundary
+/// and writes the result into the active raster layer.
+///
+/// The engine's bucket works on the active layer alone, so on line art in a
+/// separate layer it floods the whole transparent surface. This reads the
+/// composited image instead: the pixel under the pointer is the seed, pixels
+/// whose colour differs from it beyond `fill_tolerance` are the boundary, and
+/// the fill spreads only over matching pixels. `smart_gap` closes hairline
+/// breaks in the outlines first, so a fill does not leak through a gap.
+fn smart_fill_at(
+    doc: &mut CanvasDoc,
+    id: LayerId,
+    point: (f32, f32),
+    paint: &ImagePaintContext,
+) -> Result<usize, String> {
+    if !doc
+        .layer(id)
+        .is_some_and(|layer| matches!(layer.kind, LayerKind::Raster(_)))
+    {
+        return Err("Select an image layer for the fill to land in".to_string());
+    }
+    let x0 = point.0.floor() as i32;
+    let y0 = point.1.floor() as i32;
+    let selection_empty = doc.selection.is_empty();
+    if !selection_empty && doc.selection.sample(x0, y0) == 0 {
+        return Err("The click is outside the pixel selection".to_string());
+    }
+    let bounds = if selection_empty {
+        PixelRect::new(0, 0, doc.width, doc.height)
+    } else {
+        doc.selection.bounds()
+    };
+    let image = raster_preview_image_with_limit(doc, id, bounds, IMAGE_PREVIEW_MAX_PIXELS)
+        .ok_or_else(|| "The visible artwork could not be read".to_string())?;
+    let (width, height) = (bounds.w as usize, bounds.h as usize);
+    if width == 0 || height == 0 || image.resolution() != [width, height] {
+        return Err("The visible artwork is too large for a smart fill at this size".to_string());
+    }
+    let pixels = image.pixels();
+    let sx = x0 - bounds.x;
+    let sy = y0 - bounds.y;
+    if sx < 0 || sy < 0 || sx >= bounds.w as i32 || sy >= bounds.h as i32 {
+        return Err("The click is outside the artwork".to_string());
+    }
+    let seed = pixels[sy as usize * width + sx as usize];
+    let tolerance = i32::from(paint.fill_tolerance);
+    let mut barrier: Vec<bool> = pixels
+        .iter()
+        .map(|color| {
+            let diff = |a: u8, b: u8| (i32::from(a) - i32::from(b)).abs();
+            diff(color.r(), seed.r())
+                .max(diff(color.g(), seed.g()))
+                .max(diff(color.b(), seed.b()))
+                .max(diff(color.a(), seed.a()))
+                > tolerance
+        })
+        .collect();
+    if paint.smart_gap > 0 {
+        // Closing the boundary before the flood is what turns a hairline break
+        // in a drawing into a wall: dilate to swallow the gap, erode back so
+        // the outlines keep their width.
+        let radius = (paint.smart_gap as usize).div_ceil(2).max(1);
+        let dilated = spread_mask(&barrier, width, height, radius, true);
+        barrier = spread_mask(&dilated, width, height, radius, false);
+    }
+    let index = sy as usize * width + sx as usize;
+    if barrier[index] {
+        return Err("That pixel is part of an outline; click inside an enclosed area".to_string());
+    }
+
+    let before_layers = doc.layers.clone();
+    let before_active = doc.active_layer_id;
+    let before_target = doc.paint_target;
+
+    let mut filled = vec![false; width * height];
+    let mut stack = vec![index];
+    filled[index] = true;
+    while let Some(at) = stack.pop() {
+        let (x, y) = ((at % width) as i32, (at / width) as i32);
+        for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+            if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 {
+                continue;
+            }
+            let next = ny as usize * width + nx as usize;
+            if filled[next] || barrier[next] {
+                continue;
+            }
+            if !selection_empty
+                && doc
+                    .selection
+                    .sample(bounds.x + nx, bounds.y + ny)
+                    == 0
+            {
+                continue;
+            }
+            filled[next] = true;
+            stack.push(next);
+        }
+    }
+
+    let source = paint.color;
+    let opacity = paint.fill_opacity.clamp(0.0, 1.0);
+    let mut changed = 0usize;
+    let mut dirty: Option<(i32, i32, i32, i32)> = None;
+    if let Some(raster) = doc.layer_mut(id).and_then(|layer| layer.as_raster_mut()) {
+        for (at, seen) in filled.iter().enumerate() {
+            if !seen {
+                continue;
+            }
+            let x = bounds.x + (at % width) as i32;
+            let y = bounds.y + (at / width) as i32;
+            let existing = raster.tiles.get_pixel(x, y);
+            let blended = fill_over(source, opacity, existing);
+            if blended == existing {
+                continue;
+            }
+            raster.tiles.set_pixel(x, y, blended);
+            changed += 1;
+            dirty = Some(match dirty {
+                Some((min_x, min_y, max_x, max_y)) => (
+                    min_x.min(x),
+                    min_y.min(y),
+                    max_x.max(x),
+                    max_y.max(y),
+                ),
+                None => (x, y, x, y),
+            });
+        }
+    }
+    let Some((min_x, min_y, max_x, max_y)) = dirty else {
+        return Ok(0);
+    };
+
+    let rect = PixelRect::new(min_x, min_y, (max_x - min_x + 1) as u32, (max_y - min_y + 1) as u32);
+    doc.dirty.mark_rect(rect);
+    doc.history.push(HistoryEntry {
+        label: "Smart fill".to_string(),
+        action: HistoryAction::TreeSnapshot {
+            before_layers,
+            before_active,
+            before_target,
+            after_layers: doc.layers.clone(),
+            after_active: doc.active_layer_id,
+            after_target: doc.paint_target,
+        },
+        dirty_rect: rect,
+    });
+    Ok(changed)
+}
+
+/// Grows (`dilate`) or shrinks (`erode`) a one-byte mask by a square radius,
+/// horizontally then vertically. Used to close gaps in the fill boundary.
+fn spread_mask(mask: &[bool], width: usize, height: usize, radius: usize, dilate: bool) -> Vec<bool> {
+    let pass = |input: &[bool], across: usize, lines: usize, stride: usize| {
+        let mut out = vec![false; input.len()];
+        for line in 0..lines {
+            for step in 0..across {
+                let at = line * stride + step;
+                let mut value = input[at];
+                for offset in 1..=radius {
+                    if step >= offset {
+                        let other = input[line * stride + step - offset];
+                        value = if dilate { value || other } else { value && other };
+                    }
+                    if step + offset < across {
+                        let other = input[line * stride + step + offset];
+                        value = if dilate { value || other } else { value && other };
+                    }
+                }
+                out[at] = value;
+            }
+        }
+        out
+    };
+    let horizontal = pass(mask, width, height, width);
+    let mut vertical = vec![false; mask.len()];
+    for x in 0..width {
+        for y in 0..height {
+            let at = y * width + x;
+            let mut value = horizontal[at];
+            for offset in 1..=radius {
+                if y >= offset {
+                    let other = horizontal[(y - offset) * width + x];
+                    value = if dilate { value || other } else { value && other };
+                }
+                if y + offset < height {
+                    let other = horizontal[(y + offset) * width + x];
+                    value = if dilate { value || other } else { value && other };
+                }
+            }
+            vertical[at] = value;
+        }
+    }
+    vertical
+}
+
+/// Source-over compositing of a fill colour at `opacity` onto one pixel.
+fn fill_over(source: ColorRgba8, opacity: f32, under: ColorRgba8) -> ColorRgba8 {
+    let source_alpha = (f32::from(source.a) / 255.0) * opacity;
+    if source_alpha <= 0.0 {
+        return under;
+    }
+    let under_alpha = f32::from(under.a) / 255.0;
+    let out_alpha = source_alpha + under_alpha * (1.0 - source_alpha);
+    if out_alpha <= 0.0 {
+        return ColorRgba8::TRANSPARENT;
+    }
+    let channel = |top: u8, bottom: u8| {
+        (((f32::from(top) * source_alpha) + (f32::from(bottom) * under_alpha) * (1.0 - source_alpha))
+            / out_alpha)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    ColorRgba8::from_rgba(
+        channel(source.r, under.r),
+        channel(source.g, under.g),
+        channel(source.b, under.b),
+        (out_alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
 /// Flood-fills the active raster at a document point with the chosen colour.
 /// The engine clips the fill to the current pixel selection and records one
 /// undo step itself.
@@ -6431,6 +6655,7 @@ fn paint_image_editor(
         ImageTool::Eraser => "drag to erase · [ and ] resize the eraser",
         ImageTool::Eyedropper => "click to sample a colour",
         ImageTool::Fill => "click to flood-fill a matching area",
+        ImageTool::SmartFill => "click inside line art to fill it",
     };
     painter.text(
         outer.min + vec2(18.0, 34.0),
@@ -6789,6 +7014,20 @@ fn paint_image_editor(
                     );
                 }
             }
+            ImageTool::SmartFill => match smart_fill_at(doc, id, (point[0], point[1]), &paint) {
+                Ok(0) => {
+                    outcome.notice = Some(
+                        "No pixels changed: that area is already the fill colour, or nothing else matched"
+                            .to_string(),
+                    );
+                }
+                Ok(filled) => {
+                    cache.live_revision = cache.live_revision.wrapping_add(1);
+                    outcome.committed = true;
+                    outcome.notice = Some(format!("Smart fill covered {filled} pixels"));
+                }
+                Err(error) => outcome.notice = Some(error),
+            },
         }
     }
 
@@ -7808,6 +8047,100 @@ mod tests {
         );
         assert!((dialog.width - 457.2).abs() < 0.01, "{}", dialog.width);
         assert!((dialog.height - 304.8).abs() < 0.01, "{}", dialog.height);
+    }
+
+    /// A 60 × 60 sheet with a 3 px square outline on its own layer and an
+    /// empty paint layer above it, ready for a smart fill. `gap` breaks the
+    /// left wall between y 27 and 30.
+    fn line_art_doc(gap: bool) -> (CanvasDoc, LayerId) {
+        let mut doc = CanvasDoc::new_blank("Line art", 60, 60, None);
+        doc.dpi = 25.4;
+        let lines = doc.add_raster_layer("Lines");
+        if let Some(raster) = doc
+            .layer_mut(lines)
+            .and_then(|layer| layer.as_raster_mut())
+        {
+            for step in 10..50 {
+                let broken = gap && (27..30).contains(&step);
+                for width in 0..3 {
+                    if !broken {
+                        raster.tiles.set_pixel(10 + width, step, ColorRgba8::BLACK);
+                    }
+                    raster.tiles.set_pixel(step, 10 + width, ColorRgba8::BLACK);
+                    raster.tiles.set_pixel(step, 46 + width, ColorRgba8::BLACK);
+                    raster.tiles.set_pixel(46 + width, step, ColorRgba8::BLACK);
+                }
+            }
+        }
+        let paint = doc.add_raster_layer("Paint");
+        doc.active_layer_id = paint;
+        (doc, paint)
+    }
+
+    /// The visible artwork is the boundary: a fill inside line art on another
+    /// layer lands only inside the outline, not over the whole paint layer.
+    #[test]
+    fn a_smart_fill_stays_inside_line_art_on_another_layer() {
+        let (mut doc, paint) = line_art_doc(false);
+        let context = ImagePaintContext {
+            tool: ImageTool::SmartFill,
+            color: ColorRgba8::from_rgba(20, 120, 220, 255),
+            fill_tolerance: 12,
+            smart_gap: 0,
+            ..ImagePaintContext::default()
+        };
+
+        let filled = smart_fill_at(&mut doc, paint, (30.0, 30.0), &context)
+            .expect("the inside of the outline fills");
+
+        assert!(filled > 500, "filled only {filled} pixels");
+        let raster = doc
+            .layer(paint)
+            .and_then(|layer| layer.as_raster())
+            .expect("the paint layer");
+        assert_eq!(raster.tiles.get_pixel(30, 30), context.color);
+        assert_eq!(
+            raster.tiles.get_pixel(2, 2).a,
+            0,
+            "outside the outline was filled"
+        );
+        assert_eq!(
+            raster.tiles.get_pixel(11, 30).a,
+            0,
+            "the outline itself was painted over"
+        );
+        assert!(doc.history.can_undo(), "the fill is one undo step");
+    }
+
+    /// Gap tolerance closes a break in the outline before the fill spreads.
+    #[test]
+    fn smart_fill_gap_tolerance_closes_a_break_in_the_outline() {
+        let outside_alpha = |gap: u32| {
+            let (mut doc, paint) = line_art_doc(true);
+            let context = ImagePaintContext {
+                tool: ImageTool::SmartFill,
+                color: ColorRgba8::from_rgba(10, 160, 90, 255),
+                fill_tolerance: 12,
+                smart_gap: gap,
+                ..ImagePaintContext::default()
+            };
+            smart_fill_at(&mut doc, paint, (30.0, 30.0), &context).expect("the fill runs");
+            doc.layer(paint)
+                .and_then(|layer| layer.as_raster())
+                .map(|raster| raster.tiles.get_pixel(2, 30).a)
+                .expect("the paint layer")
+        };
+
+        assert_ne!(
+            outside_alpha(0),
+            0,
+            "without gap tolerance the fill leaks through the break"
+        );
+        assert_eq!(
+            outside_alpha(6),
+            0,
+            "closing a 6 px gap keeps the fill inside the outline"
+        );
     }
 
     fn app_for_new_project(name: &str, width: f32, height: f32, units: CutUnits) -> CutBearApp {

@@ -31,6 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Smart fill colours line art without flooding the layer.** The new **Smart
+  fill** tool (H) reads the visible artwork instead of only the active layer:
+  the pixel under the click seeds the fill, pixels that differ from it beyond
+  the tolerance are the boundary, and the result is written into the active
+  raster layer as one undo step. **Gap** closes hairline breaks in the outlines
+  before the fill spreads (a 3 px break in a drawing no longer leaks the colour
+  out), and the fill honours the pixel selection. Because the boundary comes
+  from the composite, line art sitting on its own layer over an empty paint
+  layer now holds the fill exactly where it should.
 - **Area text with a real box.** Type can now live in a box with a width and a
   height: long copy wraps to the width and is clipped at the bottom edge, using
   the engine's `box_height`. The Type page's Wrap control is now **Text box**
