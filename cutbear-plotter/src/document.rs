@@ -785,13 +785,21 @@ fn styled_text_polylines(
     // The canvas clips a text box's copy at its bottom edge, mid-glyph where
     // the edge crosses one; the cut has to follow that edge rather than keep
     // the whole glyph or drop it.
+    // The canvas clips area text to the whole box rectangle, so outlines have
+    // to be cut on all four edges: a glyph with a negative bearing, an italic
+    // overhang, or a word too wide for the box spills past the left, top, and
+    // right edges as well as the bottom one.
     let mut base = base;
     if let Some(height) = text.box_height {
+        let top = transform.transform_point([0.0, text.pos[1]])[1];
         let bottom = transform.transform_point([0.0, text.pos[1] + height.max(0.0)])[1];
+        base = clip_to(base, ClipEdge::Top(top));
         base = clip_to(base, ClipEdge::Bottom(bottom));
     }
     if let Some(width) = text.box_width {
+        let left = transform.transform_point([text.pos[0], 0.0])[0];
         let right = transform.transform_point([text.pos[0] + width.max(0.0), 0.0])[0];
+        base = clip_to(base, ClipEdge::Left(left));
         base = clip_to(base, ClipEdge::Right(right));
     }
     if base.is_empty() {
@@ -915,6 +923,10 @@ enum ClipEdge {
     Bottom(f32),
     /// Keep everything at or to the left of this x.
     Right(f32),
+    /// Keep everything at or below this y.
+    Top(f32),
+    /// Keep everything at or to the right of this x.
+    Left(f32),
 }
 
 impl ClipEdge {
@@ -922,6 +934,8 @@ impl ClipEdge {
         match self {
             Self::Bottom(limit) => point.y <= limit,
             Self::Right(limit) => point.x <= limit,
+            Self::Top(limit) => point.y >= limit,
+            Self::Left(limit) => point.x >= limit,
         }
     }
 
@@ -933,6 +947,14 @@ impl ClipEdge {
                 Point::new(a.x + (b.x - a.x) * t, limit)
             }
             Self::Right(limit) => {
+                let t = (limit - a.x) / (b.x - a.x);
+                Point::new(limit, a.y + (b.y - a.y) * t)
+            }
+            Self::Top(limit) => {
+                let t = (limit - a.y) / (b.y - a.y);
+                Point::new(a.x + (b.x - a.x) * t, limit)
+            }
+            Self::Left(limit) => {
                 let t = (limit - a.x) / (b.x - a.x);
                 Point::new(limit, a.y + (b.y - a.y) * t)
             }
@@ -1703,6 +1725,45 @@ mod tests {
         doc
     }
 
+    /// The box clip cuts a contour at every edge, not only the bottom one.
+    #[test]
+    fn clip_to_cuts_a_contour_at_each_box_edge() {
+        let square = |x0: f32, y0: f32, x1: f32, y1: f32| Polyline {
+            points: vec![
+                Point::new(x0, y0),
+                Point::new(x1, y0),
+                Point::new(x1, y1),
+                Point::new(x0, y1),
+            ],
+            closed: true,
+        };
+        let clipped = |edge: ClipEdge| {
+            let out = clip_to(vec![square(10.0, 10.0, 30.0, 30.0)], edge);
+            assert_eq!(out.len(), 1, "the square straddles every edge");
+            out.into_iter().next().expect("the clipped contour")
+        };
+
+        let bottom = clipped(ClipEdge::Bottom(20.0));
+        assert!(bottom.points.iter().all(|point| point.y <= 20.0 + 0.01));
+        assert!(bottom.points.iter().any(|point| (point.y - 20.0).abs() < 0.01));
+
+        let right = clipped(ClipEdge::Right(20.0));
+        assert!(right.points.iter().all(|point| point.x <= 20.0 + 0.01));
+        assert!(right.points.iter().any(|point| (point.x - 20.0).abs() < 0.01));
+
+        let left = clipped(ClipEdge::Left(15.0));
+        assert!(left.points.iter().all(|point| point.x >= 15.0 - 0.01));
+        assert!(left.points.iter().any(|point| (point.x - 15.0).abs() < 0.01));
+
+        let top = clipped(ClipEdge::Top(15.0));
+        assert!(top.points.iter().all(|point| point.y >= 15.0 - 0.01));
+        assert!(top.points.iter().any(|point| (point.y - 15.0).abs() < 0.01));
+
+        // A contour entirely past an edge is dropped, not squashed onto it.
+        assert!(clip_to(vec![square(40.0, 40.0, 50.0, 50.0)], ClipEdge::Right(20.0)).is_empty());
+        assert!(clip_to(vec![square(40.0, 40.0, 50.0, 50.0)], ClipEdge::Bottom(20.0)).is_empty());
+    }
+
     /// A text box's height cuts the glyph outlines at its bottom edge, mid
     /// glyph, the way the canvas clips the copy — not by dropping whole lines.
     #[test]
@@ -1748,6 +1809,24 @@ mod tests {
                     .any(|point| (point.y - bottom).abs() < 0.01)),
             "no contour follows the box's bottom edge"
         );
+        // The other two edges hold too: nothing spills left of the box or
+        // above its top.
+        let left = text.pos[0];
+        let top = text.pos[1];
+        for polyline in &polylines {
+            for point in &polyline.points {
+                assert!(
+                    point.x >= left - 0.01,
+                    "a cut point at {} is left of the box edge {left}",
+                    point.x
+                );
+                assert!(
+                    point.y >= top - 0.01,
+                    "a cut point at {} is above the box top {top}",
+                    point.y
+                );
+            }
+        }
 
         // Glyphs that overflow a narrow box are clipped at its right edge too.
         // One 120 px W in a 64 px box cannot wrap, so it overflows the width.
@@ -1769,6 +1848,16 @@ mod tests {
 
         assert!(!clipped.is_empty(), "part of the overflow remains");
         let right = wide_text.pos[0] + 64.0;
+        let wide_left = wide_text.pos[0];
+        for polyline in &clipped {
+            for point in &polyline.points {
+                assert!(
+                    point.x >= wide_left - 0.01,
+                    "a cut point at {} is left of the narrow box",
+                    point.x
+                );
+            }
+        }
         for polyline in &clipped {
             for point in &polyline.points {
                 assert!(
