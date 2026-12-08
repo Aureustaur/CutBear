@@ -41,6 +41,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The Image workspace reads like a sign editor again.** The pixel canvas now
+  opens on a white vinyl sheet instead of a transparency checkerboard (View →
+  White canvas brings the checkerboard back), with millimetre or inch rulers on
+  by default and an optional alignment grid. Right-clicking the canvas opens a
+  real menu with Undo/Redo, Select all/Deselect, Fit, 100%, zoom steps, the
+  ruler/grid/paper switches, and the floating tool settings. The tool rail adds
+  **Hand** and **Zoom** (Z) view tools beside the distinct **Smart fill** icon.
+  The Image page lists the engine's twelve brushes in a **Brushes** library
+  rather than hiding them in a combo, the colour dock has a labelled **Picker…**
+  with the full hue/saturation/alpha picker, and the Layers page replaces its
+  two instruction paragraphs with thumbnail rows, an eye toggle, and compact
+  **+ Paint**, **Duplicate**, and **Delete** buttons.
 - **Smart fill colours line art without flooding the layer.** The new **Smart
   fill** tool (H) reads the visible artwork instead of only the active layer:
   the pixel under the click seeds the fill, pixels that differ from it beyond
@@ -956,7 +968,7 @@ baseline. The changes since 0.1.6 are below.
   installer icon was regenerated from the new 1024 px icon.
 - The ImageBear rename. Current documentation, UI copy, source comments,
   engine-update scripts, and the Cargo git source now use
-  `github.com/morganlowe/ImageBear`; the upstream crate remains published
+  `github.com/Aureustaur/ImageBear`; the upstream crate remains published
   as `photobear-editor-core` for compatibility.
 - Fail-closed cutter sending. HP-GL streams start with an explicit pen-up,
   cancellation and transport failures make a best-effort `PU;` plus flush,
@@ -1132,11 +1144,11 @@ baseline. The changes since 0.1.6 are below.
 - CutBear now consumes PhotoBear's `editor-core` document engine at the tagged `v1.1.0` release instead of sharing a workspace with the PhotoBear application.
 - CutBear releases no longer depend on PhotoBear's release workflow or archive names.
 
-[1.0.0]: https://github.com/morganlowe/CutBear/releases/tag/v1.0.0
-[0.1.6]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.6
-[0.1.5]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.5
-[0.1.4]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.4
-[0.1.0]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.0
-[0.1.2]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.2
-[0.1.3]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.3
-[0.1.1]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.1
+[1.0.0]: https://github.com/Aureustaur/CutBear/releases/tag/v1.0.0
+[0.1.6]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.6
+[0.1.5]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.5
+[0.1.4]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.4
+[0.1.0]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.0
+[0.1.2]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.2
+[0.1.3]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.3
+[0.1.1]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.1

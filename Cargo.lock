@@ -1839,7 +1839,7 @@ dependencies = [
 [[package]]
 name = "imagebear-editor-core"
 version = "2.0.0"
-source = "git+https://github.com/morganlowe/ImageBear?tag=editor-core-v2.0.0#faff295128df8e7d729e3ae41288834f35d8501f"
+source = "git+https://github.com/Aureustaur/ImageBear?tag=editor-core-v2.0.0#faff295128df8e7d729e3ae41288834f35d8501f"
 dependencies = [
  "cosmic-text",
  "fast_image_resize",
