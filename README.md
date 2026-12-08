@@ -8,7 +8,7 @@
 
 ![Version: v1.0.0](https://img.shields.io/badge/Version-v1.0.0-success.svg)![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)![Platform: Linux | Windows | macOS](https://img.shields.io/badge/Platform-Linux_%7C_Windows_%7C_macOS-orange.svg)![Stack: Rust | egui](https://img.shields.io/badge/Stack-Rust_%7C_egui-red.svg)![Local: No AI | No Telemetry](https://img.shields.io/badge/Local-No_AI_%7C_No_Telemetry-success.svg)
 
-[**Releases**](https://github.com/morganlowe/CutBear/releases) · [**Report Bug**](https://github.com/morganlowe/CutBear/issues) · [**Request Feature**](https://github.com/morganlowe/CutBear/issues) · [**Security**](SECURITY.md)
+[**Releases**](https://github.com/Aureustaur/CutBear/releases) · [**Report Bug**](https://github.com/Aureustaur/CutBear/issues) · [**Request Feature**](https://github.com/Aureustaur/CutBear/issues) · [**Security**](SECURITY.md)
 
 ---
 
@@ -17,19 +17,19 @@
 
 ---
 
-CutBear is version 1.0.0 and lives at [github.com/morganlowe/CutBear](https://github.com/morganlowe/CutBear). It is the completely local sign-vinyl cutting companion to [ImageBear](https://github.com/morganlowe/ImageBear) (formerly PhotoBear) for signs, decals, and apparel — a pure-Rust workspace with no account, no AI, no cloud calls, and no telemetry. The desktop application uses `eframe`/`egui`, and every cutter-facing calculation also runs headlessly through `cutbear-core` and `cutbear-cli`.
+CutBear is version 1.0.0 and lives at [github.com/Aureustaur/CutBear](https://github.com/Aureustaur/CutBear). It is the completely local sign-vinyl cutting companion to [ImageBear](https://github.com/Aureustaur/ImageBear) (formerly PhotoBear) for signs, decals, and apparel — a pure-Rust workspace with no account, no AI, no cloud calls, and no telemetry. The desktop application uses `eframe`/`egui`, and every cutter-facing calculation also runs headlessly through `cutbear-core` and `cutbear-cli`.
 
 CutBear uses ImageBear's `editor-core` document engine at the dedicated `editor-core-v1.2.2` engine tag for RPSD, PSD, SVG, PDF, DXF, and image import (fetched by Cargo during a source build; it does not bundle or launch ImageBear). EPS and PostScript are read by CutBear's own `cutbear-core` importer rather than the engine so vector files cut their true cubic curves: each paint colour becomes its own layer with that fill (separating multi-colour artwork into one vinyl job per colour), and a full-page white background — or a white fill spanning all painted artwork when no `%%BoundingBox` is declared — is automatically skipped instead of being cut.
 
 ## Which App Do I Need?
 
-CutBear, [ImageBear](https://github.com/morganlowe/ImageBear), and [InkBear](https://github.com/morganlowe/InkBear) form the Bear family of local-first creative tools, with separate downloads and release notes:
+CutBear, [ImageBear](https://github.com/Aureustaur/ImageBear), and [InkBear](https://github.com/Aureustaur/InkBear) form the Bear family of local-first creative tools, with separate downloads and release notes:
 
 | Goal                                                                 | Application                                                       |
 |----------------------------------------------------------------------|-------------------------------------------------------------------|
 | Cut vinyl, make signs, or send jobs to a plotter                     | **CutBear**                                                       |
-| Edit photos, composites, vectors, text, and animation                | [**ImageBear**](https://github.com/morganlowe/ImageBear)          |
-| Paint and illustrate with a SAI or Clip Studio Paint style workspace | [**InkBear**](https://github.com/morganlowe/InkBear)              |
+| Edit photos, composites, vectors, text, and animation                | [**ImageBear**](https://github.com/Aureustaur/ImageBear)          |
+| Paint and illustrate with a SAI or Clip Studio Paint style workspace | [**InkBear**](https://github.com/Aureustaur/InkBear)              |
 | Edit a design and then cut it                                        | Save an RPSD or PSD in ImageBear, then open it in CutBear         |
 | Paint an illustration, refine it, and cut it                         | Save RPSD in InkBear -> edit/text in ImageBear -> open in CutBear |
 
@@ -163,7 +163,7 @@ Features from the product proposal not yet implemented — including full part-i
 
 ### Prebuilt Releases
 
-Download the latest build from the [**GitHub Releases**](https://github.com/morganlowe/CutBear/releases) page:
+Download the latest build from the [**GitHub Releases**](https://github.com/Aureustaur/CutBear/releases) page:
 
 | Platform                   | Asset                              | Run                                               |
 |----------------------------|------------------------------------|---------------------------------------------------|
@@ -191,7 +191,7 @@ CutBear is unsigned and not notarized on macOS. On first launch, choose one of:
 
 ```sh
 sha256sum -c SHA256SUMS.txt
-gh attestation verify <archive> --repo morganlowe/CutBear
+gh attestation verify <archive> --repo Aureustaur/CutBear
 ```
 
 </details>
@@ -215,7 +215,7 @@ gh attestation verify <archive> --repo morganlowe/CutBear
 ### Build and Run
 
 ```bash
-git clone https://github.com/morganlowe/CutBear.git
+git clone https://github.com/Aureustaur/CutBear.git
 cd CutBear
 cargo run -p cutbear-app --release
 ```
@@ -306,7 +306,7 @@ No. CutBear has zero accounts, zero telemetry, zero update client, and zero AI. 
 <details>
 <summary><strong>Do I need to install ImageBear or InkBear to use CutBear?</strong></summary>
 
-No. CutBear is completely standalone. If you already use [ImageBear](https://github.com/morganlowe/ImageBear) or [InkBear](https://github.com/morganlowe/InkBear), CutBear opens their `.rpsd` and `.psd` files directly without any conversion step.
+No. CutBear is completely standalone. If you already use [ImageBear](https://github.com/Aureustaur/ImageBear) or [InkBear](https://github.com/Aureustaur/InkBear), CutBear opens their `.rpsd` and `.psd` files directly without any conversion step.
 
 </details>
 <details>
@@ -318,14 +318,14 @@ HP-GL / CAMM-GL, GP-GL, and DMPL encoders are covered by automated protocol fram
 <details>
 <summary><strong>How do I verify an unsigned macOS download or release archive?</strong></summary>
 
-Every release publishes `SHA256SUMS.txt` and GitHub build provenance attestations (`gh attestation verify <archive> --repo morganlowe/CutBear`). On macOS, right-click `CutBear.app` -> **Open** (or run `xattr -dr com.apple.quarantine /Applications/CutBear.app`) once to allow the unsigned bundle.
+Every release publishes `SHA256SUMS.txt` and GitHub build provenance attestations (`gh attestation verify <archive> --repo Aureustaur/CutBear`). On macOS, right-click `CutBear.app` -> **Open** (or run `xattr -dr com.apple.quarantine /Applications/CutBear.app`) once to allow the unsigned bundle.
 
 </details>
 ---
 
 ## Contributing
 
-Bug reports, hardware protocol captures, and pull requests are welcome at [github.com/morganlowe/CutBear](https://github.com/morganlowe/CutBear).
+Bug reports, hardware protocol captures, and pull requests are welcome at [github.com/Aureustaur/CutBear](https://github.com/Aureustaur/CutBear).
 
 1. Fork the repository and create a feature branch.
 2. Keep `cutbear-core` strictly free of GUI dependencies and match [COMPATIBILITY.md](COMPATIBILITY.md) when updating `editor-core`.
@@ -335,7 +335,7 @@ Bug reports, hardware protocol captures, and pull requests are welcome at [githu
 
 CutBear has no network client for accounts, telemetry, or updates. Network transports are limited to the plotter address supplied by the operator, and the IPP print endpoint is bound to loopback (`127.0.0.1`) with no authentication. File parsers (`RPSD`, `PSD`, `SVG`, `PDF`, `DXF`, `EPS`) and serial/TCP/CUPS transport paths are the highest-risk surfaces.
 
-Report a suspected vulnerability privately through [GitHub Security Advisories](https://github.com/morganlowe/CutBear/security/advisories/new). See [SECURITY.md](SECURITY.md) for supported versions and scope.
+Report a suspected vulnerability privately through [GitHub Security Advisories](https://github.com/Aureustaur/CutBear/security/advisories/new). See [SECURITY.md](SECURITY.md) for supported versions and scope.
 
 ---
 
