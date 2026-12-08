@@ -19,10 +19,10 @@ verified on a physical cutter.
 ## Shipped in 1.0.0
 
 CutBear 1.0.0 is the first stable release. It covers the whole local-only
-cutting workflow, the Layout & cut screen, saved layouts and the colour queue.
+cutting workflow, the Cut screen, saved layouts and the colour queue.
 
 
-- The app has separate **Design** and **Layout & cut** screens. The sheet draws
+- The app has separate **Image** and **Cut** screens. The sheet draws
   the vinyl, pin strips, cut-area border and every repeated copy at true size,
   with copies across and along, gap, rotation, mirroring, true-shape copies,
   tile overlap, weed box and easy-weed sections on the sheet itself.

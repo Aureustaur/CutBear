@@ -12,25 +12,31 @@ use cutbear_core::{
     load_eps, load_machine_profiles, load_pdf, machines_directory, polyline_length,
 };
 use cutbear_plotter::{
-    CutLayout, JobHandle, RasterTraceMode, RasterTraceSettings, SerialTransport,
-    cut_artwork_bounds, cut_layers, spawn_flow, spawn_job_from, trace_layer_pixels,
+    CutLayout, JobHandle, MAX_TRACE_COLOURS, MIN_TRACE_COLOURS, RasterTraceMode,
+    RasterTraceSettings, SerialTransport, cut_artwork_bounds, cut_layers, spawn_flow,
+    spawn_job_from, svg_cut::svg_cut_geometry, trace_layer_pixels, trace_raster_layer_colours,
 };
 use cutbear_ui::theme as look;
 use cutbear_ui::{
-    CutBearAction, CutBearState, CutJobPreset, CutUnits, MAX_VINYL_WIDTH_MM, PaletteId, SavedQueue,
-    show_cutbear_panel,
+    CutBearAction, CutBearState, CutJobPreset, CutSourceMode, CutUnits, MAX_VINYL_WIDTH_MM,
+    PaletteId, SavedQueue, show_cutbear_panel,
 };
 
 use crate::autosave::AutosaveState;
-use crate::design_tools::DesignTools;
+use crate::design_tools::{
+    CanvasTool, CanvasToolState, DesignTools, ImageAdjustment, ImageFilter, ImagePaintContext,
+    ImageTool, InspectorTab, add_pen_layer, add_shape_layer, short_layer_name,
+};
 use crate::print_endpoint::PrintEndpoint;
 use crate::queue_store::QueueStore;
 use crate::spool_watch::SpoolWatcher;
 use crate::ui_store::UiStore;
 use editor_core::{
-    Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, LayerId, LayerKind, StrokeCap, StrokeJoin,
-    VectorContent, VectorFill, VectorPath, VectorStroke, VectorSubpath, load_image_file,
-    load_rpsd_file, place_image_layer_from_file, save_rpsd_file,
+    Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, EraserMode, GradientSettings, Layer, LayerId,
+    LayerKind, MarqueeMode, PixelRect, ResampleFilter, SelectionOp, StrokeCap, StrokeJoin,
+    StrokeMode, StrokeSession, TileCoord, VectorContent, VectorFill, VectorPath, VectorStroke,
+    VectorSubpath, apply_paint_bucket, composite_tiles_parallel, load_image_file, load_rpsd_file,
+    raster_non_empty_bounds, save_rpsd_file,
 };
 use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
@@ -110,34 +116,231 @@ const SERIAL_OPEN_ATTEMPTS: usize = 3;
 const SERIAL_RETRY_DELAY: Duration = Duration::from_millis(150);
 pub(crate) const ERROR: Color32 = Color32::from_rgb(225, 120, 120);
 const MAX_NEW_PROJECT_MM: f32 = 10_000.0;
+/// Longest canvas edge the document model accepts, in pixels.
+const MAX_CANVAS_EDGE: u64 = 16_384;
+/// Largest canvas a new document may allocate: the same 24 MP the Image screen
+/// previews at native size, so a canvas never opens larger than the editor can
+/// paint at full detail.
+const MAX_NEW_CANVAS_PIXELS: u64 = IMAGE_PREVIEW_MAX_PIXELS;
+
+/// A starting canvas for sign and decal work. The sizes are the trade sizes
+/// of the inch stock (4 × 6 in decal, 18 × 24 in yard sign, and so on) held in
+/// millimetres, so a preset keeps its real size in either unit system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CanvasPreset {
+    /// Whatever size the operator types.
+    #[default]
+    Custom,
+    /// A 4 × 6 in window or product decal.
+    Decal,
+    /// A 3 × 8 in bumper sticker.
+    BumperSticker,
+    /// A 12 × 18 in sign board.
+    SmallSign,
+    /// An 18 × 24 in coroplast yard sign.
+    YardSign,
+    /// A 24 × 36 in storefront sign.
+    StorefrontSign,
+    /// A 24 × 48 in vinyl banner.
+    Banner,
+}
+
+impl CanvasPreset {
+    /// Every preset, in the order the picker lists them.
+    const ALL: [Self; 7] = [
+        Self::Custom,
+        Self::Decal,
+        Self::BumperSticker,
+        Self::SmallSign,
+        Self::YardSign,
+        Self::StorefrontSign,
+        Self::Banner,
+    ];
+
+    /// The name on the preset picker and on a canvas named after it.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Custom => "Custom",
+            Self::Decal => "Decal",
+            Self::BumperSticker => "Bumper sticker",
+            Self::SmallSign => "Small sign",
+            Self::YardSign => "Yard sign",
+            Self::StorefrontSign => "Storefront sign",
+            Self::Banner => "Banner",
+        }
+    }
+
+    /// Width and height in millimetres, or `None` for a custom canvas.
+    const fn size_mm(self) -> Option<(f32, f32)> {
+        match self {
+            Self::Custom => None,
+            Self::Decal => Some((101.6, 152.4)),
+            Self::BumperSticker => Some((76.2, 203.2)),
+            Self::SmallSign => Some((304.8, 457.2)),
+            Self::YardSign => Some((457.2, 609.6)),
+            Self::StorefrontSign => Some((609.6, 914.4)),
+            Self::Banner => Some((609.6, 1219.2)),
+        }
+    }
+}
+
+/// How many document pixels a new canvas gets per millimetre of its physical
+/// size. The cut size is exact at every setting; this only decides how much
+/// detail painting and photo tracing have to work with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CanvasResolution {
+    /// 1 px/mm: the smallest canvas, enough for vector-only sign work.
+    Cut,
+    /// 2 px/mm: comfortable drawing and simple artwork tracing.
+    Standard,
+    /// 4 px/mm: photos, gradients, and fine detail.
+    #[default]
+    Detail,
+    /// 8 px/mm: maximum detail for small decals and photos.
+    Photo,
+}
+
+impl CanvasResolution {
+    /// Every resolution, from the smallest canvas to the largest.
+    const ALL: [Self; 4] = [Self::Cut, Self::Standard, Self::Detail, Self::Photo];
+
+    /// The label on the picker.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Cut => "Cut · 1 px/mm",
+            Self::Standard => "Standard · 2 px/mm",
+            Self::Detail => "Detail · 4 px/mm",
+            Self::Photo => "Photo · 8 px/mm",
+        }
+    }
+
+    /// What the setting is for, in one line.
+    const fn hint(self) -> &'static str {
+        match self {
+            Self::Cut => "One pixel per millimetre: the smallest canvas, exact for vector signs.",
+            Self::Standard => "Two pixels per millimetre: comfortable drawing and simple tracing.",
+            Self::Detail => "Four pixels per millimetre: photos, gradients, and fine detail.",
+            Self::Photo => {
+                "Eight pixels per millimetre: maximum detail for small decals and photos."
+            }
+        }
+    }
+
+    /// Pixels per millimetre of the physical canvas.
+    const fn px_per_mm(self) -> f32 {
+        match self {
+            Self::Cut => 1.0,
+            Self::Standard => 2.0,
+            Self::Detail => 4.0,
+            Self::Photo => 8.0,
+        }
+    }
+
+    /// The engine's dots per inch for this setting.
+    const fn dpi(self) -> f32 {
+        self.px_per_mm() * 25.4
+    }
+}
 
 #[derive(Clone)]
 struct NewProjectDialog {
     open: bool,
     name: String,
+    preset: CanvasPreset,
     width: f32,
     height: f32,
     units: CutUnits,
+    resolution: CanvasResolution,
     error: Option<String>,
 }
 
 impl Default for NewProjectDialog {
+    /// Opens on a 12 × 18 in sign board, so a new document starts as a real
+    /// canvas instead of an arbitrary size.
     fn default() -> Self {
+        let (width, height) = CanvasPreset::SmallSign
+            .size_mm()
+            .expect("the default preset has a size");
         Self {
             open: false,
-            name: "Untitled".to_string(),
-            width: 300.0,
-            height: 500.0,
+            name: CanvasPreset::SmallSign.label().to_string(),
+            preset: CanvasPreset::SmallSign,
+            width,
+            height,
             units: CutUnits::Millimeters,
+            resolution: CanvasResolution::default(),
             error: None,
         }
     }
 }
 
+impl NewProjectDialog {
+    /// Applies a preset's size in the dialog's units. A name that is still
+    /// generic follows the preset, so a new yard sign is named for its canvas;
+    /// a name the operator typed is kept.
+    fn apply_preset(&mut self, preset: CanvasPreset) {
+        self.preset = preset;
+        let Some((width_mm, height_mm)) = preset.size_mm() else {
+            return;
+        };
+        self.width = self.units.from_mm(width_mm);
+        self.height = self.units.from_mm(height_mm);
+        let name = self.name.trim();
+        let generic = name.is_empty()
+            || name == "Untitled"
+            || CanvasPreset::ALL
+                .iter()
+                .any(|candidate| candidate.label() == name);
+        if generic {
+            self.name = preset.label().to_string();
+        }
+    }
+
+    /// The canvas in pixels at the chosen resolution, rounded to whole pixels.
+    /// `None` when the typed size cannot be measured yet.
+    fn canvas_px(&self) -> Option<(u64, u64)> {
+        let width_mm = f64::from(self.units.to_mm(self.width));
+        let height_mm = f64::from(self.units.to_mm(self.height));
+        if !width_mm.is_finite() || !height_mm.is_finite() || width_mm <= 0.0 || height_mm <= 0.0 {
+            return None;
+        }
+        let px = f64::from(self.resolution.px_per_mm());
+        Some((
+            (width_mm * px).round().max(1.0) as u64,
+            (height_mm * px).round().max(1.0) as u64,
+        ))
+    }
+
+    /// Why this canvas at this resolution cannot be created, or `None` when it
+    /// fits. The millimetre entry is validated separately; this is the pixel
+    /// budget that stops a large preset from allocating an enormous document.
+    fn resolution_error(&self) -> Option<String> {
+        let (width, height) = self.canvas_px()?;
+        if width > MAX_CANVAS_EDGE || height > MAX_CANVAS_EDGE {
+            return Some(format!(
+                "That canvas is {} px on the long side; the limit is {MAX_CANVAS_EDGE} px. Choose a lower resolution or a smaller size.",
+                width.max(height)
+            ));
+        }
+        let pixels = width.saturating_mul(height);
+        if pixels > MAX_NEW_CANVAS_PIXELS {
+            return Some(format!(
+                "That canvas is {:.1} MP at {:.0} px/mm; the limit is {:.0} MP. Choose a lower resolution or a smaller size.",
+                pixels as f64 / 1_000_000.0,
+                self.resolution.px_per_mm(),
+                MAX_NEW_CANVAS_PIXELS as f64 / 1_000_000.0
+            ));
+        }
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RasterImportAction {
-    /// Convert the image into editable vector cut paths.
+    /// Convert the image into one editable vector layer per colour.
     #[default]
+    TraceColours,
+    /// Convert the image into a single thresholded vector cut path.
     Trace,
     /// Add the image as a raster layer without creating cut paths.
     KeepRaster,
@@ -147,10 +350,16 @@ enum RasterImportAction {
 struct RasterImportDialog {
     open: bool,
     path: PathBuf,
+    /// Which cell of a multi-file pick the image belongs to, so a batch of
+    /// images is placed side by side instead of in one pile.
+    slot: usize,
+    slots: usize,
     /// PostScript companion next to the image, which cuts its true curves.
     companion: Option<PathBuf>,
     action: RasterImportAction,
     trace: RasterTraceSettings,
+    /// Colours a colour trace keeps, from two to eight.
+    colours: usize,
     hide_source: bool,
     /// The image is already in the document, opened as its own project, so the
     /// dialog traces that layer instead of placing another copy of it.
@@ -164,13 +373,41 @@ impl Default for RasterImportDialog {
             open: false,
             path: PathBuf::new(),
             companion: None,
-            action: RasterImportAction::Trace,
+            action: RasterImportAction::TraceColours,
             trace: RasterTraceSettings::default(),
+            colours: 4,
             hide_source: true,
             source_layer: None,
             error: None,
+            slot: 0,
+            slots: 1,
         }
     }
+}
+
+/// The slot layout of a multi-file pick: which cell each file goes to, so a
+/// batch of logos lands across the sheet instead of in one pile.
+#[derive(Clone, Copy, Debug)]
+struct ArtworkBatch {
+    total: usize,
+    next_slot: usize,
+}
+
+/// A file waiting for the import dialog before it can be added.
+struct QueuedArtwork {
+    path: PathBuf,
+    slot: usize,
+    slots: usize,
+}
+
+/// The two drawings the Image screen can show: pixels or editable objects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ArtworkFamily {
+    /// Marquee, brush, eraser, eyedropper, fill, and the Image adjustments.
+    #[default]
+    Raster,
+    /// Select, pen, shapes, and type.
+    Vector,
 }
 
 pub struct CutBearApp {
@@ -182,7 +419,15 @@ pub struct CutBearApp {
     status: Option<String>,
     new_project: NewProjectDialog,
     raster_import: RasterImportDialog,
+    /// Images from a multi-file pick that wait for the open import dialog, so
+    /// adding a folder of artwork asks the trace-or-keep question only once
+    /// per file instead of importing the rest silently.
+    pending_artwork: Vec<QueuedArtwork>,
+    /// The layout of a multi-file pick while its files are being added.
+    artwork_batch: Option<ArtworkBatch>,
     design: DesignTools,
+    /// Pending vector-tool work (pen points and a shape's drag start).
+    canvas_tools: CanvasToolState,
     queue: QueueStore,
     spool: SpoolWatcher,
     print: PrintEndpoint,
@@ -191,22 +436,131 @@ pub struct CutBearApp {
     ui: UiStore,
     settings: UiSettings,
     settings_open: bool,
+    /// Whether the About window is showing.
+    about_open: bool,
     /// Bumped to forget the saved side-panel widths and lay them out again.
     panel_epoch: u32,
     /// Whether the window has already been fitted to the screen it opened on.
     sized_to_screen: bool,
     /// Which screen the main canvas shows.
     view: AppView,
+    /// Which family of tool the Image canvas is serving. The rail's pixel
+    /// tools show the pixel editor, its vector tools show the object canvas.
+    /// This follows the tool the operator chose, not the inspector tab, so a
+    /// brush never lands on a canvas that cannot paint.
+    artwork_family: ArtworkFamily,
+    /// The decoded image shown by the Image page, rebuilt only when the
+    /// document revision, layer, or its bounds change.
+    image_preview: ImagePreview,
 }
 
-/// The main canvas: the design workspace, or the vinyl sheet being laid out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImagePreviewKey {
+    /// Which loaded document the texture belongs to. Layer ids and history
+    /// revisions restart with every document, so without this a reload that
+    /// keeps the same dimensions would show the previous file's pixels.
+    document: u64,
+    layer: LayerId,
+    revision: u64,
+    /// Bumped for each live brush or eraser dab before the stroke reaches the
+    /// undo stack.
+    paint: u64,
+    /// Whether the paint texture is a reduced-size live proxy that must be
+    /// settled at native resolution when the stroke ends.
+    paint_proxy: bool,
+    /// Bumped by a live adjustment or filter preview. Those pixels live in a
+    /// throwaway document clone, so the document history revision stays put.
+    preview: u64,
+    bounds: PixelRect,
+}
+
+/// One uploaded texture for the image workspace. A document can hold many
+/// raster layers, but only the active one is being edited, so one cache entry
+/// is enough and large images never allocate a texture per layer.
+#[derive(Clone, Copy, Default)]
+struct LiveImagePreview<'a> {
+    document: Option<&'a CanvasDoc>,
+    bounds: Option<PixelRect>,
+    revision: u64,
+}
+
+#[derive(Default)]
+struct ImagePreview {
+    key: Option<ImagePreviewKey>,
+    texture: Option<egui::TextureHandle>,
+    /// `None` follows the window size; `Some` is display points per image pixel.
+    zoom: Option<f32>,
+    /// Offset from the centre of the viewport, in screen points.
+    pan: egui::Vec2,
+    /// The drag in progress, in image pixel coordinates.
+    marquee: Option<ImageMarquee>,
+    /// The live brush or eraser stroke. The engine mutates the layer for
+    /// immediate feedback and pushes one undo diff when the stroke finishes.
+    stroke: Option<StrokeSession>,
+    /// Bumped for every live dab. History only moves when the stroke ends, so
+    /// the texture cache needs its own revision to repaint during a drag.
+    live_revision: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ImageMarquee {
+    start: [f32; 2],
+    current: [f32; 2],
+    op: SelectionOp,
+}
+
+/// What one frame on the artwork canvas changed. A picked colour updates the
+/// inspector, while painted or selected pixels invalidate the cutter preview.
+#[derive(Clone, Debug, Default)]
+struct ImageEditOutcome {
+    /// Pixels reached the undo history. Live brush dabs do not count until the
+    /// stroke ends, so the cutter preview is not invalidated on every frame.
+    committed: bool,
+    picked_color: Option<ColorRgba8>,
+    /// A refusal or no-op worth telling the operator about, such as a click
+    /// outside an active pixel selection.
+    notice: Option<String>,
+}
+
+impl ImagePreview {
+    /// Commits the in-flight stroke as one undo step. Called on pointer release,
+    /// and before any command that could leave the canvas mid-stroke.
+    fn finish_stroke(&mut self, doc: &mut CanvasDoc) -> bool {
+        let Some(stroke) = self.stroke.take() else {
+            return false;
+        };
+        stroke.finish(doc);
+        self.live_revision = self.live_revision.wrapping_add(1);
+        true
+    }
+}
+
+/// The main canvas: the Image artwork editor, or the Cut sheet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AppView {
-    /// The artwork on its own canvas.
+    /// The artwork on its own canvas, with the design tools and inspector.
     #[default]
-    Design,
+    Image,
     /// The whole vinyl sheet with the repeated job on it, at true proportions.
-    Layout,
+    Cut,
+}
+
+impl AppView {
+    /// The name on the screen tab, in the View menu, and in the status strip.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Image => "Image",
+            Self::Cut => "Cut",
+        }
+    }
+
+    /// What the screen is for, in one sentence.
+    const fn hint(self) -> &'static str {
+        match self {
+            Self::Image => "Edit the artwork, its objects, and its pixels",
+            Self::Cut => "Lay the artwork on the vinyl sheet and set up the cut",
+        }
+    }
 }
 
 enum ConnectEvent {
@@ -252,18 +606,209 @@ struct WelcomeRequest {
     recent: Option<PathBuf>,
 }
 
-/// What the top bar asked for this frame.
+impl WelcomeRequest {
+    fn merge(&mut self, other: Self) {
+        self.open |= other.open;
+        self.new |= other.new;
+        self.image |= other.image;
+        if other.recent.is_some() {
+            self.recent = other.recent;
+        }
+    }
+}
+
+/// One large, clickable start card. The frame supplies the card surface and
+/// the whole card is the hit target, so the first screen works like a button
+/// rather than a paragraph of links.
+fn welcome_action(ui: &mut egui::Ui, title: &str, detail: &str, width: f32) -> bool {
+    let frame = egui::Frame::NONE
+        .fill(look::well_bg(ui))
+        .stroke(Stroke::new(1.0, look::border(ui)))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width((width - 24.0).max(120.0));
+                ui.set_min_height(50.0);
+                ui.label(
+                    RichText::new(title)
+                        .size(15.0)
+                        .strong()
+                        .color(look::text(ui)),
+                );
+                ui.add_space(2.0);
+                ui.label(RichText::new(detail).small().color(look::muted(ui)));
+            });
+        });
+    let response = frame
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, look::accent(ui)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    activate_response(ui, &response)
+}
+
+/// A frame can be the whole hit target for a start card without being an
+/// egui Button. Preserve the keyboard path those buttons would have had:
+/// click requests focus, and Enter or Space activates the focused card.
+fn activate_response(ui: &mut egui::Ui, response: &egui::Response) -> bool {
+    if response.clicked() {
+        response.request_focus();
+        return true;
+    }
+    if !response.has_focus() {
+        return false;
+    }
+    ui.input_mut(|input| {
+        input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+            || input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+    })
+}
+
+/// One screen tab in the document row. The selected tab uses the theme's own
+/// selection colour, so the pair matches every other selected control.
+fn screen_tab(ui: &mut egui::Ui, view: AppView, current: AppView) -> bool {
+    ui.add(egui::Button::selectable(
+        view == current,
+        RichText::new(view.label()).size(15.0).strong(),
+    ))
+    .on_hover_text(view.hint())
+    .clicked()
+}
+
+/// The Image screen's handoff to cutting. It stays disabled while a live
+/// adjustment or filter preview would be discarded by leaving the canvas, and
+/// says what to do instead.
+fn send_to_cut_button(ui: &mut egui::Ui, enabled: bool) -> bool {
+    let hint = if enabled {
+        "Lay the artwork on the vinyl sheet, then set up and send the cut"
+    } else {
+        "Apply or Cancel the adjustment or filter preview before leaving the artwork canvas"
+    };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(
+            RichText::new("Send to cut →")
+                .strong()
+                .color(look::text(ui)),
+        )
+        .fill(look::accent(ui).gamma_multiply(0.22)),
+    )
+    .on_hover_text(hint)
+    .clicked()
+}
+
+/// Draws a new canvas at its real proportions, so a decal and a banner are
+/// told apart before the project exists.
+fn canvas_preview(ui: &mut egui::Ui, width_mm: f32, height_mm: f32, units: CutUnits) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 104.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), look::well_bg(ui));
+    let inner = rect.shrink(12.0);
+    let scale = (inner.width() / width_mm.max(1.0)).min(inner.height() / height_mm.max(1.0));
+    let canvas = egui::Rect::from_center_size(
+        rect.center(),
+        vec2((width_mm * scale).max(6.0), (height_mm * scale).max(6.0)),
+    );
+    painter.rect_filled(canvas, CornerRadius::same(2), look::canvas_bg(ui));
+    painter.rect_stroke(
+        canvas,
+        CornerRadius::same(2),
+        Stroke::new(1.0, look::border(ui)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        canvas.center(),
+        Align2::CENTER_CENTER,
+        units.format_pair(width_mm, height_mm),
+        FontId::proportional(12.0),
+        look::muted(ui),
+    );
+}
+
+/// What the editor shell (menus, options bar, tabs, and tool rail) asked for
+/// this frame. The requests are collected while drawing and applied once, so
+/// no menu item edits the document through a borrowed menu closure.
 #[derive(Clone, Copy, Debug, Default)]
-struct HeaderRequest {
+struct ShellRequest {
     open: bool,
     new: bool,
+    image: bool,
     save: bool,
     save_as: bool,
     add_artwork: bool,
     reload: bool,
     trim: bool,
     export: bool,
+    export_svg: bool,
+    export_artwork_svg: bool,
     settings: bool,
+    undo: bool,
+    redo: bool,
+    duplicate: bool,
+    forward: bool,
+    backward: bool,
+    delete: bool,
+    about: bool,
+    fit_sheet: bool,
+    reset_panels: bool,
+    tab: Option<InspectorTab>,
+    image_adjustment: Option<ImageAdjustment>,
+    image_filter: Option<ImageFilter>,
+    focus_type: bool,
+    canvas_rotate: Option<i32>,
+    canvas_flip: Option<bool>,
+    crop_to_image: bool,
+    select_all: bool,
+    deselect: bool,
+    crop_to_selection: bool,
+    view: Option<AppView>,
+}
+
+impl ShellRequest {
+    /// Folds one bar's requests into the frame's list. The last explicit
+    /// inspector page or workspace wins when two controls ask at once.
+    fn merge(&mut self, other: Self) {
+        self.open |= other.open;
+        self.new |= other.new;
+        self.image |= other.image;
+        self.save |= other.save;
+        self.save_as |= other.save_as;
+        self.add_artwork |= other.add_artwork;
+        self.reload |= other.reload;
+        self.trim |= other.trim;
+        self.export |= other.export;
+        self.export_svg |= other.export_svg;
+        self.export_artwork_svg |= other.export_artwork_svg;
+        self.settings |= other.settings;
+        self.undo |= other.undo;
+        self.redo |= other.redo;
+        self.duplicate |= other.duplicate;
+        self.forward |= other.forward;
+        self.backward |= other.backward;
+        self.delete |= other.delete;
+        self.about |= other.about;
+        self.fit_sheet |= other.fit_sheet;
+        self.reset_panels |= other.reset_panels;
+        self.tab = other.tab.or(self.tab);
+        self.image_adjustment = other.image_adjustment.or(self.image_adjustment);
+        self.image_filter = other.image_filter.or(self.image_filter);
+        self.focus_type |= other.focus_type;
+        self.canvas_rotate = other.canvas_rotate.or(self.canvas_rotate);
+        self.canvas_flip = other.canvas_flip.or(self.canvas_flip);
+        self.crop_to_image |= other.crop_to_image;
+        self.select_all |= other.select_all;
+        self.deselect |= other.deselect;
+        self.crop_to_selection |= other.crop_to_selection;
+        self.view = other.view.or(self.view);
+    }
 }
 
 /// A project command reachable from the keyboard.
@@ -272,17 +817,6 @@ enum ProjectShortcut {
     Open,
     Save,
     SaveAs,
-}
-
-impl ProjectShortcut {
-    /// The chord shown in hover text.
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Open => "Ctrl+O",
-            Self::Save => "Ctrl+S",
-            Self::SaveAs => "Ctrl+Shift+S",
-        }
-    }
 }
 
 /// The project command a key press asks for, or `None` for a key the app leaves
@@ -314,6 +848,44 @@ fn project_shortcut(ctx: &egui::Context) -> Option<ProjectShortcut> {
     })
 }
 
+/// A document command reachable from the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocShortcut {
+    Undo,
+    Redo,
+}
+
+/// The undo or redo chord, or `None` for a key the app leaves alone.
+fn doc_shortcut_for(key: egui::Key, modifiers: egui::Modifiers) -> Option<DocShortcut> {
+    if !modifiers.command || modifiers.alt {
+        return None;
+    }
+    match (key, modifiers.shift) {
+        (egui::Key::Z, false) => Some(DocShortcut::Undo),
+        (egui::Key::Z, true) | (egui::Key::Y, false) => Some(DocShortcut::Redo),
+        _ => None,
+    }
+}
+
+/// The first undo or redo chord pressed this frame. A focused text field owns
+/// the chords itself, so typing there does not rewrite the whole document.
+fn doc_shortcut(ctx: &egui::Context) -> Option<DocShortcut> {
+    if ctx.memory(|memory| memory.focused().is_some()) {
+        return None;
+    }
+    ctx.input(|input| {
+        input.events.iter().find_map(|event| match event {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => doc_shortcut_for(*key, *modifiers),
+            _ => None,
+        })
+    })
+}
+
 impl CutBearApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_files: Vec<PathBuf>) -> Self {
         let ui = UiStore::system();
@@ -321,8 +893,7 @@ impl CutBearApp {
         settings.clamp();
         apply_look(&cc.egui_ctx, &settings);
 
-        let mut cut = CutBearState::default();
-        cut.host_is_imagebear = false;
+        let mut cut = CutBearState::standalone();
         cut.set_units(settings.units);
         if let Some(vinyl) = settings.vinyl {
             cut.set_vinyl(vinyl);
@@ -353,7 +924,10 @@ impl CutBearApp {
             ),
             new_project: NewProjectDialog::default(),
             raster_import: RasterImportDialog::default(),
+            pending_artwork: Vec::new(),
+            artwork_batch: None,
             design: DesignTools::default(),
+            canvas_tools: CanvasToolState::default(),
             queue: QueueStore::system(),
             spool,
             print,
@@ -362,9 +936,12 @@ impl CutBearApp {
             ui,
             settings,
             settings_open: false,
+            about_open: false,
             panel_epoch: 0,
             sized_to_screen: false,
-            view: AppView::Design,
+            view: AppView::Image,
+            artwork_family: ArtworkFamily::default(),
+            image_preview: ImagePreview::default(),
         };
         if let Some(error) = app.spool.take_error() {
             app.status = Some(error);
@@ -428,6 +1005,181 @@ impl CutBearApp {
         snapshot
     }
 
+    /// Initializes the cutter layout while the document opens, so the Design
+    /// canvas and the cutter panel agree before Layout is ever shown.
+    fn prepare_cut_for_document(&mut self) {
+        if let Some(doc) = self.doc.as_ref() {
+            self.cut.prepare_document(doc, self.doc_sequence);
+        }
+    }
+
+    /// An empty active raster cannot produce cut geometry when Selected
+    /// artwork falls back to tracing the active layer. Layout says so instead
+    /// of presenting a blank cut as if it were ready to send.
+    fn active_raster_cut_is_empty(&self) -> bool {
+        let Some(doc) = self.doc.as_ref() else {
+            return false;
+        };
+        doc.active_layer()
+            .is_some_and(|layer| layer.as_raster().is_some())
+            && doc
+                .active_layer()
+                .and_then(|layer| layer.as_raster())
+                .and_then(raster_non_empty_bounds)
+                .is_none()
+    }
+
+    /// Whether the artwork pixel canvas is on screen with a raster target.
+    fn image_editor_open(&self) -> bool {
+        self.view == AppView::Image
+            && self.artwork_family == ArtworkFamily::Raster
+            && self.doc.as_ref().is_some_and(|doc| {
+                doc.layer(doc.active_layer_id)
+                    .is_some_and(|layer| matches!(layer.kind, LayerKind::Raster(_)))
+            })
+    }
+
+    /// Ends a live brush or eraser stroke when a command takes focus away from
+    /// the canvas, so its mutated pixels become one proper undo step instead of
+    /// being mistaken for an uncommitted preview.
+    fn finish_paint_stroke(&mut self) -> bool {
+        let Self {
+            doc,
+            image_preview,
+            cut,
+            design,
+            ..
+        } = self;
+        let Some(doc) = doc.as_mut() else {
+            return false;
+        };
+        if !image_preview.finish_stroke(doc) {
+            return false;
+        }
+        cut.layout_changed();
+        design.clear_image_feedback();
+        true
+    }
+
+    /// Switches to one of the raster tools and opens the Image page, the same
+    /// path the rail and keyboard shortcuts use.
+    fn choose_image_tool(&mut self, tool: ImageTool) {
+        self.finish_paint_stroke();
+        self.canvas_tools.clear_pending();
+        self.design.set_image_tool(tool);
+        self.design.open_tab(InspectorTab::Image);
+        self.artwork_family = ArtworkFamily::Raster;
+        self.ensure_paint_layer();
+    }
+
+    /// Gives the pixel tools a raster layer to work on. Choosing the brush with
+    /// type or a vector shape selected used to leave the canvas on the object
+    /// editor, so a drag painted nothing and said nothing; now a paint layer is
+    /// added above the artwork and selected instead.
+    fn ensure_paint_layer(&mut self) -> bool {
+        let Some(doc) = self.doc.as_mut() else {
+            return false;
+        };
+        if doc
+            .active_layer()
+            .is_some_and(|layer| matches!(layer.kind, LayerKind::Raster(_)))
+        {
+            return false;
+        }
+        let next = doc
+            .layers
+            .iter()
+            .filter_map(|layer| layer.name.strip_prefix("Paint "))
+            .filter_map(|number| number.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let id = doc.add_raster_layer(format!("Paint {next}"));
+        doc.active_layer_id = id;
+        self.design.clear_image_preview();
+        self.status = Some(format!(
+            "Added Paint {next} above the artwork so the brush has pixels to paint"
+        ));
+        true
+    }
+
+    /// Switches to a vector/object tool. The inspector opens the page that
+    /// owns the next decision: Layers for selecting, Object for shapes, and
+    /// Type for new text.
+    fn choose_canvas_tool(&mut self, tool: CanvasTool) {
+        self.finish_paint_stroke();
+        self.canvas_tools.set_tool(tool);
+        self.artwork_family = ArtworkFamily::Vector;
+        let tab = match tool {
+            CanvasTool::Select => InspectorTab::Layers,
+            CanvasTool::Type => InspectorTab::Type,
+            CanvasTool::Pen | CanvasTool::Rectangle | CanvasTool::Ellipse => InspectorTab::Object,
+        };
+        self.design.open_tab(tab);
+    }
+
+    /// ImageBear-style tool keys while the design canvas is focused. V selects
+    /// objects, M is the pixel marquee, and the raster and vector tools share
+    /// the rest of the row. Text fields keep their own keystrokes.
+    fn handle_artwork_tool_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.view != AppView::Image
+            || self.new_project.open
+            || self.raster_import.open
+            || ctx.memory(|memory| memory.focused().is_some())
+        {
+            return;
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.canvas_tools.clear_pending();
+            return;
+        }
+        enum Choice {
+            Vector(CanvasTool),
+            Raster(ImageTool),
+        }
+        let action = ctx.input(|input| {
+            if input.modifiers.command || input.modifiers.alt {
+                return None;
+            }
+            for (key, tool) in [
+                (egui::Key::V, Choice::Vector(CanvasTool::Select)),
+                (egui::Key::P, Choice::Vector(CanvasTool::Pen)),
+                (egui::Key::R, Choice::Vector(CanvasTool::Rectangle)),
+                (egui::Key::O, Choice::Vector(CanvasTool::Ellipse)),
+                (egui::Key::T, Choice::Vector(CanvasTool::Type)),
+                (egui::Key::M, Choice::Raster(ImageTool::Select)),
+                (egui::Key::B, Choice::Raster(ImageTool::Brush)),
+                (egui::Key::E, Choice::Raster(ImageTool::Eraser)),
+                (egui::Key::I, Choice::Raster(ImageTool::Eyedropper)),
+                (egui::Key::G, Choice::Raster(ImageTool::Fill)),
+            ] {
+                if input.key_pressed(key) {
+                    return Some(tool);
+                }
+            }
+            None
+        });
+        match action {
+            Some(Choice::Vector(tool)) => self.choose_canvas_tool(tool),
+            Some(Choice::Raster(tool)) => self.choose_image_tool(tool),
+            None => {}
+        }
+        if self.image_editor_open() && self.design.image_tool().paints() {
+            let size = ctx.input(|input| {
+                if input.key_pressed(egui::Key::OpenBracket) {
+                    Some(false)
+                } else if input.key_pressed(egui::Key::CloseBracket) {
+                    Some(true)
+                } else {
+                    None
+                }
+            });
+            if let Some(larger) = size {
+                self.design.nudge_brush_size(larger);
+            }
+        }
+    }
+
     /// Restores an autosave left by an unclean shutdown.
     fn restore_recovery(&mut self) -> bool {
         let snapshot = match self.autosave.load_recovery() {
@@ -443,10 +1195,12 @@ impl CutBearApp {
         };
         self.doc = Some(snapshot.doc);
         self.doc_path = snapshot.source_path;
-        self.view = AppView::Design;
+        self.view = AppView::Image;
         self.doc_sequence = self.doc_sequence.saturating_add(1);
+        self.image_preview = ImagePreview::default();
+        self.design.clear_image_feedback();
         self.cut.reset_for_document();
-        self.cut.host_is_imagebear = false;
+        self.prepare_cut_for_document();
         if let Some(doc) = self.doc.as_mut() {
             self.autosave.begin_recovered();
             self.status = Some(format!(
@@ -492,9 +1246,9 @@ impl CutBearApp {
             if self.open_path(&path) {
                 self.offer_trace_for_loaded_image(&path);
             }
-            return;
+        } else {
+            self.open_path(&path);
         }
-        self.open_path(&path);
     }
 
     /// Offers the same trace-or-keep choice as Add Artwork for an image that
@@ -507,30 +1261,81 @@ impl CutBearApp {
             open: true,
             path: path.to_path_buf(),
             companion: vector_companion(path),
+            // The Image screen edits vectors, so a loaded image opens on a
+            // colour trace that becomes one editable layer per colour; keeping
+            // the raw pixels stays one radio click away.
+            action: RasterImportAction::TraceColours,
             source_layer: Some(source),
             ..RasterImportDialog::default()
         };
     }
 
     fn add_artwork_dialog(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+        let Some(paths) = rfd::FileDialog::new()
             .add_filter(
                 "Vector & images",
                 &[
-                    "svg", "pdf", "ai", "dxf", "eps", "ps", "png", "jpg", "jpeg", "webp", "gif",
-                    "tif", "tiff", "bmp", "tga", "ico",
+                    "svg", "pdf", "ai", "dxf", "eps", "ps", "rpsd", "png", "jpg", "jpeg", "webp",
+                    "gif", "tif", "tiff", "bmp", "tga", "ico",
                 ],
             )
-            .pick_file()
+            .pick_files()
         else {
             return;
         };
-        self.add_artwork(path);
+        if paths.is_empty() {
+            return;
+        }
+        self.artwork_batch = Some(ArtworkBatch {
+            total: paths.len(),
+            next_slot: 0,
+        });
+        for path in paths {
+            self.add_artwork(path);
+        }
+        self.pump_pending_artwork();
+    }
+
+    /// Opens the next image from a multi-file pick once the previous import
+    /// dialog is done.
+    fn pump_pending_artwork(&mut self) {
+        if self.raster_import.open {
+            return;
+        }
+        if !self.pending_artwork.is_empty() {
+            let next = self.pending_artwork.remove(0);
+            self.add_artwork_in_slot(next.path, next.slot, next.slots);
+            return;
+        }
+        self.artwork_batch = None;
     }
 
     fn add_artwork(&mut self, path: PathBuf) {
+        let (slot, slots) = match self.artwork_batch.as_mut() {
+            Some(batch) => {
+                let slot = batch.next_slot;
+                batch.next_slot += 1;
+                (slot, batch.total)
+            }
+            None => (0, 1),
+        };
+        self.add_artwork_in_slot(path, slot, slots);
+    }
+
+    /// Adds one file as the `slot`-th cell of a pick of `slots` files. A single
+    /// file fills the sheet in the middle, exactly as before.
+    fn add_artwork_in_slot(&mut self, path: PathBuf, slot: usize, slots: usize) {
         if self.doc.is_none() {
             self.status = Some("Create or open a project before adding artwork".to_string());
+            self.pending_artwork.clear();
+            self.artwork_batch = None;
+            return;
+        }
+        // One import dialog at a time: the rest of a multi-file pick waits for
+        // it, so every image gets the same trace-or-keep choice.
+        if self.raster_import.open {
+            self.pending_artwork
+                .push(QueuedArtwork { path, slot, slots });
             return;
         }
         if is_raster_path(&path) {
@@ -538,6 +1343,8 @@ impl CutBearApp {
                 open: true,
                 companion: vector_companion(&path),
                 path,
+                slot,
+                slots,
                 ..RasterImportDialog::default()
             };
             return;
@@ -545,7 +1352,7 @@ impl CutBearApp {
         let Some(doc) = self.doc.as_mut() else {
             return;
         };
-        match add_artwork_to_doc(doc, &path) {
+        match add_artwork_to_doc(doc, &path, slot, slots) {
             Ok((count, warnings)) => {
                 self.status = Some(if warnings.is_empty() {
                     format!("Added {count} artwork layer(s) from {}", path.display())
@@ -569,14 +1376,17 @@ impl CutBearApp {
         let path = self.raster_import.path.clone();
         let action = self.raster_import.action;
         let trace = self.raster_import.trace;
+        let colours = self.raster_import.colours;
         let hide_source = self.raster_import.hide_source;
         // A previous failure must not keep the dialog open after a successful
         // retry.
         self.raster_import.error = None;
         let already_open = self.raster_import.source_layer;
+        let slot = self.raster_import.slot;
+        let slots = self.raster_import.slots;
         let source = match already_open {
             Some(id) => id,
-            None => match place_image_layer_from_file(doc, &path) {
+            None => match place_image_in_cell(doc, &path, slot, slots) {
                 Ok(id) => id,
                 Err(error) => {
                     self.raster_import.error = Some(format!("Could not place image: {error}"));
@@ -585,11 +1395,39 @@ impl CutBearApp {
             },
         };
         if action == RasterImportAction::KeepRaster {
+            self.design.open_tab(InspectorTab::Image);
+            self.view = AppView::Image;
             self.status = Some(if already_open.is_some() {
                 format!("Kept {} as a raster layer", path.display())
             } else {
                 format!("Added raster artwork from {}", path.display())
             });
+            return;
+        }
+        if action == RasterImportAction::TraceColours {
+            match trace_raster_colours_to_layers(doc, source, colours) {
+                Ok((layers, contours)) => {
+                    self.cut.ignore_layer(source);
+                    if hide_source && let Some(layer) = doc.layer_mut(source) {
+                        layer.visible = false;
+                    }
+                    self.status = Some(format!(
+                        "Traced {} into {layers} colour layer(s) with {contours} contour(s)",
+                        path.display()
+                    ));
+                    self.view = AppView::Image;
+                    self.design.open_tab(InspectorTab::Layers);
+                }
+                Err(error) => {
+                    // An image opened as its own project is the operator's
+                    // artwork, not a copy this dialog made, so it stays.
+                    if already_open.is_none() {
+                        doc.delete_layer(source);
+                    }
+                    self.raster_import.error = Some(error);
+                    self.raster_import.open = true;
+                }
+            }
             return;
         }
         match trace_raster_to_vector(doc, source, trace) {
@@ -607,9 +1445,13 @@ impl CutBearApp {
                     trace.threshold,
                     trace.mode.label()
                 ));
+                self.view = AppView::Image;
+                self.design.open_tab(InspectorTab::Layers);
             }
             Err(error) => {
-                doc.delete_layer(source);
+                if already_open.is_none() {
+                    doc.delete_layer(source);
+                }
                 self.raster_import.error = Some(error);
                 self.raster_import.open = true;
             }
@@ -631,7 +1473,16 @@ impl CutBearApp {
         let mut cancel = false;
         let mut use_companion = false;
         let mut window_open = dialog.open;
-        egui::Window::new("Import raster artwork")
+        let title = if dialog.slots > 1 {
+            format!(
+                "Import raster artwork · image {} of {}",
+                dialog.slot + 1,
+                dialog.slots
+            )
+        } else {
+            "Import raster artwork".to_string()
+        };
+        egui::Window::new(title)
             .open(&mut window_open)
             .collapsible(false)
             .resizable(false)
@@ -677,12 +1528,17 @@ impl CutBearApp {
                 ui.radio_value(
                     &mut dialog.action,
                     RasterImportAction::Trace,
-                    "Trace to vector cut paths",
+                    "Trace one silhouette",
+                );
+                ui.radio_value(
+                    &mut dialog.action,
+                    RasterImportAction::TraceColours,
+                    "Trace each colour to its own layer",
                 );
                 ui.radio_value(
                     &mut dialog.action,
                     RasterImportAction::KeepRaster,
-                    "Keep as a raster layer",
+                    "Keep as a raster layer (edit pixels)",
                 );
                 if dialog.action == RasterImportAction::Trace {
                     ui.add_space(4.0);
@@ -727,16 +1583,32 @@ impl CutBearApp {
                         .small()
                         .color(look::muted(ui)),
                     );
+                } else if dialog.action == RasterImportAction::TraceColours {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Slider::new(
+                            &mut dialog.colours,
+                            MIN_TRACE_COLOURS..=MAX_TRACE_COLOURS,
+                        )
+                        .text("Colours"),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Each colour becomes its own editable layer with that fill, so black and gold cut as separate vinyl jobs. White and transparent pixels are treated as the page.",
+                        )
+                        .small()
+                        .color(look::muted(ui)),
+                    );
                 } else {
                     ui.label(
                         RichText::new(
-                            "The image stays editable as a raster layer and can be traced later from Cut Source.",
+                            "The image stays editable on the Image page, where you can select, light, filter, zoom, scale, rotate, and crop its pixels. When it is final, use Cut → Source → Active layer trace to cut its paths.",
                         )
                         .small()
                         .color(look::muted(ui)),
                     );
                 }
-                if dialog.action == RasterImportAction::Trace {
+                if dialog.action != RasterImportAction::KeepRaster {
                     ui.add_space(6.0);
                     ui.checkbox(
                         &mut dialog.hide_source,
@@ -780,6 +1652,8 @@ impl CutBearApp {
             dialog.open = false;
             let companion = dialog.companion.take();
             let loaded_image = dialog.source_layer.take();
+            let slot = dialog.slot;
+            let slots = dialog.slots;
             self.raster_import = dialog;
             if let Some(companion) = companion {
                 if loaded_image.is_some() {
@@ -787,9 +1661,10 @@ impl CutBearApp {
                     // holds the curves, so it becomes the project instead.
                     self.open_path(&companion);
                 } else {
-                    self.add_artwork(companion);
+                    self.add_artwork_in_slot(companion, slot, slots);
                 }
             }
+            self.pump_pending_artwork();
             return;
         }
         self.raster_import = dialog;
@@ -799,6 +1674,31 @@ impl CutBearApp {
                 self.raster_import.open = false;
             }
         }
+        if !self.raster_import.open {
+            self.pump_pending_artwork();
+        }
+    }
+
+    /// Opens the New Project dialog with its existing size converted into the
+    /// units currently chosen in Settings. The dialog stores its numbers in
+    /// whatever unit is selected, so switching the app to inches and opening
+    /// it must not reinterpret 300 x 500 mm as 300 x 500 inches.
+    fn open_new_project_dialog(&mut self) {
+        let units = self.settings.units;
+        let previous = self.new_project.units;
+        if previous != units {
+            let width_mm = previous
+                .to_mm(self.new_project.width)
+                .clamp(1.0, MAX_VINYL_WIDTH_MM.min(MAX_NEW_PROJECT_MM));
+            let height_mm = previous
+                .to_mm(self.new_project.height)
+                .clamp(1.0, MAX_NEW_PROJECT_MM);
+            self.new_project.width = units.from_mm(width_mm);
+            self.new_project.height = units.from_mm(height_mm);
+            self.new_project.units = units;
+        }
+        self.new_project.open = true;
+        self.new_project.error = None;
     }
 
     fn create_new_project(&mut self) {
@@ -823,25 +1723,42 @@ impl CutBearApp {
             return;
         }
 
-        let width = width_mm.round().clamp(1.0, 16_384.0) as u32;
-        let height = height_mm.round().clamp(1.0, 16_384.0) as u32;
-        let mut doc = CanvasDoc::new_blank(name.clone(), width, height, None);
-        doc.dpi = 25.4;
+        if let Some(error) = self.new_project.resolution_error() {
+            self.new_project.error = Some(error);
+            return;
+        }
+        // The guard above proves both edges fit the canvas model, so the
+        // pixel size converts without a silent clamp.
+        let (width, height) = self
+            .new_project
+            .canvas_px()
+            .expect("a validated canvas has a pixel size");
+        let mut doc = CanvasDoc::new_blank(name.clone(), width as u32, height as u32, None);
+        doc.dpi = self.new_project.resolution.dpi();
         self.doc = Some(doc);
         self.doc_path = None;
         self.doc_sequence = self.doc_sequence.saturating_add(1);
-        self.view = AppView::Design;
+        self.view = AppView::Image;
+        self.artwork_family = ArtworkFamily::Raster;
+        // Open ready to draw: the brush is chosen, so the first drag on the new
+        // sheet paints instead of selecting, while the inspector still shows
+        // the layer stack.
+        self.design.set_image_tool(ImageTool::Brush);
+        self.image_preview = ImagePreview::default();
+        self.design.clear_image_feedback();
+        self.design.open_tab(InspectorTab::Layers);
         self.autosave
             .begin_new(self.doc.as_ref().expect("new project"));
         self.cut.reset_for_document();
-        self.cut.host_is_imagebear = false;
         let vinyl = self.cut.vinyl;
         self.cut.set_vinyl(vinyl);
+        self.prepare_cut_for_document();
         self.new_project.open = false;
         self.new_project.error = None;
         let units = self.new_project.units;
+        let px_per_mm = self.new_project.resolution.px_per_mm();
         self.status = Some(format!(
-            "Created {name}: {}",
+            "Created {name}: {} at {px_per_mm:.0} px/mm ({width} × {height} px)",
             units.format_pair(width_mm, height_mm)
         ));
     }
@@ -866,6 +1783,38 @@ impl CutBearApp {
                 ui.text_edit_singleline(&mut dialog.name);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    ui.label("Preset");
+                    egui::ComboBox::from_id_salt("cutbear_new_project_preset")
+                        .width(220.0)
+                        .selected_text(dialog.preset.label())
+                        .show_ui(ui, |ui| {
+                            for preset in CanvasPreset::ALL {
+                                let text = match preset.size_mm() {
+                                    Some((width_mm, height_mm)) => format!(
+                                        "{} — {}",
+                                        preset.label(),
+                                        dialog.units.format_pair(width_mm, height_mm)
+                                    ),
+                                    None => preset.label().to_string(),
+                                };
+                                if ui
+                                    .selectable_label(dialog.preset == preset, text)
+                                    .clicked()
+                                {
+                                    dialog.apply_preset(preset);
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+                canvas_preview(
+                    ui,
+                    dialog.units.to_mm(dialog.width),
+                    dialog.units.to_mm(dialog.height),
+                    dialog.units,
+                );
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
                     let max_width = dialog
                         .units
                         .from_mm(MAX_VINYL_WIDTH_MM.min(MAX_NEW_PROJECT_MM));
@@ -876,7 +1825,7 @@ impl CutBearApp {
                         1.0
                     };
                     ui.label("Width");
-                    ui.add(
+                    let width = ui.add(
                         egui::DragValue::new(&mut dialog.width)
                             .range(dialog.units.from_mm(1.0)..=max_width)
                             .speed(speed)
@@ -884,14 +1833,51 @@ impl CutBearApp {
                             .suffix(dialog.units.suffix()),
                     );
                     ui.label("x");
-                    ui.add(
+                    let height = ui.add(
                         egui::DragValue::new(&mut dialog.height)
                             .range(dialog.units.from_mm(1.0)..=max_height)
                             .speed(speed)
                             .max_decimals(if dialog.units == CutUnits::Inches { 3 } else { 1 })
                             .suffix(dialog.units.suffix()),
                     );
+                    if width.changed() || height.changed() {
+                        dialog.preset = CanvasPreset::Custom;
+                    }
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Detail");
+                    egui::ComboBox::from_id_salt("cutbear_new_project_resolution")
+                        .width(170.0)
+                        .selected_text(dialog.resolution.label())
+                        .show_ui(ui, |ui| {
+                            for resolution in CanvasResolution::ALL {
+                                ui.selectable_value(
+                                    &mut dialog.resolution,
+                                    resolution,
+                                    resolution.label(),
+                                );
+                            }
+                        });
+                    if let Some((width, height)) = dialog.canvas_px() {
+                        ui.label(
+                            RichText::new(format!(
+                                "{width} × {height} px · {:.1} MP",
+                                (width as f64 * height as f64) / 1_000_000.0
+                            ))
+                            .small()
+                            .color(look::muted(ui)),
+                        );
+                    }
+                });
+                if let Some(error) = dialog.resolution_error() {
+                    ui.label(RichText::new(error).small().color(ERROR));
+                } else {
+                    ui.label(
+                        RichText::new(dialog.resolution.hint())
+                            .small()
+                            .color(look::muted(ui)),
+                    );
+                }
                 ui.horizontal(|ui| {
                     ui.label("Units");
                     egui::ComboBox::from_id_salt("cutbear_new_project_units")
@@ -908,6 +1894,26 @@ impl CutBearApp {
                                 "Inches",
                             );
                         });
+                    ui.add_space(8.0);
+                    ui.label("Orientation");
+                    let portrait = dialog.height > dialog.width;
+                    let mut flip = None;
+                    if ui.selectable_label(portrait, "Portrait").clicked() && !portrait {
+                        flip = Some(true);
+                    }
+                    if ui.selectable_label(!portrait, "Landscape").clicked() && portrait {
+                        flip = Some(false);
+                    }
+                    if let Some(portrait) = flip {
+                        let long = dialog.width.max(dialog.height);
+                        let short = dialog.width.min(dialog.height);
+                        (dialog.width, dialog.height) = if portrait {
+                            (short, long)
+                        } else {
+                            (long, short)
+                        };
+                        dialog.preset = CanvasPreset::Custom;
+                    }
                 });
                 ui.horizontal(|ui| {
                     let width_mm = self.cut.layout.media_width_mm;
@@ -924,6 +1930,7 @@ impl CutBearApp {
                     {
                         dialog.width = dialog.units.from_mm(width_mm);
                         dialog.height = dialog.units.from_mm(height_mm);
+                        dialog.preset = CanvasPreset::Custom;
                     }
                 });
                 if let Some(error) = &dialog.error {
@@ -931,14 +1938,18 @@ impl CutBearApp {
                 }
                 ui.label(
                     RichText::new(
-                        "Creates a transparent project at 25.4 dpi. Add SVG, PDF, AI, DXF, or image artwork from the header.",
+                        "Creates a transparent canvas at the size shown. Draw with the vector tools, or add artwork from the header.",
                     )
                     .small()
                     .color(look::muted(ui)),
                 );
                 ui.add_space(8.0);
+                let ready = dialog.resolution_error().is_none();
                 ui.horizontal(|ui| {
-                    if ui.button("Create").clicked() {
+                    if ui
+                        .add_enabled(ready, egui::Button::new("Create"))
+                        .clicked()
+                    {
                         create = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -1001,15 +2012,22 @@ impl CutBearApp {
             ));
         }
         match result {
-            Ok(doc) => {
+            Ok(mut doc) => {
+                let colour_layers = if extension == "svg" {
+                    split_svg_colour_layers(&mut doc)
+                } else {
+                    0
+                };
                 self.doc = Some(doc);
                 self.doc_path = Some(path.to_path_buf());
                 self.doc_sequence = self.doc_sequence.saturating_add(1);
-                self.view = AppView::Design;
+                self.view = AppView::Image;
+                self.image_preview = ImagePreview::default();
+                self.design.clear_image_feedback();
                 self.autosave
                     .begin_saved(self.doc.as_mut().expect("opened document"));
                 self.cut.reset_for_document();
-                self.cut.host_is_imagebear = false;
+                self.prepare_cut_for_document();
                 let mut status = if import_warnings.is_empty() {
                     format!("Opened {}", path.display())
                 } else {
@@ -1020,8 +2038,21 @@ impl CutBearApp {
                         import_warnings.join("; ")
                     )
                 };
+                if colour_layers > 0 {
+                    status.push_str(&format!(" · {colour_layers} colour layers"));
+                }
                 if let Err(error) = self.recent.record(path) {
                     status = format!("{status}; {error}");
+                }
+                if is_raster_path(path)
+                    && self.doc.as_ref().is_some_and(|doc| {
+                        doc.layer(doc.active_layer_id)
+                            .is_some_and(|layer| matches!(layer.kind, LayerKind::Raster(_)))
+                    })
+                {
+                    self.design.open_tab(InspectorTab::Image);
+                } else {
+                    self.design.open_tab(InspectorTab::Layers);
                 }
                 self.status = Some(status);
                 true
@@ -1337,6 +2368,9 @@ impl CutBearApp {
     }
 
     fn export_selected_job(&mut self) {
+        if !self.preview_ready_for_export() {
+            return;
+        }
         let Some(job) = self.cut.selected_job().cloned() else {
             self.status = Some("There is no cut job to export".to_string());
             return;
@@ -1372,12 +2406,84 @@ impl CutBearApp {
         }
     }
 
+    /// Whether a command that reads the document may run. A live adjustment or
+    /// filter preview is throwaway pixels, so export waits for it to be
+    /// applied or cancelled.
+    fn preview_ready_for_export(&mut self) -> bool {
+        if !self.design.image_preview_active() {
+            return true;
+        }
+        self.status = Some("Apply or cancel the live image preview before exporting".to_string());
+        false
+    }
+
+    /// Asks where to write an SVG and reports the result. Both exports share
+    /// the dialog, the default name, and the status messages.
+    fn save_svg(&mut self, svg: Result<String, String>) {
+        let svg = match svg {
+            Ok(svg) => svg,
+            Err(error) => {
+                self.status = Some(format!("Export failed: {error}"));
+                return;
+            }
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("SVG vector", &["svg"])
+            .set_file_name("artwork.svg")
+            .save_file()
+        else {
+            return;
+        };
+        match fs::write(&path, svg.as_bytes()) {
+            Ok(()) => self.status = Some(format!("Exported SVG {}", path.display())),
+            Err(error) => self.status = Some(format!("Could not write SVG: {error}")),
+        }
+    }
+
+    /// Saves the laid-out job's cut outlines as an editable SVG in millimetres,
+    /// copies included. This is the sheet hand-off; no web or raster export is
+    /// offered.
+    fn export_selected_svg(&mut self) {
+        if !self.preview_ready_for_export() {
+            return;
+        }
+        let svg = self
+            .cut
+            .selected_job()
+            .ok_or_else(|| "There is no vector artwork to export".to_string())
+            .and_then(job_to_svg);
+        self.save_svg(svg);
+    }
+
+    /// Saves the artwork itself as editable vector paths: one copy at its true
+    /// size, without the sheet's copies, rotation, mirroring, tiling, or
+    /// weeding. **Export Cut Job SVG...** is the export that keeps the layout.
+    fn export_artwork_svg(&mut self) {
+        if !self.preview_ready_for_export() {
+            return;
+        }
+        let svg = match self.doc.as_ref() {
+            Some(doc) => self
+                .cut
+                .artwork_plan(doc)
+                .map_err(|error| error.to_string())
+                .and_then(|plan| job_to_svg(&plan.job)),
+            None => Err("Open or create a project before exporting artwork".to_string()),
+        };
+        self.save_svg(svg);
+    }
+
     fn save_capture(
         &mut self,
         profile: CutterProfile,
         jobs: Vec<CutJob>,
         score: Option<CutterSettings>,
     ) {
+        if self.design.image_preview_active() {
+            self.status =
+                Some("Apply or cancel the live image preview before capturing".to_string());
+            return;
+        }
         if jobs.is_empty() {
             self.status = Some("There is no cut job to capture".to_string());
             return;
@@ -1447,9 +2553,16 @@ impl CutBearApp {
             return Err("nothing is open to save".to_string());
         };
         save_rpsd_file(doc, path)?;
+        let discarded_preview = self.design.image_preview_active();
+        if discarded_preview {
+            self.design.clear_image_preview();
+        }
         self.autosave.begin_saved(doc);
         self.doc_path = Some(path.to_path_buf());
         let mut status = format!("Saved {}", path.display());
+        if discarded_preview {
+            status.push_str("; the live preview was not applied");
+        }
         if let Err(error) = self.recent.record(path) {
             status = format!("{status}; {error}");
         }
@@ -1495,9 +2608,88 @@ impl CutBearApp {
         }
     }
 
+    /// Turns every layer and the sheet itself, from the Image menu or page.
+    fn rotate_canvas(&mut self, quarter_turns: i32) {
+        let Some(doc) = self.doc.as_mut() else {
+            self.status = Some("Open or create a project before rotating the canvas".to_string());
+            return;
+        };
+        let before = (doc.width, doc.height);
+        if doc.rotate_canvas(quarter_turns) {
+            self.cut.layout_changed();
+            self.view = AppView::Image;
+            self.status = Some(format!(
+                "Rotated the canvas from {}×{} to {}×{} px",
+                before.0, before.1, doc.width, doc.height
+            ));
+        } else {
+            self.status = Some("The canvas could not be rotated".to_string());
+        }
+    }
+
+    /// Mirrors every layer and the sheet itself.
+    fn flip_canvas(&mut self, horizontal: bool) {
+        let Some(doc) = self.doc.as_mut() else {
+            self.status = Some("Open or create a project before flipping the canvas".to_string());
+            return;
+        };
+        if doc.flip_canvas(horizontal) {
+            self.cut.layout_changed();
+            self.view = AppView::Image;
+            self.status = Some(if horizontal {
+                "Flipped the canvas horizontally".to_string()
+            } else {
+                "Flipped the canvas vertically".to_string()
+            });
+        } else {
+            self.status = Some("The canvas could not be flipped".to_string());
+        }
+    }
+
+    /// Crops the sheet to the active image's own pixels, a quick way to remove
+    /// the transparent border around a placed logo or scan. Undo restores it.
+    fn crop_canvas_to_selected_image(&mut self) {
+        let Some(doc) = self.doc.as_mut() else {
+            self.status = Some("Open or create a project before cropping".to_string());
+            return;
+        };
+        let id = doc.active_layer_id;
+        if doc
+            .layer(id)
+            .is_none_or(|layer| !matches!(layer.kind, LayerKind::Raster(_)))
+        {
+            self.status = Some("Select an image layer to crop the canvas to it".to_string());
+            return;
+        }
+        let Some(bounds) = doc
+            .layer(id)
+            .and_then(|layer| layer.as_raster())
+            .and_then(raster_non_empty_bounds)
+        else {
+            self.status = Some("This image has no pixels to crop to".to_string());
+            return;
+        };
+        if bounds.x == 0 && bounds.y == 0 && bounds.w == doc.width && bounds.h == doc.height {
+            self.status = Some("The canvas already matches this image".to_string());
+            return;
+        }
+        if doc.crop_document(bounds, true) {
+            self.cut.layout_changed();
+            self.design.open_tab(InspectorTab::Image);
+            self.view = AppView::Image;
+            self.status = Some(format!(
+                "Cropped the canvas to {}×{} px; Ctrl+Z restores the sheet",
+                doc.width, doc.height
+            ));
+        } else {
+            self.status = Some("The canvas could not be cropped to the image".to_string());
+        }
+    }
+
     fn handle_action(&mut self, action: CutBearAction) {
         match action {
             CutBearAction::None | CutBearAction::OpenInCutBear => {}
+            CutBearAction::AddArtwork => self.add_artwork_dialog(),
             CutBearAction::QueryStatus { port, profile } => {
                 self.start_status_query(port, profile);
             }
@@ -1528,13 +2720,37 @@ impl CutBearApp {
             CutBearAction::ContinueJob => self.cut.resume(),
             CutBearAction::Cancel => self.cut.cancel(),
             CutBearAction::CancelBatch => self.cut.cancel_batch(),
-            CutBearAction::SelectArea
-            | CutBearAction::SelectArtwork
-            | CutBearAction::ClearSelection => {
+            CutBearAction::SelectArea => {
+                let raster = self.doc.as_ref().is_some_and(|doc| {
+                    doc.layer(doc.active_layer_id)
+                        .is_some_and(|layer| matches!(layer.kind, LayerKind::Raster(_)))
+                });
+                if raster {
+                    self.view = AppView::Image;
+                    self.design.open_tab(InspectorTab::Image);
+                    self.status = Some(
+                        "Drag on the image to select an area; Shift adds and Alt subtracts"
+                            .to_string(),
+                    );
+                } else {
+                    self.status =
+                        Some("Select an image layer to make a pixel selection".to_string());
+                }
+            }
+            CutBearAction::SelectArtwork => {
                 self.status = Some(
-                    "Selections are made in ImageBear; open the project there, select the artwork, then use File > Open in CutBear."
+                    "Select a layer in Layers; image pixels support a dragged marquee selection"
                         .to_string(),
                 );
+            }
+            CutBearAction::ClearSelection => {
+                let changed = self.doc.as_mut().is_some_and(|doc| doc.deselect());
+                if changed {
+                    self.cut.layout_changed();
+                    self.status = Some("Cleared the selection".to_string());
+                } else {
+                    self.status = Some("There is no selection to clear".to_string());
+                }
             }
             CutBearAction::ShowEssentials => {}
             CutBearAction::OpenSettings => {
@@ -1543,146 +2759,744 @@ impl CutBearApp {
         }
     }
 
-    fn show_header(&mut self, ui: &mut egui::Ui) -> HeaderRequest {
-        let mut open_requested = false;
-        let mut new_requested = false;
-        let mut save_requested = false;
-        let mut save_as_requested = false;
-        let mut add_artwork_requested = false;
-        let mut reload_requested = false;
-        let mut trim_requested = false;
-        let mut export_requested = false;
-        let mut settings_requested = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("CutBear").size(22.0).strong().color(look::accent(ui)));
+    /// The top menu row is the map of the app: every file, object, type, view,
+    /// and help command sits here, so the toolbars can stay short and quiet.
+    fn show_menu_bar(&mut self, ui: &mut egui::Ui) -> ShellRequest {
+        let mut request = ShellRequest::default();
+        let has_doc = self.doc.is_some();
+        let can_crop = match (&self.doc, &mut self.design) {
+            (Some(doc), design) => design.active_image_bounds(doc).is_some_and(|bounds| {
+                !(bounds.x == 0 && bounds.y == 0 && bounds.w == doc.width && bounds.h == doc.height)
+            }),
+            _ => false,
+        };
+        let can_object = self.doc.as_ref().is_some_and(|doc| {
+            let id = doc.active_layer_id;
+            doc.layer(id).is_some() && !doc.is_background_locked(id)
+        });
+        let can_delete = can_object && self.doc.as_ref().is_some_and(|doc| doc.layers.len() > 1);
+        let has_selection = self
+            .doc
+            .as_ref()
+            .is_some_and(|doc| !doc.selection.is_empty());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding = vec2(7.0, 3.0);
             ui.label(
-                RichText::new("standalone cutter workspace")
+                RichText::new("CutBear")
+                    .size(17.0)
+                    .strong()
+                    .color(look::accent(ui)),
+            );
+            ui.add_space(4.0);
+            ui.menu_button("File", |ui| {
+                if ui.button("New Project...").clicked() {
+                    request.new = true;
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new("Open Project...").shortcut_text("Ctrl+O"))
+                    .clicked()
+                {
+                    request.open = true;
+                    ui.close();
+                }
+                if ui
+                    .button("Load Image...")
+                    .on_hover_text("Open an image to edit pixels and trace it into cut paths")
+                    .clicked()
+                {
+                    request.image = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        has_doc,
+                        egui::Button::new("Save Project").shortcut_text("Ctrl+S"),
+                    )
+                    .clicked()
+                {
+                    request.save = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        has_doc,
+                        egui::Button::new("Save As...").shortcut_text("Ctrl+Shift+S"),
+                    )
+                    .clicked()
+                {
+                    request.save_as = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Add Artwork..."))
+                    .clicked()
+                {
+                    request.add_artwork = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        has_doc && self.doc_path.is_some(),
+                        egui::Button::new("Reload from Disk"),
+                    )
+                    .clicked()
+                {
+                    request.reload = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Trim to Artwork"))
+                    .clicked()
+                {
+                    request.trim = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Export Artwork SVG..."))
+                    .on_hover_text(
+                        "Save the artwork itself as editable vector paths, one copy at its true size",
+                    )
+                    .clicked()
+                {
+                    request.export_artwork_svg = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Export Cut Job SVG..."))
+                    .on_hover_text("Save the laid-out cut outlines, copies included")
+                    .clicked()
+                {
+                    request.export_svg = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Export Cutter File..."))
+                    .on_hover_text("Save HPGL, GPGL, or DMPL for the cutter")
+                    .clicked()
+                {
+                    request.export = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Settings...").clicked() {
+                    request.settings = true;
+                    ui.close();
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                let undo = self.doc.as_ref().is_some_and(|doc| doc.history.can_undo());
+                let redo = self.doc.as_ref().is_some_and(|doc| doc.history.can_redo());
+                if ui
+                    .add_enabled(undo, egui::Button::new("Undo").shortcut_text("Ctrl+Z"))
+                    .clicked()
+                {
+                    request.undo = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        redo,
+                        egui::Button::new("Redo").shortcut_text("Ctrl+Shift+Z"),
+                    )
+                    .clicked()
+                {
+                    request.redo = true;
+                    ui.close();
+                }
+            });
+            ui.menu_button("Image", |ui| {
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Image Editor..."))
+                    .on_hover_text("Open the Image page for the active raster layer")
+                    .clicked()
+                {
+                    request.tab = Some(InspectorTab::Image);
+                    ui.close();
+                }
+                ui.menu_button("Adjustments", |ui| {
+                    for adjustment in ImageAdjustment::ALL {
+                        if ui
+                            .add_enabled(has_doc, egui::Button::new(adjustment.label()))
+                            .clicked()
+                        {
+                            request.image_adjustment = Some(adjustment);
+                            request.tab = Some(InspectorTab::Image);
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Rotate Canvas 90° Left"))
+                    .clicked()
+                {
+                    request.canvas_rotate = Some(-1);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Rotate Canvas 90° Right"))
+                    .clicked()
+                {
+                    request.canvas_rotate = Some(1);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Rotate Canvas 180°"))
+                    .clicked()
+                {
+                    request.canvas_rotate = Some(2);
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Flip Canvas Horizontal"))
+                    .clicked()
+                {
+                    request.canvas_flip = Some(true);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Flip Canvas Vertical"))
+                    .clicked()
+                {
+                    request.canvas_flip = Some(false);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(can_crop, egui::Button::new("Crop Canvas to Image"))
+                    .on_hover_text("Crop the sheet to the active image layer's pixels")
+                    .clicked()
+                {
+                    request.crop_to_image = true;
+                    ui.close();
+                }
+            });
+            ui.menu_button("Layer", |ui| {
+                if ui
+                    .add_enabled(can_object, egui::Button::new("Duplicate"))
+                    .on_hover_text("Copy the selected object above it")
+                    .clicked()
+                {
+                    request.duplicate = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(can_object, egui::Button::new("Bring Forward"))
+                    .clicked()
+                {
+                    request.forward = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(can_object, egui::Button::new("Send Backward"))
+                    .clicked()
+                {
+                    request.backward = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(can_delete, egui::Button::new("Delete Object"))
+                    .clicked()
+                {
+                    request.delete = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Type Tool..."))
+                    .on_hover_text("Open the Type inspector and put the caret in the words field")
+                    .clicked()
+                {
+                    request.focus_type = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Type Inspector"))
+                    .clicked()
+                {
+                    request.tab = Some(InspectorTab::Type);
+                    ui.close();
+                }
+            });
+            ui.menu_button("Select", |ui| {
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Select All Pixels"))
+                    .on_hover_text(
+                        "Select the whole image for adjustments, filters, brush, and fill",
+                    )
+                    .clicked()
+                {
+                    request.select_all = true;
+                    request.tab = Some(InspectorTab::Image);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_selection, egui::Button::new("Deselect"))
+                    .clicked()
+                {
+                    request.deselect = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_selection, egui::Button::new("Crop Canvas to Selection"))
+                    .on_hover_text("Crop the sheet to the selected pixels; Ctrl+Z restores it")
+                    .clicked()
+                {
+                    request.crop_to_selection = true;
+                    ui.close();
+                }
+            });
+            ui.menu_button("Filter", |ui| {
+                for filter in ImageFilter::ALL {
+                    if ui
+                        .add_enabled(has_doc, egui::Button::new(filter.label()))
+                        .clicked()
+                    {
+                        request.image_filter = Some(filter);
+                        request.tab = Some(InspectorTab::Image);
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("View", |ui| {
+                for view in [AppView::Image, AppView::Cut] {
+                    if ui
+                        .selectable_label(self.view == view, view.label())
+                        .clicked()
+                    {
+                        request.view = Some(view);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui
+                    .button("Reset Panel Widths")
+                    .on_hover_text("Lay the tool rail and inspector out again for this window")
+                    .clicked()
+                {
+                    request.reset_panels = true;
+                    ui.close();
+                }
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button("About CutBear").clicked() {
+                    request.about = true;
+                    ui.close();
+                }
+            });
+        });
+        request
+    }
+
+    /// The context row under the menus. It names the inspector page in focus,
+    /// explains it in one line, and keeps Add Artwork, text, fit, and the cut
+    /// preview within one click of any object.
+    fn show_options_bar(&mut self, ui: &mut egui::Ui) -> ShellRequest {
+        let mut request = ShellRequest::default();
+        let has_doc = self.doc.is_some();
+        let in_cut = self.view == AppView::Cut;
+        let image_editor = self.image_editor_open();
+        let active_image_is_hidden = image_editor
+            && self
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.active_layer().is_some_and(|layer| !layer.visible));
+        let (scope, scope_hint) = if in_cut {
+            (
+                "Cut",
+                "The whole vinyl sheet, its colour jobs, and the cutter.",
+            )
+        } else if image_editor {
+            (
+                "Artwork",
+                "Paint the visible stack; the cut traces the active layer's raw pixels unless you pick another source in Cut.",
+            )
+        } else {
+            let tab = self.design.current_tab();
+            (tab.label(), tab.hint())
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(scope)
+                    .size(15.0)
+                    .strong()
+                    .color(look::text(ui)),
+            );
+            ui.label(RichText::new(scope_hint).small().color(look::muted(ui)));
+            if active_image_is_hidden {
+                ui.label(
+                    RichText::new("Active layer hidden — show it in Layers to see edits")
+                        .small()
+                        .color(look::accent(ui)),
+                );
+            }
+            ui.separator();
+            if image_editor {
+                self.design.show_paint_options(ui);
+                ui.separator();
+            } else {
+                if ui
+                    .button("+ Artwork...")
+                    .on_hover_text("Place an SVG, PDF, EPS, DXF, image, or layered document")
+                    .clicked()
+                {
+                    request.add_artwork = true;
+                }
+                if ui
+                    .button("T Text")
+                    .on_hover_text("Add or edit live text, then outline it for the cutter")
+                    .clicked()
+                {
+                    request.focus_type = true;
+                }
+                if ui
+                    .add_enabled(has_doc, egui::Button::new("Fit sheet"))
+                    .on_hover_text("Scale the artwork down so the whole job fits the loaded vinyl")
+                    .clicked()
+                {
+                    request.fit_sheet = true;
+                }
+                if !in_cut
+                    && ui
+                        .add_enabled(has_doc, egui::Button::new("Export SVG..."))
+                        .on_hover_text("Save the artwork as editable vector paths at its true size")
+                        .clicked()
+                {
+                    request.export_artwork_svg = true;
+                }
+            }
+            if in_cut {
+                if ui
+                    .button("← Image")
+                    .on_hover_text("Return to the artwork, its tools, and its inspector")
+                    .clicked()
+                {
+                    request.view = Some(AppView::Image);
+                }
+            } else if send_to_cut_button(ui, !self.design.image_preview_active()) {
+                request.view = Some(AppView::Cut);
+            }
+        });
+        if let Some(status) = &self.status {
+            let color = if status_is_error(status) {
+                ERROR
+            } else {
+                look::muted(ui)
+            };
+            ui.add(egui::Label::new(RichText::new(status).small().color(color)).truncate())
+                .on_hover_text(status);
+        }
+        request
+    }
+
+    /// The context row before a project exists. It keeps the same shape as the
+    /// editor's options bar so the start surface reads as part of the shell,
+    /// and offers the three ways to begin without opening a menu.
+    fn show_start_options(&mut self, ui: &mut egui::Ui, request: &mut WelcomeRequest) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Start")
+                    .size(15.0)
+                    .strong()
+                    .color(look::text(ui)),
+            );
+            ui.label(
+                RichText::new("Open artwork, start a blank sheet, or drop a file anywhere.")
                     .small()
                     .color(look::muted(ui)),
             );
             ui.separator();
-            if self.doc.is_some() {
-                if ui
-                    .selectable_label(self.view == AppView::Design, "Design")
-                    .on_hover_text("Edit the artwork")
-                    .clicked()
-                {
-                    self.view = AppView::Design;
-                }
-                if ui
-                    .selectable_label(
-                        self.view == AppView::Layout,
-                        RichText::new("Layout & cut").strong(),
-                    )
-                    .on_hover_text("The vinyl sheet with the job on it, at true scale")
-                    .clicked()
-                {
-                    self.view = AppView::Layout;
-                }
-                ui.separator();
-            }
-            if ui.button("New Project...").clicked() {
-                new_requested = true;
+            if ui
+                .button("New Project...")
+                .on_hover_text("Choose the media and physical sheet size")
+                .clicked()
+            {
+                request.new = true;
             }
             if ui
                 .button("Open Project...")
-                .on_hover_text(format!("Open a project ({})", ProjectShortcut::Open.label()))
+                .on_hover_text("Open an ImageBear project, SVG, PDF, DXF, EPS, or image")
                 .clicked()
             {
-                open_requested = true;
-            }
-            if self.doc.is_some() {
-                if ui
-                    .button("Save Project")
-                    .on_hover_text(format!(
-                        "Write the open project ({})",
-                        ProjectShortcut::Save.label()
-                    ))
-                    .clicked()
-                {
-                    save_requested = true;
-                }
-                if ui
-                    .button("Save As...")
-                    .on_hover_text(format!(
-                        "Write the open project to a new file ({})",
-                        ProjectShortcut::SaveAs.label()
-                    ))
-                    .clicked()
-                {
-                    save_as_requested = true;
-                }
-            }
-            if let Some(directory) = self.spool.directory() {
-                ui.label(RichText::new("Spool").small().color(look::muted(ui)))
-                    .on_hover_text(format!(
-                        "Watching {}\nSave an RPSD, SVG, PDF, AI, DXF, EPS, PS, or PSD there from another app.",
-                        directory.display()
-                    ));
-            }
-            if let Some(uri) = self.print.uri() {
-                ui.label(RichText::new("Print").small().color(look::muted(ui)))
-                    .on_hover_text(format!(
-                        "Add {uri} as an IPP printer. A print job is stored in the spool and opened when the project is clean."
-                    ));
-            }
-            if self.doc.is_some() && ui.button("Add Artwork...").clicked() {
-                add_artwork_requested = true;
-            }
-            if self.doc_path.is_some() && ui.button("Reload").clicked() {
-                reload_requested = true;
+                request.open = true;
             }
             if ui
-                .add_enabled(self.doc.is_some(), egui::Button::new("Trim to Artwork"))
-                .on_hover_text(
-                    "Crop the canvas around the layers the panel cuts or scores, so the sheet \
-                     matches the job",
-                )
+                .button("Load Image...")
+                .on_hover_text("Open an image to edit pixels and trace it into cut paths")
                 .clicked()
             {
-                trim_requested = true;
-            }
-            if self.cut.selected_job().is_some() && ui.button("Export HPGL...").clicked() {
-                export_requested = true;
-            }
-            if let Some(doc) = &self.doc {
-                ui.separator();
-                let dirty = self.autosave.is_dirty(doc);
-                ui.label(
-                    RichText::new(format!(
-                        "{}{}  {} x {} px",
-                        doc.name,
-                        if dirty { " *" } else { "" },
-                        doc.width,
-                        doc.height
-                    ))
-                    .color(look::text(ui)),
-                );
-            }
-            if ui
-                .button("Settings")
-                .on_hover_text("Palette, interface scale, and the side-panel widths")
-                .clicked()
-            {
-                settings_requested = true;
+                request.image = true;
             }
         });
-        // The status gets a line of its own and wraps, so warnings are readable
-        // rather than cut off part way through.
-        if let Some(status) = &self.status {
-            ui.add(egui::Label::new(RichText::new(status).small().color(look::muted(ui))).wrap());
-        }
-        HeaderRequest {
-            open: open_requested,
-            new: new_requested,
-            save: save_requested,
-            save_as: save_as_requested,
-            add_artwork: add_artwork_requested,
-            reload: reload_requested,
-            trim: trim_requested,
-            export: export_requested,
-            settings: settings_requested,
-        }
+    }
+
+    /// The document tab row. It carries the project identity and the two
+    /// screens, Image and Cut, like ImageBear's document tabs and Essentials
+    /// switch. Switching a tab changes both the canvas and the tools beside it.
+    fn show_document_tabs(&mut self, ui: &mut egui::Ui) -> ShellRequest {
+        let mut request = ShellRequest::default();
+        let has_doc = self.doc.is_some();
+        let document = self.doc.as_ref().map(|doc| {
+            let width_mm = doc.width as f32 * 25.4 / doc.dpi.max(1.0);
+            let height_mm = doc.height as f32 * 25.4 / doc.dpi.max(1.0);
+            (
+                doc.name.clone(),
+                self.cut.units.format_pair(width_mm, height_mm),
+                self.autosave.is_dirty(doc),
+            )
+        });
+        ui.horizontal(|ui| {
+            if let Some((name, size, dirty)) = document {
+                // Leave the two workspace switches their width on the right and
+                // clip a long project name rather than pushing them off-screen.
+                let name_budget = (ui.available_width() - 210.0).max(120.0);
+                let full = format!("{}{}  ·  {size}", name, if dirty { " *" } else { "" });
+                egui::Frame::NONE
+                    .fill(look::well_bg(ui))
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .corner_radius(4)
+                    .show(ui, |ui| {
+                        ui.set_max_width(name_budget - 20.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(&full).size(14.0).color(look::text(ui)))
+                                .truncate(),
+                        )
+                        .on_hover_text(&full);
+                    });
+            } else {
+                egui::Frame::NONE
+                    .fill(look::well_bg(ui))
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .corner_radius(4)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Start")
+                                .size(14.0)
+                                .strong()
+                                .color(look::text(ui)),
+                        );
+                    });
+                ui.label(
+                    RichText::new("No project open")
+                        .size(14.0)
+                        .color(look::muted(ui)),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if has_doc {
+                    // Right to left, so Image sits left of Cut on screen.
+                    for view in [AppView::Cut, AppView::Image] {
+                        if screen_tab(ui, view, self.view) {
+                            request.view = Some(view);
+                        }
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(format!("CutBear {}", env!("CARGO_PKG_VERSION")))
+                            .small()
+                            .color(look::muted(ui)),
+                    );
+                }
+            });
+        });
+        request
+    }
+
+    /// ImageBear's tool column: a real icon for every drawing tool, separated
+    /// into vector and raster groups, with the live colour well at the bottom.
+    /// Inspector pages live in the right dock instead of sharing these slots.
+    fn show_tool_rail(&mut self, ui: &mut egui::Ui) {
+        let image_page =
+            self.view == AppView::Image && self.design.current_tab() == InspectorTab::Image;
+        ui.add_space(6.0);
+        ui.vertical_centered(|ui| {
+            for tool in CanvasTool::ALL {
+                let icon = match tool {
+                    CanvasTool::Select => RailIcon::Select,
+                    CanvasTool::Pen => RailIcon::Pen,
+                    CanvasTool::Rectangle => RailIcon::Rectangle,
+                    CanvasTool::Ellipse => RailIcon::Ellipse,
+                    CanvasTool::Type => RailIcon::Type,
+                };
+                let selected = !image_page && self.canvas_tools.tool == tool;
+                if tool_button(
+                    ui,
+                    icon,
+                    selected,
+                    format!("{} ({}) — {}", tool.label(), tool.shortcut(), tool.hint()),
+                )
+                .clicked()
+                {
+                    self.choose_canvas_tool(tool);
+                }
+                ui.add_space(2.0);
+            }
+            ui.add_space(3.0);
+            ui.separator();
+            ui.add_space(3.0);
+            for (tool, icon) in [
+                (ImageTool::Select, RailIcon::Marquee),
+                (ImageTool::Brush, RailIcon::Brush),
+                (ImageTool::Eraser, RailIcon::Eraser),
+                (ImageTool::Eyedropper, RailIcon::Eyedropper),
+                (ImageTool::Fill, RailIcon::Fill),
+            ] {
+                let selected = image_page && self.design.image_tool() == tool;
+                if tool_button(
+                    ui,
+                    icon,
+                    selected,
+                    format!("{} ({}) — {}", tool.label(), tool.shortcut(), tool.hint()),
+                )
+                .clicked()
+                {
+                    self.choose_image_tool(tool);
+                }
+                ui.add_space(2.0);
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(5.0);
+            let color = self.design.paint_context().color;
+            self.design
+                .show_paint_color_button(ui)
+                .on_hover_text(format!(
+                    "Paint colour #{:02X}{:02X}{:02X} — click to change it",
+                    color.r, color.g, color.b
+                ));
+        });
+    }
+
+    /// The bottom strip keeps the selected object, physical size, job count,
+    /// and save state visible while the canvas changes.
+    fn show_status_bar(&mut self, ui: &mut egui::Ui) {
+        let units = self.cut.units;
+        let active_raster_bounds = match (&self.doc, &mut self.design) {
+            (Some(doc), design) => design.active_image_bounds(doc),
+            _ => None,
+        };
+        let project = self.doc.as_ref().map(|doc| {
+            let width_mm = doc.width as f32 * 25.4 / doc.dpi.max(1.0);
+            let height_mm = doc.height as f32 * 25.4 / doc.dpi.max(1.0);
+            let active = doc
+                .layer(doc.active_layer_id)
+                .map(|layer| layer.name.clone())
+                .unwrap_or_else(|| "No object".to_string());
+            let object_size = object_bounds(doc, doc.active_layer_id)
+                .and_then(|bounds| {
+                    let mm = 25.4 / doc.dpi.max(1.0);
+                    let width = (bounds[2] - bounds[0]) * mm;
+                    let height = (bounds[3] - bounds[1]) * mm;
+                    (width > 0.0 && height > 0.0).then_some((width, height))
+                })
+                .or_else(|| {
+                    let bounds = active_raster_bounds?;
+                    let mm = 25.4 / doc.dpi.max(1.0);
+                    let width = bounds.w as f32 * mm;
+                    let height = bounds.h as f32 * mm;
+                    (width > 0.0 && height > 0.0).then_some((width, height))
+                });
+            let dirty = self.autosave.is_dirty(doc);
+            (active, width_mm, height_mm, object_size, dirty)
+        });
+        let paths = self.cut.preview.as_ref().map_or_else(
+            || {
+                self.cut.tiling.as_ref().map(|tiling| {
+                    (
+                        tiling.layer_count,
+                        tiling.sheets.iter().map(|sheet| sheet.path_count).sum(),
+                    )
+                })
+            },
+            |plan| Some((plan.layer_count, plan.path_count)),
+        );
+        let cut_size = self
+            .cut
+            .tiling
+            .as_ref()
+            .map(|tiling| (tiling.artwork_width_mm, tiling.artwork_height_mm))
+            .or_else(|| {
+                self.cut
+                    .preview
+                    .as_ref()
+                    .map(|plan| (plan.width_mm, plan.height_mm))
+            });
+        let sheets = self.cut.tiling.as_ref().map(|tiling| tiling.sheets.len());
+        let view = self.view;
+        ui.horizontal(|ui| {
+            if let Some((active, width_mm, height_mm, object_size, dirty)) = project {
+                let subject = match view {
+                    AppView::Image => active.as_str(),
+                    AppView::Cut => "Cut job",
+                };
+                ui.add_sized(
+                    [180.0, 18.0],
+                    egui::Label::new(
+                        RichText::new(subject)
+                            .small()
+                            .strong()
+                            .color(look::text(ui)),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(subject);
+                ui.separator();
+                let (scope, width, height) = match view {
+                    AppView::Cut => cut_size
+                        .map(|(width, height)| ("Artwork", width, height))
+                        .unwrap_or((
+                            "Sheet",
+                            self.cut.layout.media_width_mm,
+                            self.cut.layout.media_height_mm,
+                        )),
+                    AppView::Image => match object_size {
+                        Some((width, height)) => ("Object", width, height),
+                        None => ("Canvas", width_mm, height_mm),
+                    },
+                };
+                ui.label(
+                    RichText::new(format!("{scope} {}", units.format_pair(width, height)))
+                        .small()
+                        .color(look::muted(ui)),
+                );
+                ui.separator();
+                if let Some((layers, paths)) = paths {
+                    ui.label(
+                        RichText::new(format!("{layers} layer(s), {paths} path(s)"))
+                            .small()
+                            .color(look::muted(ui)),
+                    );
+                }
+                if let Some(sheets) = sheets.filter(|sheets| *sheets > 1) {
+                    ui.label(
+                        RichText::new(format!(
+                            "Sheet {} of {sheets}",
+                            self.cut.sheet_index.min(sheets - 1) + 1
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(225, 160, 80)),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let state = if dirty { "Unsaved changes" } else { "Saved" };
+                    ui.label(RichText::new(state).small().color(look::muted(ui)));
+                    ui.separator();
+                    ui.label(RichText::new(view.label()).small().color(look::muted(ui)));
+                });
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Start — New Project, Open Project, or drop artwork on the window",
+                    )
+                    .small()
+                    .color(look::muted(ui)),
+                );
+            }
+        });
     }
 
     /// A 1500 x 950 window hangs off a 1024 x 600 laptop panel, so the first
@@ -1803,139 +3617,545 @@ impl CutBearApp {
         self.settings_open = open;
     }
 
+    /// Version and build identity, kept out of the working canvas until asked
+    /// for from Help > About CutBear.
+    fn show_about(&mut self, ctx: &egui::Context) {
+        let mut open = self.about_open;
+        if open {
+            egui::Window::new("About CutBear")
+                .open(&mut open)
+                .resizable(false)
+                .default_width(420.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("Local vinyl cutting for signs, decals, and apparel")
+                            .strong()
+                            .color(look::text(ui)),
+                    );
+                    ui.add_space(4.0);
+                    cutbear_ui::show_about_facts(ui, false);
+                });
+        }
+        self.about_open = open;
+    }
+
     fn show_welcome(&mut self, ui: &mut egui::Ui) -> WelcomeRequest {
         let mut request = WelcomeRequest::default();
-        // Scrolls only when the window is shorter than the welcome content,
-        // which now carries the About details as well.
+        // Scrolls only when the window is shorter than the start page. The
+        // content is capped and centred, so a wide monitor does not turn the
+        // start surface into a line of text across the whole window.
         egui::ScrollArea::vertical()
             .id_salt("cutbear_welcome_scroll")
             .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .show(ui, |ui| {
-        ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() * 0.18).clamp(20.0, 140.0));
-            ui.label(RichText::new("CutBear").size(46.0).strong().color(look::accent(ui)));
-            ui.label(
-                RichText::new("Standalone vinyl cutting for ImageBear projects")
-                    .size(17.0)
-                    .color(look::text(ui)),
-            );
-            ui.add_space(18.0);
-            if ui
-                .add_sized(
-                    [270.0, 42.0],
-                    egui::Button::new(RichText::new("New Project...").size(16.0)),
-                )
-                .clicked()
-            {
-                request.new = true;
-            }
-            ui.add_space(8.0);
-            if ui
-                .add_sized(
-                    [270.0, 36.0],
-                    egui::Button::new(RichText::new("Open Project...").size(16.0)),
-                )
-                .clicked()
-            {
-                request.open = true;
-            }
-            ui.add_space(8.0);
-            if ui
-                .add_sized(
-                    [270.0, 36.0],
-                    egui::Button::new(RichText::new("Load Image...").size(16.0)),
-                )
-                .on_hover_text(
-                    "Open an image, or a vector file such as SVG or EPS, as a new project; images can be traced straight away",
-                )
-                .clicked()
-            {
-                request.image = true;
-            }
-            let recent: Vec<PathBuf> = self.recent.existing().cloned().collect();
-            if !recent.is_empty() {
-                ui.add_space(16.0);
-                ui.label(RichText::new("Recent files").size(18.0).strong());
-                ui.add_space(4.0);
-                for path in recent {
-                    let name = path
-                        .file_name()
-                        .and_then(|value| value.to_str())
-                        .unwrap_or("Untitled");
-                    if ui
-                        .add_sized(
-                            [270.0, 32.0],
-                            egui::Button::new(RichText::new(name).size(15.0)),
-                        )
-                        .on_hover_text(path.display().to_string())
-                        .clicked()
-                    {
-                        request.recent = Some(path);
-                    }
-                    ui.add_space(4.0);
-                }
-            }
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new(
-                    "Drop an ImageBear .rpsd, PSD, SVG, PDF, AI, DXF, EPS, or image into this window.",
-                )
-                    .color(look::muted(ui)),
-            );
-            if let Some(directory) = self.spool.directory() {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!("Watched spool: {}", directory.display()))
-                        .size(15.0)
-                        .color(look::muted(ui)),
-                )
-                .on_hover_text(
-                    "Save an RPSD, SVG, PDF, AI, DXF, EPS, PS, or PSD here from another app; CutBear opens it when the current project is clean.",
-                );
-            }
-            if let Some(uri) = self.print.uri() {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!("Print endpoint: {uri}"))
-                        .size(15.0)
-                        .color(look::muted(ui)),
-                )
-                .on_hover_text(
-                    "Add this URI as an IPP printer in a design app; a print job is stored in the spool and opened when the current project is clean.",
-                );
-            }
-            ui.add_space(20.0);
-            ui.label(
-                RichText::new(
-                    "From ImageBear, use File > Open in CutBear to hand off the current project in one click.",
-                )
-                .size(15.0)
-                .color(look::muted(ui)),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "RPSD handoffs keep editable vector, text, and raster layers for tracing.",
-                )
-                .size(15.0)
-                .color(look::muted(ui)),
-            );
-
-            // Version and build identity before any project is open.
-            ui.add_space(26.0);
-            ui.label(RichText::new("About").size(18.0).strong());
-            ui.add_space(2.0);
-            cutbear_ui::show_about_facts(ui, false);
-            ui.add_space(18.0);
-        });
+                let content_width = (ui.available_width() - 40.0).clamp(0.0, 1060.0);
+                let outer = ((ui.available_width() - content_width) * 0.5).max(20.0);
+                ui.add_space(24.0);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(outer);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_width.min(ui.available_width()));
+                        self.show_start_home(ui, &mut request);
+                    });
+                });
+                ui.add_space(24.0);
             });
         request
+    }
+
+    /// The start surface is an editor home, not a splash page: the same
+    /// headline-and-workspace rhythm, recent files as selectable rows, and the
+    /// handoff details kept in a side column.
+    fn show_start_home(&mut self, ui: &mut egui::Ui, request: &mut WelcomeRequest) {
+        ui.label(
+            RichText::new("Start a sign")
+                .size(28.0)
+                .strong()
+                .color(look::text(ui)),
+        );
+        ui.label(
+            RichText::new(
+                "Edit pixels and live type, then lay the artwork out on the vinyl sheet. Artwork, text, and the cutter stay on this machine.",
+            )
+            .size(14.0)
+            .color(look::muted(ui)),
+        );
+        ui.add_space(16.0);
+
+        ui.horizontal_wrapped(|ui| {
+            let gap = 8.0;
+            ui.spacing_mut().item_spacing.x = gap;
+            let width = ((ui.available_width() - 2.0 * gap) / 3.0).clamp(170.0, 240.0);
+            if welcome_action(ui, "New project", "Choose a sheet and start blank", width) {
+                request.new = true;
+            }
+            if welcome_action(
+                ui,
+                "Open project",
+                "SVG, PDF, DXF, EPS, PSD, or RPSD",
+                width,
+            ) {
+                request.open = true;
+            }
+            if welcome_action(
+                ui,
+                "Load image",
+                "Edit pixels, then trace for cutting",
+                width,
+            ) {
+                request.image = true;
+            }
+        });
+
+        ui.add_space(24.0);
+        if ui.available_width() < 1000.0 {
+            self.show_start_recent(ui, request);
+            ui.add_space(18.0);
+            self.show_start_side(ui);
+        } else {
+            let side_width = 280.0;
+            let left_width = (ui.available_width() - side_width - 28.0).max(360.0);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(left_width);
+                    self.show_start_recent(ui, request);
+                });
+                ui.add_space(28.0);
+                ui.vertical(|ui| {
+                    ui.set_width(side_width);
+                    self.show_start_side(ui);
+                });
+            });
+        }
+        ui.add_space(22.0);
+        ui.separator();
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("About CutBear")
+                .size(16.0)
+                .strong()
+                .color(look::text(ui)),
+        );
+        ui.label(
+            RichText::new(
+                "Completely local vinyl cutting: artwork in, HPGL out, no account and no cloud calls.",
+            )
+            .small()
+            .color(look::muted(ui)),
+        );
+        ui.add_space(6.0);
+        egui::Grid::new("cutbear_start_about")
+            .num_columns(2)
+            .spacing([16.0, 2.0])
+            .show(ui, |ui| {
+                for (label, value) in cutbear_ui::about_facts(false) {
+                    ui.label(RichText::new(label).small().color(look::muted(ui)));
+                    ui.label(RichText::new(value).small().color(look::text(ui)));
+                    ui.end_row();
+                }
+            });
+        ui.add_space(6.0);
+        ui.hyperlink_to(
+            RichText::new("github.com/morganlowe/CutBear"),
+            "https://github.com/morganlowe/CutBear",
+        );
+    }
+
+    fn show_start_recent(&mut self, ui: &mut egui::Ui, request: &mut WelcomeRequest) {
+        ui.label(
+            RichText::new("Recent work")
+                .size(18.0)
+                .strong()
+                .color(look::text(ui)),
+        );
+        ui.add_space(4.0);
+        let recent: Vec<PathBuf> = self.recent.existing().cloned().collect();
+        if recent.is_empty() {
+            egui::Frame::NONE
+                .fill(look::bar_bg(ui))
+                .stroke(Stroke::new(1.0, look::border(ui)))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width().max(120.0));
+                    ui.label(
+                        RichText::new("Nothing open recently")
+                            .strong()
+                            .color(look::text(ui)),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Open a project above, or drop a file anywhere in the window.",
+                        )
+                        .small()
+                        .color(look::muted(ui)),
+                    );
+                });
+            return;
+        }
+        for path in recent {
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("Untitled");
+            let folder = path
+                .parent()
+                .map(|parent| parent.display().to_string())
+                .unwrap_or_default();
+            let frame = egui::Frame::NONE
+                .fill(look::bar_bg(ui))
+                .stroke(Stroke::new(1.0, look::border(ui)))
+                .corner_radius(5)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width().max(120.0));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(name)
+                                .size(14.0)
+                                .strong()
+                                .color(look::text(ui)),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(RichText::new(&folder).small().color(look::muted(ui)))
+                            .truncate(),
+                    )
+                    .on_hover_text(path.display().to_string());
+                });
+            let response = frame
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.hovered() || response.has_focus() {
+                ui.painter().rect_stroke(
+                    response.rect,
+                    CornerRadius::same(5),
+                    Stroke::new(1.0, look::accent(ui)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if activate_response(ui, &response) {
+                request.recent = Some(path);
+            }
+            ui.add_space(5.0);
+        }
+    }
+
+    fn show_start_side(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::NONE
+            .fill(look::bar_bg(ui))
+            .stroke(Stroke::new(1.0, look::border(ui)))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().max(120.0));
+                ui.label(
+                    RichText::new("Handoff & output")
+                        .size(16.0)
+                        .strong()
+                        .color(look::text(ui)),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Drop an ImageBear .rpsd, PSD, SVG, PDF, AI, DXF, EPS, or image anywhere in this window.",
+                    )
+                    .small()
+                    .color(look::muted(ui)),
+                );
+                if let Some(directory) = self.spool.directory() {
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Watched spool: {}", directory.display()))
+                                .small()
+                                .color(look::muted(ui)),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(
+                        "Save an RPSD, SVG, PDF, AI, DXF, EPS, PS, or PSD here from another app; CutBear opens it when the current project is clean.",
+                    );
+                }
+                if let Some(uri) = self.print.uri() {
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Print endpoint: {uri}"))
+                                .small()
+                                .color(look::muted(ui)),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(
+                        "Add this URI as an IPP printer in a design app; a print job is stored in the spool and opened when the current project is clean.",
+                    );
+                }
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(
+                        "From ImageBear, use File > Open in CutBear to hand off the current project. RPSD handoffs keep editable vector, text, and raster layers; the Image page lights, filters, and transforms image pixels before tracing.",
+                    )
+                    .small()
+                    .color(look::muted(ui)),
+                );
+            });
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RailIcon {
+    Select,
+    Marquee,
+    Brush,
+    Eraser,
+    Eyedropper,
+    Fill,
+    Pen,
+    Rectangle,
+    Ellipse,
+    Type,
+}
+
+/// A compact rail button whose face is painted line art rather than a letter.
+fn tool_button(ui: &mut egui::Ui, icon: RailIcon, selected: bool, hint: String) -> egui::Response {
+    let response = ui.add_sized([36.0, 32.0], egui::Button::new("").selected(selected));
+    let color = if selected {
+        look::text(ui)
+    } else if response.hovered() {
+        look::accent(ui)
+    } else {
+        look::muted(ui)
+    };
+    paint_rail_icon(ui.painter(), response.rect.shrink(8.0), icon, color);
+    response.on_hover_text(hint)
+}
+
+fn paint_rail_icon(painter: &egui::Painter, rect: egui::Rect, icon: RailIcon, color: Color32) {
+    let at = |x: f32, y: f32| rect.min + vec2(rect.width() * x, rect.height() * y);
+    let stroke = Stroke::new(1.6, color);
+    let faint = color.gamma_multiply(0.22);
+    match icon {
+        RailIcon::Select => {
+            let points = vec![
+                at(0.24, 0.1),
+                at(0.24, 0.82),
+                at(0.43, 0.65),
+                at(0.57, 0.92),
+                at(0.7, 0.85),
+                at(0.56, 0.59),
+                at(0.8, 0.56),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                points.clone(),
+                faint,
+                Stroke::NONE,
+            ));
+            painter.add(egui::Shape::closed_line(points, stroke));
+        }
+        RailIcon::Marquee => {
+            for (a, b) in [
+                ((0.2, 0.2), (0.4, 0.2)),
+                ((0.6, 0.2), (0.8, 0.2)),
+                ((0.8, 0.2), (0.8, 0.4)),
+                ((0.8, 0.6), (0.8, 0.8)),
+                ((0.8, 0.8), (0.6, 0.8)),
+                ((0.4, 0.8), (0.2, 0.8)),
+                ((0.2, 0.8), (0.2, 0.6)),
+                ((0.2, 0.4), (0.2, 0.2)),
+            ] {
+                painter.line_segment([at(a.0, a.1), at(b.0, b.1)], stroke);
+            }
+        }
+        RailIcon::Brush => {
+            painter.line_segment([at(0.72, 0.12), at(0.43, 0.52)], Stroke::new(2.4, color));
+            painter.add(egui::Shape::convex_polygon(
+                vec![at(0.43, 0.5), at(0.6, 0.68), at(0.18, 0.88)],
+                faint,
+                stroke,
+            ));
+        }
+        RailIcon::Eraser => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    at(0.22, 0.62),
+                    at(0.56, 0.22),
+                    at(0.8, 0.42),
+                    at(0.46, 0.82),
+                ],
+                faint,
+                stroke,
+            ));
+            painter.line_segment([at(0.35, 0.49), at(0.68, 0.69)], stroke);
+        }
+        RailIcon::Eyedropper => {
+            painter.line_segment([at(0.2, 0.84), at(0.62, 0.34)], Stroke::new(2.0, color));
+            painter.circle_stroke(at(0.73, 0.2), rect.width() * 0.13, stroke);
+            painter.line_segment([at(0.16, 0.88), at(0.28, 0.76)], Stroke::new(2.6, color));
+        }
+        RailIcon::Fill => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![at(0.22, 0.45), at(0.52, 0.16), at(0.8, 0.44), at(0.5, 0.72)],
+                faint,
+                stroke,
+            ));
+            painter.line_segment([at(0.52, 0.16), at(0.63, 0.1)], stroke);
+            painter.circle_filled(at(0.78, 0.82), rect.width() * 0.09, color);
+        }
+        RailIcon::Pen => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![at(0.5, 0.08), at(0.78, 0.72), at(0.5, 0.92), at(0.22, 0.72)],
+                faint,
+                stroke,
+            ));
+            painter.line_segment([at(0.5, 0.42), at(0.5, 0.74)], stroke);
+            painter.circle_filled(at(0.5, 0.82), rect.width() * 0.045, color);
+        }
+        RailIcon::Rectangle => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(at(0.18, 0.26), at(0.82, 0.74)),
+                CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        RailIcon::Ellipse => {
+            painter.circle_stroke(at(0.5, 0.5), rect.width() * 0.31, stroke);
+        }
+        RailIcon::Type => {
+            painter.line_segment([at(0.22, 0.18), at(0.78, 0.18)], stroke);
+            painter.line_segment([at(0.5, 0.18), at(0.5, 0.82)], stroke);
+            painter.line_segment([at(0.34, 0.82), at(0.66, 0.82)], stroke);
+        }
+    }
+}
+
+impl CutBearApp {
+    /// Draws the canvas for the current screen. This is the routing that
+    /// decides whether a drag paints the active raster or moves an object, so
+    /// the shell and its tests take the same path.
+    fn show_canvas_panel(&mut self, ui: &mut egui::Ui) -> WelcomeRequest {
+        let mut welcome = WelcomeRequest::default();
+        // Choosing the Image page in the right dock is a request for pixels, so
+        // it turns the canvas back to the pixel editor.
+        if self.view == AppView::Image
+            && self.design.current_tab() == InspectorTab::Image
+            && self.doc.as_ref().is_some_and(|doc| {
+                doc.active_layer()
+                    .is_some_and(|layer| matches!(layer.kind, LayerKind::Raster(_)))
+            })
+        {
+            self.artwork_family = ArtworkFamily::Raster;
+        }
+        let image_editor = self.image_editor_open();
+        let document_epoch = self.doc_sequence;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(look::canvas_bg(ui)))
+            .show(ui, |ui| {
+                let view = self.view;
+                if let Some(doc) = self.doc.as_mut() {
+                    let picked = match view {
+                        AppView::Image if image_editor => {
+                            let bounds = self.design.active_image_bounds(doc);
+                            let preview = LiveImagePreview {
+                                document: self.design.image_preview_document(),
+                                bounds: self.design.image_preview_bounds(),
+                                revision: self.design.image_preview_revision(),
+                            };
+                            let paint = self.design.paint_context();
+                            let outcome = paint_image_editor(
+                                ui,
+                                doc,
+                                document_epoch,
+                                bounds,
+                                preview,
+                                paint,
+                                &mut self.image_preview,
+                            );
+                            if outcome.committed {
+                                self.cut.layout_changed();
+                            }
+                            if let Some(notice) = outcome.notice {
+                                self.status = Some(notice);
+                            }
+                            if let Some(color) = outcome.picked_color {
+                                self.design.set_paint_color(color);
+                                self.status = Some(format!(
+                                    "Picked #{:02X}{:02X}{:02X} from the canvas",
+                                    color.r, color.g, color.b
+                                ));
+                            }
+                            None
+                        }
+                        AppView::Image => {
+                            let color = self.design.paint_context().color;
+                            let outcome = paint_document(
+                                ui,
+                                doc,
+                                &mut self.cut,
+                                &mut self.status,
+                                &mut self.canvas_tools,
+                                color,
+                            );
+                            if outcome.changed {
+                                self.cut.layout_changed();
+                                self.design.clear_image_preview();
+                            }
+                            if let Some(at) = outcome.type_at {
+                                match self.design.place_text_at(doc, at) {
+                                    Ok(_) => {
+                                        self.canvas_tools.set_tool(CanvasTool::Select);
+                                        self.cut.layout_changed();
+                                        self.status = Some(
+                                            "Type layer added — set the words and style in the Type panel"
+                                                .to_string(),
+                                        );
+                                    }
+                                    Err(error) => self.status = Some(error),
+                                }
+                            }
+                            if let Some(notice) = outcome.notice {
+                                self.status = Some(notice);
+                            }
+                            outcome.picked
+                        }
+                        AppView::Cut => {
+                            paint_layout(ui, doc, &mut self.cut, &mut self.status);
+                            None
+                        }
+                    };
+                    if let Some(id) = picked {
+                        if id != doc.active_layer_id {
+                            self.design.clear_image_preview();
+                        }
+                        doc.active_layer_id = id;
+                        if let Some(name) = doc.layer(id).map(|layer| layer.name.clone()) {
+                            self.status = Some(format!("Selected {name} on the canvas"));
+                        }
+                    }
+                } else {
+                    welcome.merge(self.show_welcome(ui));
+                }
+            });
+        welcome
     }
 }
 
 impl eframe::App for CutBearApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.design.set_document_epoch(self.doc_sequence);
+        self.handle_artwork_tool_shortcuts(&ctx);
+        if let Some(doc) = self.doc.as_ref() {
+            let image_page =
+                self.view == AppView::Image && self.design.current_tab() == InspectorTab::Image;
+            self.design.maintain_image_preview(doc, image_page);
+        } else {
+            self.design.clear_image_preview();
+        }
         self.fit_window_to_screen(&ctx);
         if let Some(error) = self.print.take_error() {
             self.status = Some(error);
@@ -1974,67 +4194,290 @@ impl eframe::App for CutBearApp {
             self.open_path(path);
         }
 
-        let mut open_requested = false;
-        let mut new_requested = false;
-        let mut save_requested = false;
-        let mut save_as_requested = false;
-        let mut add_artwork_requested = false;
-        let mut reload_requested = false;
-        let mut trim_requested = false;
-        let mut export_requested = false;
-        egui::Panel::top("cutbear_header")
+        let mut shell = ShellRequest::default();
+        let mut welcome = WelcomeRequest::default();
+        egui::Panel::top("cutbear_menu")
             .frame(
                 egui::Frame::NONE
                     .fill(look::bar_bg(ui))
                     .stroke(Stroke::new(1.0, look::border(ui)))
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
+                    .inner_margin(egui::Margin::symmetric(10, 3)),
+            )
+            .show(ui, |ui| shell.merge(self.show_menu_bar(ui)));
+        egui::Panel::top("cutbear_options")
+            .frame(
+                egui::Frame::NONE
+                    .fill(look::bar_bg(ui))
+                    .inner_margin(egui::Margin::symmetric(10, 5)),
             )
             .show(ui, |ui| {
-                let header = self.show_header(ui);
-                open_requested |= header.open;
-                new_requested |= header.new;
-                save_requested |= header.save;
-                save_as_requested |= header.save_as;
-                add_artwork_requested |= header.add_artwork;
-                reload_requested |= header.reload;
-                trim_requested |= header.trim;
-                export_requested |= header.export;
-                self.settings_open |= header.settings;
+                if self.doc.is_some() {
+                    shell.merge(self.show_options_bar(ui));
+                } else {
+                    self.show_start_options(ui, &mut welcome);
+                }
             });
-        if new_requested {
-            self.new_project.open = true;
-            self.new_project.error = None;
-            self.new_project.units = self.settings.units;
+        egui::Panel::top("cutbear_document_tabs")
+            .frame(
+                egui::Frame::NONE
+                    .fill(look::bar_bg(ui))
+                    .stroke(Stroke::new(1.0, look::border(ui)))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ui, |ui| shell.merge(self.show_document_tabs(ui)));
+        egui::Panel::bottom("cutbear_status")
+            .exact_size(26.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(look::bar_bg(ui))
+                    .stroke(Stroke::new(1.0, look::border(ui)))
+                    .inner_margin(egui::Margin::symmetric(10, 3)),
+            )
+            .show(ui, |ui| self.show_status_bar(ui));
+
+        if let Some(tab) = shell.tab {
+            self.finish_paint_stroke();
+            self.design.open_tab(tab);
+            // The inspector is docked in Design, so a Type or Paths command
+            // from the Layout screen must bring that workspace back rather
+            // than change a panel the user cannot see.
+            self.view = AppView::Image;
         }
-        if open_requested {
+        if let Some(adjustment) = shell.image_adjustment {
+            self.finish_paint_stroke();
+            self.design.open_image_adjustment(adjustment);
+            self.view = AppView::Image;
+        }
+        if let Some(filter) = shell.image_filter {
+            self.finish_paint_stroke();
+            self.design.open_image_filter(filter);
+            self.view = AppView::Image;
+        }
+        if shell.focus_type {
+            self.design.focus_type();
+            self.view = AppView::Image;
+        }
+        if let Some(quarter_turns) = shell.canvas_rotate {
+            self.rotate_canvas(quarter_turns);
+        }
+        if let Some(horizontal) = shell.canvas_flip {
+            self.flip_canvas(horizontal);
+        }
+        if shell.crop_to_image {
+            self.finish_paint_stroke();
+            self.crop_canvas_to_selected_image();
+        }
+        if shell.select_all || shell.deselect || shell.crop_to_selection {
+            self.finish_paint_stroke();
+            let mut status = None;
+            let mut cropped = false;
+            if let Some(doc) = self.doc.as_mut() {
+                if shell.select_all {
+                    doc.select_all();
+                    self.cut.layout_changed();
+                    self.design.clear_image_feedback();
+                    status = Some("Selected the whole image for pixel edits".to_string());
+                } else if shell.deselect {
+                    if doc.deselect() {
+                        self.cut.layout_changed();
+                        self.design.clear_image_feedback();
+                        status = Some("Deselected; pixel edits cover the whole image".to_string());
+                    }
+                } else if shell.crop_to_selection {
+                    let selected = doc.selection.bounds();
+                    let full_sheet = selected.x == 0
+                        && selected.y == 0
+                        && selected.w == doc.width
+                        && selected.h == doc.height;
+                    if selected.is_empty() {
+                        status = Some("Select an area before cropping the canvas".to_string());
+                    } else if full_sheet {
+                        status = Some("The canvas already matches the selection".to_string());
+                    } else if doc.crop_document(selected, true) {
+                        cropped = true;
+                        status = Some(format!(
+                            "Cropped the canvas to the {} × {} px selection",
+                            selected.w, selected.h
+                        ));
+                    } else {
+                        status =
+                            Some("The canvas could not be cropped to the selection".to_string());
+                    }
+                }
+            }
+            if cropped {
+                self.cut.layout_changed();
+                self.design.clear_image_feedback();
+            }
+            if let Some(status) = status {
+                self.status = Some(status);
+            }
+        }
+        if let Some(view) = shell.view
+            && view != self.view
+        {
+            self.finish_paint_stroke();
+            if self.design.image_preview_active() {
+                self.status = Some(
+                    "Apply or Cancel the adjustment/filter preview before leaving the artwork canvas"
+                        .to_string(),
+                );
+            } else {
+                self.view = view;
+                if view == AppView::Cut
+                    && self.cut.source == CutSourceMode::SelectedArtwork
+                    && self.active_raster_cut_is_empty()
+                {
+                    self.status = Some(
+                        "The active paint layer is empty. Draw on it or choose another cut source before sending."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if shell.reset_panels {
+            self.panel_epoch = self.panel_epoch.wrapping_add(1);
+        }
+        if shell.settings {
+            self.settings_open = true;
+        }
+        if shell.about {
+            self.about_open = true;
+        }
+        if shell.new {
+            self.open_new_project_dialog();
+        }
+        if shell.open {
             self.open_project_dialog();
         }
-        if save_as_requested {
-            self.save_project(true);
-        } else if save_requested {
-            self.save_project(false);
+        if shell.image {
+            self.load_image_dialog();
         }
-        if add_artwork_requested {
+        if shell.save_as || shell.save {
+            self.finish_paint_stroke();
+            self.save_project(shell.save_as);
+        }
+        if shell.add_artwork {
             self.add_artwork_dialog();
         }
-        if reload_requested {
+        if shell.reload {
             self.reload_document();
         }
-        if trim_requested {
+        if shell.trim {
             self.trim_canvas_to_artwork();
         }
-        if export_requested {
+        if shell.export {
             self.export_selected_job();
+        }
+        if shell.export_svg {
+            self.export_selected_svg();
+        }
+        if shell.export_artwork_svg {
+            self.export_artwork_svg();
+        }
+        if shell.fit_sheet
+            && let Some(doc) = self.doc.as_ref()
+        {
+            let changed = self.cut.fit_to_media(doc);
+            self.cut.layout_changed();
+            self.status = Some(if changed {
+                "Fitted the artwork to the loaded vinyl".to_string()
+            } else {
+                "The artwork already fills the loaded vinyl".to_string()
+            });
+        }
+        if shell.undo || shell.redo {
+            self.finish_paint_stroke();
+            let changed = self
+                .doc
+                .as_mut()
+                .is_some_and(|doc| if shell.undo { doc.undo() } else { doc.redo() });
+            if changed {
+                self.cut.layout_changed();
+                self.design.clear_image_feedback();
+                self.design.clear_image_preview();
+            }
+        }
+        if shell.duplicate {
+            let mut message = None;
+            let mut error = None;
+            if let Some(doc) = self.doc.as_mut() {
+                let id = doc.active_layer_id;
+                if doc.is_background_locked(id) {
+                    error = Some("The background is locked".to_string());
+                } else if let Some(copy) = doc.duplicate_layer(id) {
+                    doc.active_layer_id = copy;
+                    message = Some("Duplicated the selected object".to_string());
+                }
+            }
+            if message.is_some() {
+                self.cut.layout_changed();
+            }
+            self.status = error.or(message);
+        }
+        if shell.forward || shell.backward {
+            let mut moved = false;
+            if let Some(doc) = self.doc.as_mut() {
+                let id = doc.active_layer_id;
+                moved = if shell.forward {
+                    doc.move_layer_up(id)
+                } else {
+                    doc.move_layer_down(id)
+                };
+            }
+            if moved {
+                self.cut.layout_changed();
+                self.status = Some(if shell.forward {
+                    "Brought the object forward".to_string()
+                } else {
+                    "Sent the object backward".to_string()
+                });
+            } else if self.doc.is_some() {
+                self.status = Some("The object is already at the edge of the stack".to_string());
+            }
+        }
+        if shell.delete
+            && let Some(doc) = self.doc.as_mut()
+        {
+            let id = doc.active_layer_id;
+            if doc.is_background_locked(id) {
+                self.status = Some("The background is locked".to_string());
+            } else if doc.layers.len() <= 1 {
+                self.status = Some("The project needs at least one layer".to_string());
+            } else if doc.delete_layer(id) {
+                self.cut.layout_changed();
+                self.status = Some("Deleted the selected object".to_string());
+            }
         }
 
         self.show_settings(&ctx);
+        self.show_about(&ctx);
 
         let shortcuts_allowed = !self.new_project.open && !self.raster_import.open;
         if shortcuts_allowed && let Some(shortcut) = project_shortcut(&ctx) {
             match shortcut {
                 ProjectShortcut::Open => self.open_project_dialog(),
-                ProjectShortcut::Save => self.save_project(false),
-                ProjectShortcut::SaveAs => self.save_project(true),
+                ProjectShortcut::Save => {
+                    self.finish_paint_stroke();
+                    self.save_project(false);
+                }
+                ProjectShortcut::SaveAs => {
+                    self.finish_paint_stroke();
+                    self.save_project(true);
+                }
+            }
+        }
+        if shortcuts_allowed && let Some(shortcut) = doc_shortcut(&ctx) {
+            self.finish_paint_stroke();
+            let changed = self.doc.as_mut().is_some_and(|doc| match shortcut {
+                DocShortcut::Undo => doc.undo(),
+                DocShortcut::Redo => doc.redo(),
+            });
+            if changed {
+                self.cut.layout_changed();
+                self.design.clear_image_feedback();
+                self.design.clear_image_preview();
             }
         }
 
@@ -2049,8 +4492,17 @@ impl eframe::App for CutBearApp {
         let cutter_id = format!("cutbear_panel{}", self.panel_epoch);
         let design_scroll = format!("cutbear_design_scroll{}", self.panel_epoch);
 
-        if self.doc.is_some() && self.view == AppView::Design {
-            egui::Panel::left(design_id)
+        if self.doc.is_some() && self.view == AppView::Image {
+            egui::Panel::left(format!("cutbear_tools{}", self.panel_epoch))
+                .exact_size(TOOL_RAIL_WIDTH)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(look::bar_bg(ui))
+                        .stroke(Stroke::new(1.0, look::border(ui))),
+                )
+                .show(ui, |ui| self.show_tool_rail(ui));
+            egui::Panel::right(design_id)
                 .default_size(design_default)
                 .min_size(DESIGN_PANEL_MIN_WIDTH)
                 .resizable(true)
@@ -2068,7 +4520,7 @@ impl eframe::App for CutBearApp {
                 });
         }
 
-        if self.doc.is_some() && (self.view == AppView::Layout || self.cut.is_running()) {
+        if self.doc.is_some() && (self.view == AppView::Cut || self.cut.is_running()) {
             let doc_sequence = self.doc_sequence;
             let mut action = CutBearAction::None;
             {
@@ -2102,38 +4554,19 @@ impl eframe::App for CutBearApp {
             }
         }
 
-        if self.view == AppView::Design
+        if self.view == AppView::Image
             && let Some(doc) = self.doc.as_ref()
         {
             let cut = &mut self.cut;
             cut.ensure_preview(doc);
         }
 
-        let mut welcome = WelcomeRequest::default();
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(look::canvas_bg(ui)))
-            .show(ui, |ui| {
-                if self.doc.is_some() {
-                    let doc = self.doc.as_ref();
-                    let cut = &mut self.cut;
-                    let view = self.view;
-                    if let Some(doc) = doc {
-                        match view {
-                            AppView::Design => paint_document(ui, doc, cut),
-                            AppView::Layout => paint_layout(ui, doc, cut),
-                        }
-                    }
-                } else {
-                    welcome = self.show_welcome(ui);
-                }
-            });
+        welcome.merge(self.show_canvas_panel(ui));
         if welcome.open {
             self.open_project_dialog();
         }
         if welcome.new {
-            self.new_project.open = true;
-            self.new_project.error = None;
-            self.new_project.units = self.settings.units;
+            self.open_new_project_dialog();
         }
         if welcome.image {
             self.load_image_dialog();
@@ -2144,10 +4577,15 @@ impl eframe::App for CutBearApp {
         self.show_new_project_dialog(&ctx);
         self.show_raster_import_dialog(&ctx);
 
-        let autosave_result = self
-            .doc
-            .as_mut()
-            .and_then(|doc| self.autosave.poll(doc, self.doc_path.as_deref()));
+        // Never snapshot the document halfway through a mouse stroke: the
+        // engine's undo entry only exists when the stroke is finished.
+        let autosave_result = if self.image_preview.stroke.is_some() {
+            None
+        } else {
+            self.doc
+                .as_mut()
+                .and_then(|doc| self.autosave.poll(doc, self.doc_path.as_deref()))
+        };
         if let Some(Err(error)) = autosave_result {
             self.status = Some(format!("Autosave failed: {error}"));
         }
@@ -2264,6 +4702,55 @@ fn trace_raster_to_vector(
     Ok((id, polylines.len(), subpaths))
 }
 
+/// Traces a raster layer into one editable fill layer per distinct colour, so
+/// a multi-colour decal keeps its colours instead of flattening to one outline.
+fn trace_raster_colours_to_layers(
+    doc: &mut CanvasDoc,
+    source: LayerId,
+    max_colours: usize,
+) -> Result<(usize, usize), String> {
+    let (name, traces) = {
+        let layer = doc
+            .layer(source)
+            .ok_or_else(|| "the raster layer disappeared".to_string())?;
+        let name = layer
+            .name
+            .trim_start_matches("Place Image (")
+            .trim_end_matches(')')
+            .to_string();
+        let raster = layer
+            .as_raster()
+            .ok_or_else(|| "Colour tracing needs an image layer".to_string())?;
+        let traces = trace_raster_layer_colours(raster, max_colours, None)
+            .map_err(|error| format!("Colour trace failed: {error}"))?;
+        (name, traces)
+    };
+    if traces.is_empty() {
+        return Err(
+            "No ink was found: white and transparent pixels are treated as the page".to_string(),
+        );
+    }
+    let layers = traces.len();
+    let mut contours = 0usize;
+    for trace in traces {
+        let path = polylines_to_vector_path(&trace.polylines);
+        contours += path.subpaths.len();
+        doc.add_vector_layer(
+            format!(
+                "Traced {name} #{:02X}{:02X}{:02X}",
+                trace.color.r, trace.color.g, trace.color.b
+            ),
+            VectorContent::Path {
+                path,
+                fill: VectorFill::Solid(trace.color),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+    }
+    Ok((layers, contours))
+}
+
 #[cfg(not(test))]
 fn import_svg_or_psd_with_timeout(path: &Path) -> Result<CanvasDoc, String> {
     let program = std::env::current_exe()
@@ -2285,8 +4772,14 @@ fn import_svg_or_psd_with_timeout(path: &Path) -> Result<CanvasDoc, String> {
     }
 }
 
-/// Adds the visible vector layers of `path` to `target`, fitted and centred on the project.
-fn add_artwork_to_doc(target: &mut CanvasDoc, path: &Path) -> Result<(usize, Vec<String>), String> {
+/// Adds the visible vector layers of `path` to `target`, fitted into the cell
+/// that `slot` of `slots` picks on the sheet.
+fn add_artwork_to_doc(
+    target: &mut CanvasDoc,
+    path: &Path,
+    slot: usize,
+    slots: usize,
+) -> Result<(usize, Vec<String>), String> {
     let extension = path
         .extension()
         .and_then(|value| value.to_str())
@@ -2323,7 +4816,7 @@ fn add_artwork_to_doc(target: &mut CanvasDoc, path: &Path) -> Result<(usize, Vec
         extension.as_str(),
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "tif" | "tiff" | "bmp" | "tga" | "ico"
     ) {
-        place_image_layer_from_file(target, path)?;
+        place_image_in_cell(target, path, slot, slots)?;
         return Ok((1, Vec::new()));
     }
 
@@ -2353,17 +4846,18 @@ fn add_artwork_to_doc(target: &mut CanvasDoc, path: &Path) -> Result<(usize, Vec
     let target_dpi = target.dpi.max(1.0);
     let source_width_mm = source.width as f32 * 25.4 / source_dpi;
     let source_height_mm = source.height as f32 * 25.4 / source_dpi;
-    let target_width_mm = target.width as f32 * 25.4 / target_dpi;
-    let target_height_mm = target.height as f32 * 25.4 / target_dpi;
     if source_width_mm <= 0.0 || source_height_mm <= 0.0 {
         return Err("the source artwork has no drawable area".to_string());
     }
-    let fit = (target_width_mm / source_width_mm)
-        .min(target_height_mm / source_height_mm)
+    let (cell_x, cell_y, cell_w, cell_h) = artwork_cell(target, slot, slots);
+    let cell_width_mm = cell_w * 25.4 / target_dpi;
+    let cell_height_mm = cell_h * 25.4 / target_dpi;
+    let fit = (cell_width_mm / source_width_mm)
+        .min(cell_height_mm / source_height_mm)
         .max(0.01);
     let scale = fit * target_dpi / source_dpi;
-    let offset_x = (target.width as f32 - source.width as f32 * scale) * 0.5;
-    let offset_y = (target.height as f32 - source.height as f32 * scale) * 0.5;
+    let offset_x = cell_x + (cell_w - source.width as f32 * scale) * 0.5;
+    let offset_y = cell_y + (cell_h - source.height as f32 * scale) * 0.5;
     let base = Affine2D {
         sx: scale,
         ky: 0.0,
@@ -2385,6 +4879,13 @@ fn add_artwork_to_doc(target: &mut CanvasDoc, path: &Path) -> Result<(usize, Vec
             continue;
         };
         let transform = compose_affine(vector.transform, base);
+        if let VectorContent::Svg { raw_svg, .. } = &vector.content {
+            let added = add_svg_colour_layers(target, &layer.name, raw_svg, transform);
+            if !added.is_empty() {
+                count += added.len();
+                continue;
+            }
+        }
         target.add_vector_layer(layer.name.clone(), vector.content.clone(), transform);
         count += 1;
     }
@@ -2397,7 +4898,180 @@ fn add_artwork_to_doc(target: &mut CanvasDoc, path: &Path) -> Result<(usize, Vec
     Ok((count, warnings))
 }
 
-fn compose_affine(first: Affine2D, second: Affine2D) -> Affine2D {
+/// Replaces every imported SVG layer in `doc` with one editable fill layer per
+/// solid colour, so a one- or two-colour sign keeps every colour as a layer
+/// and as its own colour job. An artwork with a gradient or pattern paint has
+/// no single colour per path and stays a live SVG layer.
+fn split_svg_colour_layers(doc: &mut CanvasDoc) -> usize {
+    let sources: Vec<(LayerId, String, String, Affine2D, bool)> = doc
+        .layers
+        .iter()
+        .filter_map(|layer| {
+            let vector = layer.as_vector()?;
+            let VectorContent::Svg { raw_svg, .. } = &vector.content else {
+                return None;
+            };
+            Some((
+                layer.id,
+                layer.name.clone(),
+                raw_svg.clone(),
+                vector.transform,
+                layer.visible,
+            ))
+        })
+        .collect();
+    let mut split = 0;
+    for (id, name, raw_svg, transform, visible) in sources {
+        let added = add_svg_colour_layers(doc, &name, &raw_svg, transform);
+        if added.is_empty() {
+            continue;
+        }
+        for layer_id in &added {
+            if let Some(layer) = doc.layer_mut(*layer_id) {
+                layer.visible = visible;
+            }
+        }
+        doc.delete_layer(id);
+        doc.active_layer_id = added[added.len() - 1];
+        split += added.len();
+    }
+    split
+}
+
+/// Adds one fill layer per solid colour in an SVG. Returns the new layers, or
+/// none when the artwork cannot be split faithfully and should stay an SVG.
+fn add_svg_colour_layers(
+    doc: &mut CanvasDoc,
+    name: &str,
+    raw_svg: &str,
+    transform: Affine2D,
+) -> Vec<LayerId> {
+    let Ok(geometry) = svg_cut_geometry(raw_svg) else {
+        return Vec::new();
+    };
+    if geometry.has_non_solid_fill {
+        return Vec::new();
+    }
+    let colours = &geometry.colours;
+    if colours.is_empty() {
+        return Vec::new();
+    }
+    colours
+        .iter()
+        .map(|entry| {
+            doc.add_vector_layer(
+                format!("{name} #{}", hex_colour(entry.color)),
+                VectorContent::Path {
+                    path: entry.path.clone(),
+                    fill: VectorFill::Solid(entry.color),
+                    stroke: None,
+                },
+                transform,
+            )
+        })
+        .collect()
+}
+
+fn hex_colour(color: ColorRgba8) -> String {
+    format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b)
+}
+
+/// The cell a file goes in when several are picked at once: up to three
+/// across, then a new row, so six logos land as two rows of three rather than
+/// one pile in the middle of the sheet.
+fn artwork_cell(target: &CanvasDoc, slot: usize, slots: usize) -> (f32, f32, f32, f32) {
+    let slots = slots.max(1);
+    let columns = slots.min(3);
+    let rows = slots.div_ceil(columns);
+    let cell_w = target.width as f32 / columns as f32;
+    let cell_h = target.height as f32 / rows as f32;
+    let column = slot % columns;
+    let row = (slot / columns).min(rows.saturating_sub(1));
+    (column as f32 * cell_w, row as f32 * cell_h, cell_w, cell_h)
+}
+
+/// Places one raster image into its cell, scaled down to fit. A single file
+/// fills the sheet, exactly as the one-layer placement does.
+fn place_image_in_cell(
+    target: &mut CanvasDoc,
+    path: &Path,
+    slot: usize,
+    slots: usize,
+) -> Result<LayerId, String> {
+    let mut image = load_image_file(path)?;
+    let (cell_x, cell_y, cell_w, cell_h) = artwork_cell(target, slot, slots);
+    let fit = (cell_w / image.width as f32)
+        .min(cell_h / image.height as f32)
+        .min(1.0);
+    if fit < 1.0 {
+        let width = ((image.width as f32 * fit).round() as u32).max(1);
+        let height = ((image.height as f32 * fit).round() as u32).max(1);
+        image.resize_image(width, height, ResampleFilter::Bicubic);
+    }
+    let (width, height) = (image.width, image.height);
+    let mut pixels = vec![ColorRgba8::from_rgba(0, 0, 0, 0); width as usize * height as usize];
+    for layer in &image.layers {
+        if !layer.visible {
+            continue;
+        }
+        let Some(raster) = layer.as_raster() else {
+            continue;
+        };
+        for y in 0..height as i32 {
+            for x in 0..width as i32 {
+                let color = raster.tiles.get_pixel(x, y);
+                if color.a != 0 {
+                    let index = y as usize * width as usize + x as usize;
+                    pixels[index] = over_color(color, pixels[index]);
+                }
+            }
+        }
+    }
+    let name = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("Image")
+        .to_string();
+    let offset_x = (cell_x + (cell_w - width as f32) * 0.5).round() as i32;
+    let offset_y = (cell_y + (cell_h - height as f32) * 0.5).round() as i32;
+    let id = target.add_raster_layer(format!("Place Image ({name})"));
+    if let Some(raster) = target.layer_mut(id).and_then(|layer| layer.as_raster_mut()) {
+        raster.offset_x = offset_x;
+        raster.offset_y = offset_y;
+        for y in 0..height as i32 {
+            for x in 0..width as i32 {
+                let color = pixels[y as usize * width as usize + x as usize];
+                if color.a != 0 {
+                    raster.tiles.set_pixel(x, y, color);
+                }
+            }
+        }
+    }
+    Ok(id)
+}
+
+/// Source-over compositing for the flat image a placed layer carries.
+fn over_color(source: ColorRgba8, destination: ColorRgba8) -> ColorRgba8 {
+    let sa = f32::from(source.a) / 255.0;
+    let da = f32::from(destination.a) / 255.0;
+    let alpha = sa + da * (1.0 - sa);
+    if alpha <= 0.0 {
+        return ColorRgba8::from_rgba(0, 0, 0, 0);
+    }
+    let channel = |src: u8, dst: u8| {
+        ((f32::from(src) * sa + f32::from(dst) * da * (1.0 - sa)) / alpha)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    ColorRgba8::from_rgba(
+        channel(source.r, destination.r),
+        channel(source.g, destination.g),
+        channel(source.b, destination.b),
+        (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+pub(crate) fn compose_affine(first: Affine2D, second: Affine2D) -> Affine2D {
     Affine2D {
         sx: second.sx * first.sx + second.kx * first.ky,
         ky: second.ky * first.sx + second.sy * first.ky,
@@ -2408,15 +5082,20 @@ fn compose_affine(first: Affine2D, second: Affine2D) -> Affine2D {
     }
 }
 
-/// The Layout & cut screen: the vinyl sheet at true proportions, the job repeated
-/// across it, and the instance count and spacing that control the repeat.
-fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
+/// The Cut screen: the vinyl sheet at true proportions, the job repeated across
+/// it, and the instance count and spacing that control the repeat.
+fn paint_layout(
+    ui: &mut egui::Ui,
+    doc: &CanvasDoc,
+    cut: &mut CutBearState,
+    status: &mut Option<String>,
+) {
     ui.add_space(6.0);
     let units = cut.units;
     let vinyl = cut.vinyl;
     let feed = if vinyl.pin_feed { "pin feed" } else { "roll" };
     ui.horizontal_wrapped(|ui| {
-        ui.heading(RichText::new("Layout & cut").color(look::text(ui)));
+        ui.heading(RichText::new("Cut").color(look::text(ui)));
         ui.label(
             RichText::new(format!(
                 "{feed} · full {} · usable {}",
@@ -2468,7 +5147,12 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
             .on_hover_text("Scale the artwork so it fills the cut area")
             .clicked()
         {
-            cut.fit_to_media(doc);
+            let fitted = cut.fit_to_media(doc);
+            *status = Some(if fitted {
+                "Fitted the artwork to the loaded vinyl".to_string()
+            } else {
+                "The artwork already fills the loaded vinyl".to_string()
+            });
             changed = true;
         }
         if (cut.layout.copies_x > 1 || cut.layout.copies_y > 1)
@@ -2634,9 +5318,12 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
     } else {
         0.0
     };
+    // A colour preview carries that colour's own, smaller cut area, so the
+    // sheet drawn here is the piece of vinyl the colour job really feeds.
+    let area = cut.preview_layout();
     let full_width = vinyl.full_width_mm.max(1.0);
-    let sheet_height = cut.layout.media_height_mm.max(1.0);
-    let cut_width = cut.layout.media_width_mm.max(1.0);
+    let sheet_height = area.media_height_mm.max(1.0);
+    let cut_width = area.media_width_mm.max(1.0);
 
     let available = ui.available_size();
     let (outer, _) = ui.allocate_exact_size(available, Sense::hover());
@@ -2751,7 +5438,14 @@ fn paint_layout(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &mut CutBearState) {
         ));
     }
 
-    let (art_width_mm, art_height_mm) = artwork_size_mm(doc, cut.layout);
+    let (art_width_mm, art_height_mm) = cut
+        .preview
+        .as_ref()
+        .filter(|_| cut.color_preview.is_some())
+        .map_or_else(
+            || artwork_size_mm(doc, area),
+            |plan| (plan.width_mm, plan.height_mm),
+        );
     let artwork_fits = art_width_mm <= cut_width + 0.05 && art_height_mm <= sheet_height + 0.05;
     painter.text(
         pos2(sheet_rect.center().x, sheet_rect.bottom() + 6.0),
@@ -2884,35 +5578,238 @@ fn cut_area_fraction(media_width_mm: f32, full_width_mm: f32) -> f32 {
 }
 
 /// Draws the document heading and a large vinyl preview of the selected cut.
-fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.heading(RichText::new(&doc.name).color(look::text(ui)));
-        ui.label(
-            RichText::new(format!("{} x {} px", doc.width, doc.height))
-                .small()
-                .color(look::muted(ui)),
-        );
-        if let Some(plan) = &cut.preview {
-            ui.label(
-                RichText::new(format!(
-                    "{} layer(s), {} path(s)",
-                    plan.layer_count, plan.path_count
-                ))
-                .small()
-                .color(look::muted(ui)),
-            );
-        }
-        if let Some(color) = cut.color_preview {
-            let label = match color {
-                Some((r, g, b)) => format!("Colour preview #{r:02X}{g:02X}{b:02X}"),
-                None => "Uncoloured preview".to_string(),
-            };
-            ui.label(RichText::new(label).small().color(look::muted(ui)));
-        }
-    });
-    ui.add_space(4.0);
+/// Whether a status line reports a failure rather than routine progress, so
+/// the header can draw it in the error colour instead of muted grey.
+fn status_is_error(status: &str) -> bool {
+    status.contains(" failed:") || status.starts_with("Could not")
+}
 
+/// Maps document pixels to the placed millimetres the canvas draws. The
+/// placement mirrors `artwork_fills`: scale, mirror, copies, and the flip from
+/// document y-down to vinyl y-up. A tiled job maps the current sheet when it
+/// has one copy. Rotated, nested, calibrated and tiled multi-copy jobs have no
+/// one-to-one sheet mapping, so they return none and keep selection in the
+/// Layers panel.
+#[derive(Clone, Copy)]
+struct Placement {
+    min_x: f32,
+    max_y: f32,
+    mm_per_px_x: f32,
+    mm_per_px_y: f32,
+    mirror_sum: f32,
+    copies_x: u32,
+    copies_y: u32,
+    gap_mm: f32,
+    origin_x_mm: f32,
+    origin_y_mm: f32,
+    copy_width_mm: f32,
+    copy_height_mm: f32,
+    mirror_horizontal: bool,
+    /// Offset from the full job's millimetres to the current tiled sheet's
+    /// local millimetres. Zero for an untiled job.
+    sheet_shift_x_mm: f32,
+    sheet_shift_y_mm: f32,
+}
+
+/// Maps document pixels to the millimetres shown in the canvas. An oversized
+/// job is split into sheets, so the visible millimetres are the current
+/// sheet's local coordinates rather than the full job's.
+fn canvas_placement(doc: &CanvasDoc, cut: &CutBearState) -> Option<Placement> {
+    if let Some(tiling) = cut.tiling.as_ref() {
+        let art = cut_bounds(&tiling.preview_polylines);
+        tiling.sheets.get(cut.sheet_index).and_then(|sheet| {
+            let step_x = (sheet.width_mm - tiling.overlap_mm).max(0.0);
+            let step_y = (sheet.height_mm - tiling.overlap_mm).max(0.0);
+            let shift = [
+                sheet.column.saturating_sub(1) as f32 * step_x - cut.layout.origin_x_mm,
+                sheet.row.saturating_sub(1) as f32 * step_y - cut.layout.origin_y_mm,
+            ];
+            art.and_then(|art| Placement::new(doc, cut.layout, art, Some(shift)))
+        })
+    } else {
+        cut.preview
+            .as_ref()
+            .and_then(|plan| cut_bounds(&plan.preview_polylines))
+            .and_then(|bounds| Placement::new(doc, cut.layout, bounds, None))
+    }
+}
+
+impl Placement {
+    fn new(
+        doc: &CanvasDoc,
+        layout: CutLayout,
+        art: [f32; 4],
+        sheet_shift: Option<[f32; 2]>,
+    ) -> Option<Self> {
+        if layout.nest_copies
+            || !layout.calibration.is_identity()
+            || (layout.rotation_degrees.is_finite()
+                && layout.rotation_degrees.rem_euclid(360.0) > 1.0e-3)
+        {
+            return None;
+        }
+        let scale_x = layout.scale_percent / 100.0;
+        let scale_y = layout.scale_y();
+        if !scale_x.is_finite()
+            || !scale_y.is_finite()
+            || scale_x <= 0.0
+            || scale_y <= 0.0
+            || !doc.dpi.is_finite()
+            || doc.dpi <= 0.0
+        {
+            return None;
+        }
+        let [min_x, _, max_x, max_y] = art;
+        let mm_per_px_x = 25.4 / doc.dpi * scale_x;
+        let mm_per_px_y = 25.4 / doc.dpi * scale_y;
+        let copy_width_mm = (max_x - min_x) * mm_per_px_x;
+        let copy_height_mm = (max_y - art[1]) * mm_per_px_y;
+        if !copy_width_mm.is_finite() || !copy_height_mm.is_finite() {
+            return None;
+        }
+        if sheet_shift.is_some() && (layout.copies_x > 1 || layout.copies_y > 1) {
+            return None;
+        }
+        let sheet_shift = sheet_shift.unwrap_or([0.0, 0.0]);
+        Some(Self {
+            min_x,
+            max_y,
+            mm_per_px_x,
+            mm_per_px_y,
+            mirror_sum: min_x + max_x,
+            copies_x: layout.copies_x.max(1),
+            copies_y: layout.copies_y.max(1),
+            gap_mm: layout.gap_mm.max(0.0),
+            origin_x_mm: layout.origin_x_mm,
+            origin_y_mm: layout.origin_y_mm,
+            copy_width_mm,
+            copy_height_mm,
+            mirror_horizontal: layout.mirror_horizontal,
+            sheet_shift_x_mm: sheet_shift[0],
+            sheet_shift_y_mm: sheet_shift[1],
+        })
+    }
+
+    /// Document point to placed millimetres for one copy.
+    fn forward(self, point: [f32; 2], copy_x: u32, copy_y: u32) -> [f32; 2] {
+        let x = if self.mirror_horizontal {
+            self.mirror_sum - point[0]
+        } else {
+            point[0]
+        };
+        [
+            self.origin_x_mm
+                + copy_x as f32 * (self.copy_width_mm + self.gap_mm)
+                + (x - self.min_x) * self.mm_per_px_x
+                - self.sheet_shift_x_mm,
+            self.origin_y_mm
+                + copy_y as f32 * (self.copy_height_mm + self.gap_mm)
+                + (self.max_y - point[1]) * self.mm_per_px_y
+                - self.sheet_shift_y_mm,
+        ]
+    }
+
+    /// Placed millimetres back to a document point for one copy.
+    fn inverse(self, point: [f32; 2], copy_x: u32, copy_y: u32) -> [f32; 2] {
+        let point = [
+            point[0] + self.sheet_shift_x_mm,
+            point[1] + self.sheet_shift_y_mm,
+        ];
+        let x = self.min_x
+            + (point[0] - self.origin_x_mm - copy_x as f32 * (self.copy_width_mm + self.gap_mm))
+                / self.mm_per_px_x;
+        [
+            if self.mirror_horizontal {
+                self.mirror_sum - x
+            } else {
+                x
+            },
+            self.max_y
+                - (point[1]
+                    - self.origin_y_mm
+                    - copy_y as f32 * (self.copy_height_mm + self.gap_mm))
+                    / self.mm_per_px_y,
+        ]
+    }
+}
+
+/// Renders cut polylines as an editable SVG. Coordinates stay in millimetres,
+/// and the Y axis is flipped because cutter geometry is bottom-up while SVG
+/// drawing is top-down.
+fn job_to_svg(job: &CutJob) -> Result<String, String> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for point in job.polylines.iter().flat_map(|polyline| &polyline.points) {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return Err("the cut geometry has a non-finite point".to_string());
+        }
+        min_x = min_x.min(point.x);
+        min_y = min_y.min(point.y);
+        max_x = max_x.max(point.x);
+        max_y = max_y.max(point.y);
+    }
+    if job.polylines.is_empty() || !min_x.is_finite() {
+        return Err("the cut job has no paths to save".to_string());
+    }
+    let margin = 1.0_f32;
+    let width = (max_x - min_x + margin * 2.0).max(0.1);
+    let height = (max_y - min_y + margin * 2.0).max(0.1);
+    let mut svg = String::new();
+    svg.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    svg.push_str(&format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.3}mm\" height=\"{height:.3}mm\" viewBox=\"{:.3} {:.3} {width:.3} {height:.3}\" data-units=\"mm\">\n",
+        min_x - margin,
+        min_y - margin
+    ));
+    svg.push_str("  <g fill=\"none\" stroke=\"#111111\" stroke-width=\"0.15\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n");
+    svg.push_str(&format!(
+        "    <g transform=\"translate(0 {:.4}) scale(1 -1)\">\n",
+        min_y + max_y
+    ));
+    for polyline in &job.polylines {
+        if polyline.points.len() < 2 {
+            continue;
+        }
+        let mut d = String::new();
+        for (index, point) in polyline.points.iter().enumerate() {
+            if index == 0 {
+                d.push_str(&format!("M {:.4} {:.4}", point.x, point.y));
+            } else {
+                d.push_str(&format!(" L {:.4} {:.4}", point.x, point.y));
+            }
+        }
+        if polyline.closed {
+            d.push_str(" Z");
+        }
+        svg.push_str(&format!("      <path d=\"{d}\" />\n"));
+    }
+    svg.push_str("    </g>\n  </g>\n</svg>\n");
+    Ok(svg)
+}
+
+#[derive(Default)]
+struct CanvasOutcome {
+    picked: Option<LayerId>,
+    type_at: Option<[f32; 2]>,
+    changed: bool,
+    notice: Option<String>,
+}
+
+fn paint_document(
+    ui: &mut egui::Ui,
+    doc: &mut CanvasDoc,
+    cut: &mut CutBearState,
+    status: &mut Option<String>,
+    canvas_tools: &mut CanvasToolState,
+    color: ColorRgba8,
+) -> CanvasOutcome {
+    ui.add_space(8.0);
+
+    // The sheet is the placement the preview was built with, so a colour
+    // preview shows that colour's own cut area rather than the whole layout's.
+    let area = cut.preview_layout();
     let (sheet_width, sheet_height, paths) = if let Some(tiling) = cut.tiling.as_ref() {
         if let Some(sheet) = tiling.sheets.get(cut.sheet_index) {
             (
@@ -2921,12 +5818,12 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
                 Some(sheet.job.polylines.as_slice()),
             )
         } else {
-            (cut.layout.media_width_mm, cut.layout.media_height_mm, None)
+            (area.media_width_mm, area.media_height_mm, None)
         }
     } else {
         (
-            cut.layout.media_width_mm,
-            cut.layout.media_height_mm,
+            area.media_width_mm,
+            area.media_height_mm,
             cut.preview
                 .as_ref()
                 .map(|plan| plan.job.polylines.as_slice()),
@@ -2936,6 +5833,33 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
     if let Some(error) = &cut.preview_error {
         ui.label(RichText::new(error).color(ERROR));
     }
+    // A document larger than the loaded sheet is tiled, which the Design view
+    // otherwise shows as one unexplained sheet: say so and offer the one-click
+    // way back to a single piece.
+    let mut fit_to_sheet = false;
+    if let Some(sheets) = cut
+        .tiling
+        .as_ref()
+        .map(|tiling| tiling.sheets.len())
+        .filter(|sheets| *sheets > 1)
+    {
+        let shown = cut.sheet_index.min(sheets - 1) + 1;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Larger than the sheet, so it is tiled: showing sheet {shown} of {sheets}."
+                ))
+                .color(Color32::from_rgb(225, 160, 80)),
+            );
+            if ui
+                .button("Fit to sheet")
+                .on_hover_text("Scale the artwork down so the whole job cuts as one piece")
+                .clicked()
+            {
+                fit_to_sheet = true;
+            }
+        });
+    }
 
     // The view follows the job, not the whole sheet: a small design on a big
     // vinyl would otherwise be a speck in empty space.
@@ -2943,10 +5867,42 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
     let view = content_view(art_bounds, sheet_width, sheet_height);
     let view_width = (view[2] - view[0]).max(1.0);
     let view_height = (view[3] - view[1]).max(1.0);
+    let placement = canvas_placement(doc, cut);
 
     let available = ui.available_size();
-    let (outer, _) = ui.allocate_exact_size(available, Sense::hover());
-    let sheet_rect = fit_rect(outer.shrink2(vec2(36.0, 24.0)), view_width, view_height);
+    let (outer, canvas) = ui.allocate_exact_size(available, Sense::click_and_drag());
+    let plot = egui::Rect::from_min_max(outer.min + vec2(RULER_WIDTH, RULER_HEIGHT), outer.max);
+    let sheet_rect = fit_rect(plot.shrink2(vec2(24.0, 20.0)), view_width, view_height);
+    let tool = canvas_tools.tool;
+    let clicked = canvas.clicked();
+    if clicked
+        && tool == CanvasTool::Select
+        && placement.is_none()
+        && paths.is_some_and(|paths| !paths.is_empty())
+    {
+        *status =
+            Some("Canvas picking is off for this layout; choose the object in Layers".to_string());
+    }
+    let pointer_on_sheet = canvas
+        .interact_pointer_pos()
+        .filter(|pos| sheet_rect.contains(*pos));
+    let document_point = pointer_on_sheet.map(|pos| {
+        [
+            view[0] + (pos.x - sheet_rect.min.x) / sheet_rect.width().max(1.0) * view_width,
+            view[1] + (sheet_rect.max.y - pos.y) / sheet_rect.height().max(1.0) * view_height,
+        ]
+    });
+    let picked = if tool == CanvasTool::Select {
+        placement.and_then(|placement| {
+            clicked
+                .then_some(document_point)
+                .flatten()
+                .and_then(|point| pick_object(doc, point, placement))
+        })
+    } else {
+        None
+    };
+    draw_rulers(ui, outer, sheet_rect, view, cut.units);
     let painter = ui.painter_at(sheet_rect.expand(12.0));
     painter.rect_filled(
         sheet_rect.expand(2.0),
@@ -3081,32 +6037,1128 @@ fn paint_document(ui: &mut egui::Ui, doc: &CanvasDoc, cut: &CutBearState) {
         }
     }
 
+    if let Some(placement) = placement
+        && let Some(bounds) = object_bounds(doc, doc.active_layer_id)
+        && doc
+            .layer(doc.active_layer_id)
+            .is_some_and(|layer| layer.visible)
+    {
+        for copy_y in 0..placement.copies_y {
+            for copy_x in 0..placement.copies_x {
+                let a = placement.forward([bounds[0], bounds[1]], copy_x, copy_y);
+                let b = placement.forward([bounds[2], bounds[3]], copy_x, copy_y);
+                let rect = egui::Rect::from_two_pos(project(a[0], a[1]), project(b[0], b[1]));
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(1),
+                    Stroke::new(1.3, look::accent(ui)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+        }
+    }
+
     let units = cut.units;
     let labels = ui.painter();
+    let footer = format!(
+        "Stock {} wide  -  sheet {}",
+        units.format_length(cut.vinyl.full_width_mm),
+        units.format_pair(sheet_width, sheet_height)
+    );
+    let footer_width = labels
+        .layout_no_wrap(footer.clone(), FontId::proportional(13.0), look::muted(ui))
+        .size()
+        .x;
+    let footer_size = if footer_width > sheet_rect.width() {
+        11.0
+    } else {
+        13.0
+    };
     labels.text(
         pos2(sheet_rect.min.x, sheet_rect.max.y + 6.0),
         Align2::LEFT_TOP,
-        format!(
-            "Vinyl {}  -  cut area {}",
-            units.format_pair(sheet_width, sheet_height),
-            units.format_pair(cut.layout.media_width_mm, cut.layout.media_height_mm)
-        ),
-        FontId::proportional(13.0),
+        footer,
+        FontId::proportional(footer_size),
         look::muted(ui),
     );
-    if cut.tiling.is_some() {
-        labels.text(
-            pos2(sheet_rect.max.x, sheet_rect.max.y + 6.0),
-            Align2::RIGHT_TOP,
-            format!(
-                "Sheet {} of {}",
-                cut.sheet_index + 1,
-                cut.tiling.as_ref().map_or(0, |tiling| tiling.sheets.len())
+
+    let mut outcome = CanvasOutcome {
+        picked,
+        ..CanvasOutcome::default()
+    };
+    match tool {
+        CanvasTool::Select => {}
+        CanvasTool::Type => {
+            if clicked {
+                outcome.type_at = document_point;
+            }
+        }
+        CanvasTool::Rectangle | CanvasTool::Ellipse => {
+            if canvas.drag_started_by(egui::PointerButton::Primary) {
+                canvas_tools.shape_start = document_point;
+            }
+            if let (Some(start), Some(end)) = (canvas_tools.shape_start, document_point) {
+                let preview =
+                    egui::Rect::from_two_pos(project(start[0], start[1]), project(end[0], end[1]));
+                painter.rect_stroke(
+                    preview,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.3, look::accent(ui)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if canvas.drag_stopped_by(egui::PointerButton::Primary) {
+                if let (Some(start), Some(end)) = (canvas_tools.shape_start, document_point) {
+                    match add_shape_layer(doc, start, end, tool == CanvasTool::Ellipse, color) {
+                        Ok(id) => {
+                            outcome.picked = Some(id);
+                            outcome.changed = true;
+                            outcome.notice = Some(format!(
+                                "Added a {}",
+                                if tool == CanvasTool::Ellipse {
+                                    "ellipse"
+                                } else {
+                                    "rectangle"
+                                }
+                            ));
+                        }
+                        Err(notice) => outcome.notice = Some(notice),
+                    }
+                }
+                canvas_tools.shape_start = None;
+            }
+        }
+        CanvasTool::Pen => {
+            if canvas.double_clicked_by(egui::PointerButton::Primary) {
+                if canvas_tools.pen_points.len() >= 2 {
+                    let points = std::mem::take(&mut canvas_tools.pen_points);
+                    match add_pen_layer(doc, &points, false, color) {
+                        Ok(id) => {
+                            outcome.picked = Some(id);
+                            outcome.changed = true;
+                            outcome.notice = Some("Added the pen path".to_string());
+                        }
+                        Err(notice) => outcome.notice = Some(notice),
+                    }
+                }
+            } else if clicked && let Some(point) = document_point {
+                let closes = canvas_tools.pen_points.len() >= 3
+                    && canvas_tools.pen_points.first().is_some_and(|first| {
+                        project(first[0], first[1]).distance(project(point[0], point[1])) <= 9.0
+                    });
+                if closes {
+                    let points = std::mem::take(&mut canvas_tools.pen_points);
+                    match add_pen_layer(doc, &points, true, color) {
+                        Ok(id) => {
+                            outcome.picked = Some(id);
+                            outcome.changed = true;
+                            outcome.notice = Some("Closed the pen path".to_string());
+                        }
+                        Err(notice) => outcome.notice = Some(notice),
+                    }
+                } else {
+                    canvas_tools.pen_points.push(point);
+                }
+            }
+            if !canvas_tools.pen_points.is_empty() {
+                let mut preview: Vec<egui::Pos2> = canvas_tools
+                    .pen_points
+                    .iter()
+                    .map(|point| project(point[0], point[1]))
+                    .collect();
+                if let Some(point) = document_point {
+                    preview.push(project(point[0], point[1]));
+                }
+                if preview.len() >= 2 {
+                    painter.add(egui::Shape::line(
+                        preview.clone(),
+                        Stroke::new(1.3, look::accent(ui)),
+                    ));
+                }
+                for point in preview {
+                    painter.circle_filled(point, 2.6, look::accent(ui));
+                }
+            }
+        }
+    }
+
+    // The button above only sets a flag: the sheet geometry borrows `cut` for
+    // the whole paint, so the fit is applied once that borrow has ended.
+    if fit_to_sheet {
+        let fitted = cut.fit_to_media(doc);
+        *status = Some(if fitted {
+            "Fitted the artwork to the loaded vinyl".to_string()
+        } else {
+            "The artwork already fills the loaded vinyl".to_string()
+        });
+        cut.layout_changed();
+        cut.ensure_preview(doc);
+    }
+
+    outcome
+}
+
+/// Largest texture edge the image workspace uploads. A phone photo is often
+/// wider than the screen, and downsampling once is far cheaper than asking the
+/// GPU for a texture it may not accept.
+// A full-resolution texture keeps 100% an actual pixel view for ordinary
+// camera and scan sizes. Only very large images are sampled, and then by an
+// integer step so every texel still lands on a source pixel.
+const IMAGE_PREVIEW_MAX_DIMENSION: u32 = 8192;
+const IMAGE_PREVIEW_MAX_PIXELS: u64 = 24_000_000;
+/// A brush stroke changes pixels every frame, so a very large photo is decoded
+/// through a smaller live proxy and settled at native size on release. Four
+/// megapixels keeps the stroke responsive without visibly pixelating ordinary
+/// artwork.
+const PAINT_PREVIEW_MAX_PIXELS: u64 = 4_000_000;
+const MIN_IMAGE_ZOOM: f32 = 0.001;
+const MAX_IMAGE_ZOOM: f32 = 32.0;
+
+fn image_source_pos(
+    pointer: egui::Pos2,
+    image_rect: egui::Rect,
+    bounds: PixelRect,
+    scale: f32,
+) -> [f32; 2] {
+    let max_x = (bounds.x + bounds.w as i32) as f32;
+    let max_y = (bounds.y + bounds.h as i32) as f32;
+    [
+        (bounds.x as f32 + (pointer.x - image_rect.min.x) / scale).clamp(bounds.x as f32, max_x),
+        (bounds.y as f32 + (pointer.y - image_rect.min.y) / scale).clamp(bounds.y as f32, max_y),
+    ]
+}
+
+/// The screen rectangle a sub-rect of the sheet occupies under the image
+/// viewport transform. Used to place a live preview over the pixels it replaces
+/// without losing the stable full-sheet mapping around it.
+fn image_sub_rect(
+    sub: PixelRect,
+    sheet: PixelRect,
+    image_rect: egui::Rect,
+    scale: f32,
+) -> egui::Rect {
+    egui::Rect::from_min_max(
+        image_rect.min
+            + vec2(
+                (sub.x - sheet.x) as f32 * scale,
+                (sub.y - sheet.y) as f32 * scale,
             ),
-            FontId::proportional(13.0),
-            look::muted(ui),
+        image_rect.min
+            + vec2(
+                (sub.x - sheet.x + sub.w as i32) as f32 * scale,
+                (sub.y - sheet.y + sub.h as i32) as f32 * scale,
+            ),
+    )
+}
+
+fn image_screen_pos(
+    point: [f32; 2],
+    image_rect: egui::Rect,
+    bounds: PixelRect,
+    scale: f32,
+) -> egui::Pos2 {
+    pos2(
+        image_rect.min.x + (point[0] - bounds.x as f32) * scale,
+        image_rect.min.y + (point[1] - bounds.y as f32) * scale,
+    )
+}
+
+/// Starts a brush or eraser stroke on the active raster. Returns `None` when
+/// the tool is not a stroke tool, the point is off the sheet, or a pixel
+/// selection excludes the point (so an accidental click outside a marquee does
+/// not leave an empty undo step).
+fn begin_image_stroke(
+    doc: &mut CanvasDoc,
+    point: (f32, f32),
+    paint: &ImagePaintContext,
+) -> Option<StrokeSession> {
+    if !paint.tool.paints() {
+        return None;
+    }
+    let x = point.0.floor() as i32;
+    let y = point.1.floor() as i32;
+    if x < 0 || y < 0 || x >= doc.width as i32 || y >= doc.height as i32 {
+        return None;
+    }
+    if !doc.selection.is_empty() && doc.selection.sample(x, y) == 0 {
+        return None;
+    }
+    let mode = if paint.tool == ImageTool::Brush {
+        StrokeMode::Brush(paint.color)
+    } else {
+        StrokeMode::Eraser(EraserMode::Brush)
+    };
+    StrokeSession::begin(doc, point, mode, paint.brush.sanitized())
+}
+
+/// Flood-fills the active raster at a document point with the chosen colour.
+/// The engine clips the fill to the current pixel selection and records one
+/// undo step itself.
+fn fill_image_at(doc: &mut CanvasDoc, point: (f32, f32), paint: &ImagePaintContext) -> bool {
+    let x = point.0.floor() as i32;
+    let y = point.1.floor() as i32;
+    doc.foreground = paint.color;
+    apply_paint_bucket(
+        doc,
+        x,
+        y,
+        GradientSettings {
+            bucket_tolerance: paint.fill_tolerance,
+            bucket_contiguous: paint.fill_contiguous,
+            opacity: paint.fill_opacity.clamp(0.0, 1.0),
+            ..GradientSettings::default()
+        },
+    )
+}
+
+fn apply_image_marquee(
+    doc: &mut CanvasDoc,
+    start: [f32; 2],
+    current: [f32; 2],
+    op: SelectionOp,
+    bounds: PixelRect,
+) -> bool {
+    let rect = marquee_pixel_rect(start, current, bounds);
+    if rect.is_empty() {
+        return false;
+    }
+    doc.apply_marquee(MarqueeMode::Rectangular, rect, op);
+    true
+}
+
+fn marquee_pixel_rect(start: [f32; 2], current: [f32; 2], bounds: PixelRect) -> PixelRect {
+    let left = start[0].min(current[0]).floor() as i32;
+    let top = start[1].min(current[1]).floor() as i32;
+    let right = start[0].max(current[0]).ceil() as i32;
+    let bottom = start[1].max(current[1]).ceil() as i32;
+    let x = left.max(bounds.x);
+    let y = top.max(bounds.y);
+    let right = right.min(bounds.x + bounds.w as i32);
+    let bottom = bottom.min(bounds.y + bounds.h as i32);
+    if right <= x || bottom <= y {
+        PixelRect::EMPTY
+    } else {
+        PixelRect::new(x, y, (right - x) as u32, (bottom - y) as u32)
+    }
+}
+
+fn clamp_image_pan(pan: egui::Vec2, image_size: egui::Vec2, area: egui::Rect) -> egui::Vec2 {
+    let max_x = ((image_size.x + area.width()) * 0.5 - 40.0).max(0.0);
+    let max_y = ((image_size.y + area.height()) * 0.5 - 40.0).max(0.0);
+    vec2(pan.x.clamp(-max_x, max_x), pan.y.clamp(-max_y, max_y))
+}
+
+/// Draws the active image layer as pixels, rather than the cutter paths, while
+/// the Image page is open. This is what makes an adjustment visible before the
+/// image is traced.
+fn paint_image_editor(
+    ui: &mut egui::Ui,
+    doc: &mut CanvasDoc,
+    document_epoch: u64,
+    content_bounds: Option<PixelRect>,
+    preview: LiveImagePreview<'_>,
+    paint: ImagePaintContext,
+    cache: &mut ImagePreview,
+) -> ImageEditOutcome {
+    let id = doc.active_layer_id;
+    let Some(layer) = doc.layer(id) else {
+        paint_image_message(ui, "No image layer is selected.");
+        return ImageEditOutcome::default();
+    };
+    if !matches!(layer.kind, LayerKind::Raster(_)) {
+        paint_image_message(ui, "Select an image layer to edit its pixels.");
+        return ImageEditOutcome::default();
+    }
+    let (outer, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    let painter = ui.painter_at(outer);
+    painter.rect_filled(outer, 0, look::canvas_bg(ui));
+    let name = short_layer_name(&layer.name);
+    painter.text(
+        outer.min + vec2(18.0, 10.0),
+        Align2::LEFT_TOP,
+        format!("Image · {name}"),
+        FontId::proportional(18.0),
+        look::text(ui),
+    );
+    let control_hint = match paint.tool {
+        ImageTool::Select => "drag select · Shift adds · Alt subtracts",
+        ImageTool::Brush => "drag to paint · [ and ] resize the brush",
+        ImageTool::Eraser => "drag to erase · [ and ] resize the eraser",
+        ImageTool::Eyedropper => "click to sample a colour",
+        ImageTool::Fill => "click to flood-fill a matching area",
+    };
+    painter.text(
+        outer.min + vec2(18.0, 34.0),
+        Align2::LEFT_TOP,
+        format!(
+            "{} · {control_hint} · scroll zoom · Space/middle-drag pan",
+            paint.tool.label()
+        ),
+        FontId::proportional(12.0),
+        look::muted(ui),
+    );
+    if preview.document.is_some() {
+        let reduced = preview
+            .bounds
+            .zip(content_bounds)
+            .is_some_and(|(preview, real)| preview != real);
+        painter.text(
+            pos2(outer.max.x - 18.0, outer.min.y + 12.0),
+            Align2::RIGHT_TOP,
+            if reduced {
+                "LIVE PREVIEW · REDUCED"
+            } else {
+                "LIVE PREVIEW"
+            },
+            FontId::proportional(12.0),
+            look::accent(ui),
         );
     }
+
+    // The canvas is the whole sheet, not the tight non-transparent bounds of
+    // the active layer. A stable document-space viewport lets a stroke paint
+    // into transparent margins, keeps the view still across the first dab, and
+    // stops erasing the edge from re-fitting the artwork on release.
+    let bounds = PixelRect::new(0, 0, doc.width, doc.height);
+    let preview_display_bounds = content_bounds.unwrap_or(bounds);
+    let area = egui::Rect::from_min_max(outer.min + vec2(24.0, 58.0), outer.max - vec2(24.0, 42.0));
+    if area.width() <= 1.0 || area.height() <= 1.0 {
+        return ImageEditOutcome::default();
+    }
+    if cache
+        .key
+        .as_ref()
+        .is_some_and(|key| key.layer != id || key.document != document_epoch)
+    {
+        cache.finish_stroke(doc);
+        cache.zoom = None;
+        cache.pan = egui::Vec2::ZERO;
+        cache.marquee = None;
+    }
+    if paint.tool != ImageTool::Select {
+        cache.marquee = None;
+    }
+    let fit_scale = (area.width() / bounds.w.max(1) as f32)
+        .min(area.height() / bounds.h.max(1) as f32)
+        .clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM);
+
+    let fit_button =
+        egui::Rect::from_min_size(pos2(area.max.x - 98.0, area.min.y + 8.0), vec2(42.0, 20.0));
+    let actual_button =
+        egui::Rect::from_min_size(pos2(area.max.x - 52.0, area.min.y + 8.0), vec2(44.0, 20.0));
+    let fit_clicked = ui
+        .interact(fit_button, ui.scope_id().with("image_fit"), Sense::click())
+        .on_hover_text("Fit the whole sheet in the window")
+        .clicked();
+    let actual_clicked = ui
+        .interact(
+            actual_button,
+            ui.scope_id().with("image_actual"),
+            Sense::click(),
+        )
+        .on_hover_text("Show the image at one screen point per pixel")
+        .clicked();
+    if fit_clicked {
+        cache.zoom = None;
+        cache.pan = egui::Vec2::ZERO;
+        cache.marquee = None;
+    }
+    if actual_clicked {
+        cache.zoom = Some(1.0);
+        cache.pan = egui::Vec2::ZERO;
+        cache.marquee = None;
+    }
+
+    let pointer_over_canvas = ui
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|pointer| {
+            area.contains(pointer)
+                && !fit_button.contains(pointer)
+                && !actual_button.contains(pointer)
+        });
+    if response.hovered() && pointer_over_canvas {
+        let (pinch, wheel) = ui.input(|input| {
+            (
+                input.zoom_delta(),
+                input.smooth_scroll_delta.y + input.smooth_scroll_delta.x * 0.25,
+            )
+        });
+        let factor = if (pinch - 1.0).abs() > 1.0e-3 {
+            pinch
+        } else {
+            (wheel * 0.0025).exp()
+        };
+        if (factor - 1.0).abs() > 1.0e-4 {
+            let old_scale = cache.zoom.unwrap_or(fit_scale);
+            let old_size = vec2(bounds.w as f32, bounds.h as f32) * old_scale;
+            let old_rect = egui::Rect::from_center_size(area.center() + cache.pan, old_size);
+            let pointer = ui
+                .input(|input| input.pointer.hover_pos())
+                .unwrap_or(area.center());
+            let source = (pointer - old_rect.min) / old_scale;
+            let new_scale = (old_scale * factor).clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM);
+            if (new_scale - old_scale).abs() > f32::EPSILON {
+                let desired_min = pointer - source * new_scale;
+                let desired_center =
+                    desired_min + vec2(bounds.w as f32, bounds.h as f32) * new_scale * 0.5;
+                cache.zoom = Some(new_scale);
+                cache.pan = desired_center - area.center();
+            }
+        }
+    }
+    let space_down = ui.input(|input| input.key_down(egui::Key::Space));
+    let panning = response.dragged_by(egui::PointerButton::Middle)
+        || (space_down && response.dragged_by(egui::PointerButton::Primary));
+    if panning {
+        cache.zoom.get_or_insert(fit_scale);
+        cache.pan += response.drag_delta();
+        cache.marquee = None;
+    }
+    if cache.zoom.is_none() {
+        cache.pan = egui::Vec2::ZERO;
+    }
+    let scale = cache
+        .zoom
+        .unwrap_or(fit_scale)
+        .clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM);
+    let image_size = vec2(bounds.w as f32, bounds.h as f32) * scale;
+    if cache.zoom.is_some() {
+        cache.pan = clamp_image_pan(cache.pan, image_size, area);
+    }
+    let image_rect = egui::Rect::from_center_size(area.center() + cache.pan, image_size);
+    let area_painter = ui.painter_at(area);
+    paint_checkerboard(&area_painter, image_rect, area);
+
+    // Keep the bytes moving under the cursor, not the blank window around it.
+    if response.hovered() && panning {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if response.hovered() && space_down {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    } else if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+
+    let paint_proxy = cache.stroke.is_some();
+    // A full-size preview document can be composited across the whole sheet; a
+    // reduced proxy only covers the active layer's content and is mapped there.
+    let preview_full_sheet = preview.document.is_some_and(|preview_doc| {
+        preview_doc.width == doc.width && preview_doc.height == doc.height
+    });
+    let texture_bounds = if preview_full_sheet {
+        bounds
+    } else {
+        preview.bounds.unwrap_or(bounds)
+    };
+    let key = ImagePreviewKey {
+        document: document_epoch,
+        layer: id,
+        // While a preview is up, its own revision drives the texture. Selection
+        // changes bump the real history and must not decode the old preview a
+        // second time before the next preview frame arrives. A live stroke
+        // mutates tiles before it reaches history, so it carries its own
+        // revision as well.
+        revision: if preview.document.is_some() {
+            0
+        } else {
+            doc.history.revision()
+        },
+        paint: cache.live_revision,
+        paint_proxy,
+        preview: preview.revision,
+        // The base texture covers the whole sheet. A proxy preview covers only
+        // the content rectangle it replaces; a full preview covers the sheet.
+        bounds: texture_bounds,
+    };
+    if cache.key != Some(key) {
+        cache.key = Some(key);
+        let pixels_doc = preview.document.unwrap_or(doc);
+        let pixels_bounds = texture_bounds;
+        let preview_image = if paint_proxy {
+            raster_preview_image_with_limit(pixels_doc, id, pixels_bounds, PAINT_PREVIEW_MAX_PIXELS)
+        } else {
+            raster_preview_image(pixels_doc, id, pixels_bounds)
+        };
+        match preview_image {
+            Some(image) => {
+                if let Some(texture) = cache.texture.as_mut() {
+                    texture.set(image, egui::TextureOptions::LINEAR);
+                } else {
+                    cache.texture = Some(ui.ctx().load_texture(
+                        "cutbear_image_editor",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            None => {
+                cache.texture = None;
+            }
+        }
+    }
+    if let Some(texture) = &cache.texture {
+        // The base texture is the full sheet. A live adjustment preview is a
+        // different document (and often a reduced proxy), so it belongs over
+        // the layer's content rectangle rather than stretched over the sheet.
+        let mesh_rect = if preview.document.is_some() && !preview_full_sheet {
+            image_sub_rect(preview_display_bounds, bounds, image_rect, scale)
+        } else {
+            image_rect
+        };
+        let mut mesh = egui::Mesh::with_texture(texture.id());
+        mesh.add_rect_with_uv(
+            mesh_rect,
+            egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        area_painter.add(egui::Shape::mesh(mesh));
+    }
+    area_painter.rect_stroke(
+        image_rect,
+        CornerRadius::same(1),
+        Stroke::new(1.0, look::border(ui)),
+        egui::StrokeKind::Inside,
+    );
+
+    if !doc.selection.is_empty() {
+        // Draw the real contour, not its bounding box: an added or subtracted
+        // marquee can be L-shaped or have islands, and the outline must show
+        // exactly which pixels the next edit will affect.
+        let runs = doc.selection.contour_runs();
+        if runs.is_empty() {
+            let selection = doc.selection.bounds();
+            let selected = egui::Rect::from_min_max(
+                image_screen_pos(
+                    [selection.x as f32, selection.y as f32],
+                    image_rect,
+                    bounds,
+                    scale,
+                ),
+                image_screen_pos(
+                    [
+                        (selection.x + selection.w as i32) as f32,
+                        (selection.y + selection.h as i32) as f32,
+                    ],
+                    image_rect,
+                    bounds,
+                    scale,
+                ),
+            );
+            area_painter.rect_stroke(
+                selected,
+                CornerRadius::ZERO,
+                Stroke::new(1.5, look::accent(ui)),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            for ([x1, y1], [x2, y2]) in runs {
+                let from = image_screen_pos([*x1 as f32, *y1 as f32], image_rect, bounds, scale);
+                let to = image_screen_pos([*x2 as f32, *y2 as f32], image_rect, bounds, scale);
+                area_painter
+                    .line_segment([from, to], Stroke::new(3.0, Color32::from_black_alpha(140)));
+                area_painter.line_segment([from, to], Stroke::new(1.5, look::accent(ui)));
+            }
+        }
+        let selection = doc.selection.bounds();
+        let label_at = image_screen_pos(
+            [selection.x as f32, selection.y as f32],
+            image_rect,
+            bounds,
+            scale,
+        );
+        area_painter.text(
+            label_at + vec2(4.0, 4.0),
+            Align2::LEFT_TOP,
+            "selection",
+            FontId::proportional(11.0),
+            look::accent(ui),
+        );
+    }
+
+    let mut outcome = ImageEditOutcome::default();
+    let over_controls = fit_button.union(actual_button).contains(
+        ui.input(|input| input.pointer.interact_pos())
+            .unwrap_or(egui::Pos2::ZERO),
+    );
+    let pointer = ui.input(|input| input.pointer.interact_pos());
+    let primary_pressed = ui.input(|input| input.pointer.primary_pressed());
+    let primary_released = ui.input(|input| input.pointer.primary_released());
+    let primary_down = ui.input(|input| input.pointer.primary_down());
+    let painting_allowed = preview.document.is_none();
+    if primary_pressed
+        && !space_down
+        && painting_allowed
+        && !over_controls
+        && pointer.is_some_and(|pointer| area.contains(pointer) && image_rect.contains(pointer))
+    {
+        let pointer = pointer.expect("the pointer is inside the canvas");
+        let point = image_source_pos(pointer, image_rect, bounds, scale);
+        match paint.tool {
+            ImageTool::Select => {
+                let op = ui.input(|input| {
+                    if input.modifiers.shift {
+                        SelectionOp::Add
+                    } else if input.modifiers.alt {
+                        SelectionOp::Subtract
+                    } else {
+                        SelectionOp::Replace
+                    }
+                });
+                cache.marquee = Some(ImageMarquee {
+                    start: point,
+                    current: point,
+                    op,
+                });
+            }
+            ImageTool::Brush | ImageTool::Eraser => {
+                // A previous stroke should already have ended on release; if
+                // focus was stolen mid-stroke, commit it before starting anew.
+                cache.finish_stroke(doc);
+                cache.stroke = begin_image_stroke(doc, (point[0], point[1]), &paint);
+                if cache.stroke.is_some() {
+                    cache.live_revision = cache.live_revision.wrapping_add(1);
+                } else {
+                    outcome.notice = Some(if doc.selection.is_empty() {
+                        "The brush could not paint here — choose a raster layer and try again"
+                            .to_string()
+                    } else {
+                        "No pixels changed: the pixel selection does not cover that point"
+                            .to_string()
+                    });
+                }
+            }
+            ImageTool::Eyedropper => {
+                let x = point[0].floor() as i32;
+                let y = point[1].floor() as i32;
+                if let Some(color) = doc.sample_composite_color(x, y, paint.sample_size.radius()) {
+                    outcome.picked_color = Some(color);
+                }
+            }
+            ImageTool::Fill => {
+                if fill_image_at(doc, (point[0], point[1]), &paint) {
+                    cache.live_revision = cache.live_revision.wrapping_add(1);
+                    outcome.committed = true;
+                } else {
+                    outcome.notice = Some(
+                        "No pixels changed: check the pixel selection and tolerance, or pick a different fill colour"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    if paint.tool == ImageTool::Select {
+        if let Some(marquee) = &mut cache.marquee {
+            if !space_down
+                && response.dragged_by(egui::PointerButton::Primary)
+                && let Some(pointer) = pointer
+            {
+                marquee.current = image_source_pos(pointer, image_rect, bounds, scale);
+            }
+            let preview_rect = egui::Rect::from_two_pos(
+                image_screen_pos(marquee.start, image_rect, bounds, scale),
+                image_screen_pos(marquee.current, image_rect, bounds, scale),
+            );
+            area_painter.rect_filled(
+                preview_rect.intersect(area),
+                CornerRadius::ZERO,
+                look::accent(ui).gamma_multiply(0.18),
+            );
+            area_painter.rect_stroke(
+                preview_rect.intersect(area),
+                CornerRadius::ZERO,
+                Stroke::new(1.0, look::accent(ui)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if !space_down
+            && response.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(marquee) = cache.marquee.take()
+        {
+            apply_image_marquee(doc, marquee.start, marquee.current, marquee.op, bounds);
+        }
+        if response.clicked_by(egui::PointerButton::Primary)
+            && !space_down
+            && !over_controls
+            && pointer.is_some_and(|pointer| area.contains(pointer))
+        {
+            cache.marquee = None;
+            doc.deselect();
+        }
+    }
+
+    if let Some(stroke) = cache.stroke.as_mut()
+        && !space_down
+        && response.dragged_by(egui::PointerButton::Primary)
+        && let Some(pointer) = pointer
+    {
+        let point = image_source_pos(pointer, image_rect, bounds, scale);
+        stroke.continue_to(doc, (point[0], point[1]));
+        cache.live_revision = cache.live_revision.wrapping_add(1);
+    }
+    if (primary_released || !primary_down || space_down) && cache.stroke.is_some() {
+        cache.finish_stroke(doc);
+        outcome.committed = true;
+    }
+
+    for (rect, label) in [(fit_button, "Fit"), (actual_button, "100%")] {
+        let hovered = ui
+            .input(|input| input.pointer.hover_pos())
+            .is_some_and(|pointer| rect.contains(pointer));
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(3),
+            if hovered {
+                look::well_bg(ui)
+            } else {
+                look::bar_bg(ui)
+            },
+        );
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0, look::border(ui)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(11.0),
+            look::text(ui),
+        );
+    }
+    let zoom_percent = scale * 100.0;
+    let zoom_label = if zoom_percent < 1.0 {
+        format!("{zoom_percent:.1}%")
+    } else {
+        format!("{zoom_percent:.0}%")
+    };
+    let zoom_rect = egui::Rect::from_min_size(area.min + vec2(8.0, 8.0), vec2(52.0, 20.0));
+    painter.rect_filled(zoom_rect, CornerRadius::same(3), look::bar_bg(ui));
+    painter.text(
+        zoom_rect.center(),
+        Align2::CENTER_CENTER,
+        zoom_label,
+        FontId::proportional(11.0),
+        look::muted(ui),
+    );
+
+    if paint.tool.paints()
+        && !panning
+        && preview.document.is_none()
+        && !over_controls
+        && let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
+        && area.contains(pointer)
+        && image_rect.contains(pointer)
+    {
+        let radius = (paint.brush.diameter * scale * 0.5).max(1.0);
+        area_painter.circle_stroke(
+            pointer,
+            radius + 1.0,
+            Stroke::new(2.0, Color32::from_rgba_unmultiplied(0, 0, 0, 190)),
+        );
+        area_painter.circle_stroke(pointer, radius, Stroke::new(1.0, Color32::WHITE));
+        area_painter.circle_filled(pointer, 1.0, Color32::WHITE);
+    }
+
+    painter.text(
+        pos2(outer.min.x + 18.0, outer.max.y - 24.0),
+        Align2::LEFT_TOP,
+        format!(
+            "{} × {} px · {:.0} dpi · {} · finish in Cut when the pixels are final",
+            bounds.w,
+            bounds.h,
+            doc.dpi,
+            paint.tool.label()
+        ),
+        FontId::proportional(12.0),
+        look::muted(ui),
+    );
+    outcome
+}
+
+fn paint_image_message(ui: &mut egui::Ui, message: &str) {
+    let (outer, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    let painter = ui.painter_at(outer);
+    painter.rect_filled(outer, 0, look::canvas_bg(ui));
+    painter.text(
+        outer.center(),
+        Align2::CENTER_CENTER,
+        message,
+        FontId::proportional(15.0),
+        look::muted(ui),
+    );
+}
+
+fn paint_checkerboard(painter: &egui::Painter, rect: egui::Rect, clip: egui::Rect) {
+    const TILE: f32 = 16.0;
+    let visible = rect.intersect(clip);
+    if visible.width() <= 0.0 || visible.height() <= 0.0 {
+        return;
+    }
+    // Start at the visible corner, not the image corner: a 32x zoom would
+    // otherwise queue millions of off-screen squares every frame.
+    let first_column = ((visible.min.x - rect.min.x) / TILE).floor() as i64;
+    let last_column = ((visible.max.x - rect.min.x) / TILE).ceil() as i64;
+    let first_row = ((visible.min.y - rect.min.y) / TILE).floor() as i64;
+    let last_row = ((visible.max.y - rect.min.y) / TILE).ceil() as i64;
+    for row in first_row..last_row {
+        for column in first_column..last_column {
+            let tile = egui::Rect::from_min_size(
+                rect.min + vec2(column as f32 * TILE, row as f32 * TILE),
+                vec2(TILE, TILE),
+            )
+            .intersect(visible);
+            if tile.width() <= 0.0 || tile.height() <= 0.0 {
+                continue;
+            }
+            let color = if (row + column).rem_euclid(2) == 0 {
+                Color32::from_rgb(62, 62, 66)
+            } else {
+                Color32::from_rgb(45, 45, 49)
+            };
+            painter.rect_filled(tile, 0, color);
+        }
+    }
+}
+
+fn preview_step_for(width: u32, height: u32, max_pixels: u64) -> u32 {
+    let width = width.max(1);
+    let height = height.max(1);
+    let mut step = width
+        .max(height)
+        .div_ceil(IMAGE_PREVIEW_MAX_DIMENSION)
+        .max(1);
+    loop {
+        let pixels = width.div_ceil(step) as u64 * height.div_ceil(step) as u64;
+        if pixels <= max_pixels {
+            return step;
+        }
+        step += 1;
+    }
+}
+
+/// The Image page shows the engine's real composite, not just the active
+/// raster: visibility, opacity, blend modes, masks, groups, vector layers and
+/// adjustment layers all match what the cutter and eyedropper see. A
+/// transparent Paint layer therefore reveals the photo beneath it.
+fn raster_preview_image(
+    doc: &CanvasDoc,
+    id: LayerId,
+    bounds: PixelRect,
+) -> Option<egui::ColorImage> {
+    raster_preview_image_with_limit(doc, id, bounds, IMAGE_PREVIEW_MAX_PIXELS)
+}
+
+fn raster_preview_image_with_limit(
+    doc: &CanvasDoc,
+    id: LayerId,
+    bounds: PixelRect,
+    max_pixels: u64,
+) -> Option<egui::ColorImage> {
+    doc.layer(id)?;
+    if bounds.w == 0 || bounds.h == 0 {
+        return None;
+    }
+
+    // The compositor works tile by tile, so request every tile the preview
+    // covers and assemble their clamped sub-rects into one straight-alpha
+    // image. A reduced preview samples that composite instead of duplicating
+    // the layer stack at a smaller size; that is what keeps opacity, masks and
+    // blend modes in the live canvas.
+    let mut requests = Vec::new();
+    let first = TileCoord::from_pixel(bounds.x, bounds.y);
+    let last = TileCoord::from_pixel(
+        bounds.x + bounds.w as i32 - 1,
+        bounds.y + bounds.h as i32 - 1,
+    );
+    for ty in first.ty..=last.ty {
+        for tx in first.tx..=last.tx {
+            let coord = TileCoord::new(tx, ty);
+            let tile = coord.pixel_rect();
+            let clipped = tile.intersect(bounds);
+            if clipped.is_empty() {
+                continue;
+            }
+            let (origin_x, origin_y) = coord.pixel_origin();
+            requests.push((
+                coord,
+                PixelRect::new(
+                    clipped.x - origin_x,
+                    clipped.y - origin_y,
+                    clipped.w,
+                    clipped.h,
+                ),
+            ));
+        }
+    }
+    let results = composite_tiles_parallel(doc, &requests);
+    let stride = bounds.w as usize * 4;
+    let mut composite = vec![0u8; stride * bounds.h as usize];
+    for (coord, local, bytes) in results {
+        let (origin_x, origin_y) = coord.pixel_origin();
+        let dest_x = (origin_x + local.x - bounds.x) as usize;
+        let dest_y = (origin_y + local.y - bounds.y) as usize;
+        let row_bytes = local.w as usize * 4;
+        for row in 0..local.h as usize {
+            let source = row * row_bytes;
+            let destination = (dest_y + row) * stride + dest_x * 4;
+            if let (Some(source), Some(destination)) = (
+                bytes.get(source..source + row_bytes),
+                composite.get_mut(destination..destination + row_bytes),
+            ) {
+                destination.copy_from_slice(source);
+            }
+        }
+    }
+
+    let step = preview_step_for(bounds.w, bounds.h, max_pixels);
+    if step == 1 {
+        return Some(egui::ColorImage::from_rgba_unmultiplied(
+            [bounds.w as usize, bounds.h as usize],
+            &composite,
+        ));
+    }
+    let width = bounds.w.div_ceil(step) as usize;
+    let height = bounds.h.div_ceil(step) as usize;
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height as u32 {
+        for x in 0..width as u32 {
+            let source_x = (x * step + step / 2).min(bounds.w - 1) as usize;
+            let source_y = (y * step + step / 2).min(bounds.h - 1) as usize;
+            let index = source_y * stride + source_x * 4;
+            rgba.extend_from_slice(&composite[index..index + 4]);
+        }
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [width, height],
+        &rgba,
+    ))
+}
+
+/// The drawn bounds of a path or type layer, in document pixels. The bounds
+/// follow the vector transform and use the Bezier control hull, which is close
+/// enough to pick an object without flattening every curve on each frame.
+fn object_bounds(doc: &CanvasDoc, id: LayerId) -> Option<[f32; 4]> {
+    object_layer_bounds(doc.layer(id)?)
+}
+
+fn object_layer_bounds(layer: &Layer) -> Option<[f32; 4]> {
+    if let Some(text) = layer.as_text() {
+        let [x, y] = text.pos;
+        let [_, _, width, height] = text.bounds;
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        return Some([x, y, x + width, y + height]);
+    }
+    let vector = layer.as_vector()?;
+    let VectorContent::Path { path, .. } = &vector.content else {
+        return None;
+    };
+    let mut bounds = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for subpath in &path.subpaths {
+        for anchor in &subpath.points {
+            for point in [anchor.pos, anchor.handle_in, anchor.handle_out] {
+                let point = vector.transform.transform_point(point);
+                bounds[0] = bounds[0].min(point[0]);
+                bounds[1] = bounds[1].min(point[1]);
+                bounds[2] = bounds[2].max(point[0]);
+                bounds[3] = bounds[3].max(point[1]);
+            }
+        }
+    }
+    (bounds[0] <= bounds[2]).then_some(bounds)
+}
+
+/// Picks the topmost visible path or type object under a document point. The
+/// layer stack is top-first, and groups are searched before their siblings so
+/// a click selects the actual shape rather than its folder.
+fn pick_object(doc: &CanvasDoc, point: [f32; 2], placement: Placement) -> Option<LayerId> {
+    /// Whether the layer paints the pixel under the pointer. Vector, type and
+    /// image layers all keep rendered tiles, so this respects holes, letter
+    /// shapes and transparent margins instead of selecting a whole bounding
+    /// box.
+    fn paints_at(layer: &Layer, x: f32, y: f32) -> Option<bool> {
+        if let Some(raster) = layer.as_raster() {
+            return Some(
+                raster
+                    .tiles
+                    .get_pixel(
+                        x.round() as i32 - raster.offset_x,
+                        y.round() as i32 - raster.offset_y,
+                    )
+                    .a
+                    > 0,
+            );
+        }
+        if let Some(vector) = layer.as_vector() {
+            return Some(
+                vector
+                    .cached_tiles
+                    .get_pixel(x.round() as i32, y.round() as i32)
+                    .a
+                    > 0,
+            );
+        }
+        if let Some(text) = layer.as_text() {
+            return Some(
+                text.cached_tiles
+                    .get_pixel(x.round() as i32, y.round() as i32)
+                    .a
+                    > 0,
+            );
+        }
+        None
+    }
+
+    fn pick_in(layers: &[Layer], point: [f32; 2], placement: Placement) -> Option<LayerId> {
+        // The document stack is bottom-to-top, so the last matching layer is
+        // the one drawn on top.
+        for layer in layers.iter().rev() {
+            if !layer.visible {
+                continue;
+            }
+            if let LayerKind::Group(group) = &layer.kind {
+                if let Some(id) = pick_in(&group.children, point, placement) {
+                    return Some(id);
+                }
+                continue;
+            }
+            let bounds = object_layer_bounds(layer);
+            for copy_y in 0..placement.copies_y {
+                for copy_x in 0..placement.copies_x {
+                    let [x, y] = placement.inverse(point, copy_x, copy_y);
+                    match paints_at(layer, x, y) {
+                        Some(true) => return Some(layer.id),
+                        Some(false) => continue,
+                        // Layer kinds without a rendered surface keep the
+                        // bounding-box fallback.
+                        None => {}
+                    }
+                    if let Some(bounds) = bounds
+                        && x >= bounds[0]
+                        && x <= bounds[2]
+                        && y >= bounds[1]
+                        && y <= bounds[3]
+                    {
+                        return Some(layer.id);
+                    }
+                }
+            }
+        }
+        None
+    }
+    pick_in(&doc.layers, point, placement)
 }
 
 /// Vertices to draw for the full path, with the closing edge included for a
@@ -3557,6 +7609,104 @@ fn flatten_subpath(
     polygon
 }
 
+/// Size of the ruler strips along the top and left of the design canvas, in
+/// points. They turn the blank surround into a measured sign surface.
+const RULER_HEIGHT: f32 = 22.0;
+const RULER_WIDTH: f32 = 36.0;
+
+/// Draws physical rulers around the design canvas. Ticks follow the same
+/// mapping as the sheet, so the labels read in the project's unit even when
+/// the view is cropped around the artwork.
+fn draw_rulers(
+    ui: &egui::Ui,
+    outer: egui::Rect,
+    sheet_rect: egui::Rect,
+    view: [f32; 4],
+    units: CutUnits,
+) {
+    let painter = ui.painter();
+    let ruler_bg = look::bar_bg(ui).gamma_multiply(0.92);
+    let top = egui::Rect::from_min_max(outer.min, pos2(outer.max.x, outer.min.y + RULER_HEIGHT));
+    let left = egui::Rect::from_min_max(outer.min, pos2(outer.min.x + RULER_WIDTH, outer.max.y));
+    painter.rect_filled(top, 0.0, ruler_bg);
+    painter.rect_filled(left, 0.0, ruler_bg);
+    painter.line_segment(
+        [top.left_bottom(), top.right_bottom()],
+        Stroke::new(1.0, look::border(ui)),
+    );
+    painter.line_segment(
+        [left.right_top(), left.right_bottom()],
+        Stroke::new(1.0, look::border(ui)),
+    );
+    painter.text(
+        pos2(outer.min.x + 4.0, outer.min.y + 3.0),
+        Align2::LEFT_TOP,
+        units.label(),
+        FontId::proportional(10.0),
+        look::muted(ui),
+    );
+
+    let view_width = (view[2] - view[0]).max(0.001);
+    let view_height = (view[3] - view[1]).max(0.001);
+    let span = units.from_mm(view_width.min(view_height));
+    let target = span / 6.0;
+    let steps = [
+        0.1_f32, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0,
+    ];
+    let step_display = steps
+        .into_iter()
+        .find(|step| *step >= target)
+        .unwrap_or(1000.0);
+    let step_mm = units.to_mm(step_display);
+    let tick = Stroke::new(1.0, look::muted(ui).gamma_multiply(0.8));
+    let label_color = look::muted(ui);
+    let x_screen = |x: f32| sheet_rect.min.x + sheet_rect.width() * ((x - view[0]) / view_width);
+    let y_screen = |y: f32| sheet_rect.max.y - sheet_rect.height() * ((y - view[1]) / view_height);
+
+    let mut x = (view[0] / step_mm).ceil() * step_mm;
+    while x <= view[2] {
+        let screen_x = x_screen(x);
+        if screen_x >= outer.min.x + RULER_WIDTH && screen_x <= outer.max.x {
+            painter.line_segment(
+                [
+                    pos2(screen_x, outer.min.y + RULER_HEIGHT - 5.0),
+                    pos2(screen_x, outer.min.y + RULER_HEIGHT),
+                ],
+                tick,
+            );
+            painter.text(
+                pos2(screen_x + 2.0, outer.min.y + 2.0),
+                Align2::LEFT_TOP,
+                units.format_length_value(if x.abs() < 1e-3 { 0.0 } else { x }),
+                FontId::proportional(10.0),
+                label_color,
+            );
+        }
+        x += step_mm;
+    }
+    let mut y = (view[1] / step_mm).ceil() * step_mm;
+    while y <= view[3] {
+        let screen_y = y_screen(y);
+        if screen_y >= outer.min.y + RULER_HEIGHT && screen_y <= outer.max.y {
+            painter.line_segment(
+                [
+                    pos2(outer.min.x + RULER_WIDTH - 5.0, screen_y),
+                    pos2(outer.min.x + RULER_WIDTH, screen_y),
+                ],
+                tick,
+            );
+            painter.text(
+                pos2(outer.min.x + RULER_WIDTH - 6.0, screen_y),
+                Align2::RIGHT_CENTER,
+                units.format_length_value(if y.abs() < 1e-3 { 0.0 } else { y }),
+                FontId::proportional(10.0),
+                label_color,
+            );
+        }
+        y += step_mm;
+    }
+}
+
 /// The point at `t` along one cubic Bezier segment.
 fn cubic_at(
     start: [f32; 2],
@@ -3586,11 +7736,13 @@ fn fit_rect(available: egui::Rect, width_mm: f32, height_mm: f32) -> egui::Rect 
 
 /// Narrowest the side panels can be dragged to, in points. The layout tests in
 /// this file keep every row inside these widths.
-const DESIGN_PANEL_MIN_WIDTH: f32 = 250.0;
+pub(crate) const DESIGN_PANEL_MIN_WIDTH: f32 = 250.0;
 const CUTTER_PANEL_MIN_WIDTH: f32 = 330.0;
+/// The fixed left rail that opens the inspector pages, in points.
+const TOOL_RAIL_WIDTH: f32 = 46.0;
 /// Share of the window the panels open at, and the width that share is held to
 /// so the canvas keeps room on a wide display.
-const DESIGN_PANEL_FRACTION: f32 = 0.17;
+const DESIGN_PANEL_FRACTION: f32 = 0.19;
 const CUTTER_PANEL_FRACTION: f32 = 0.25;
 const DESIGN_PANEL_MAX_DEFAULT: f32 = 340.0;
 const CUTTER_PANEL_MAX_DEFAULT: f32 = 470.0;
@@ -3605,18 +7757,23 @@ mod tests {
             doc_path: None,
             doc_sequence: 0,
             autosave: AutosaveState::disabled(),
-            cut: CutBearState::default(),
+            cut: CutBearState::standalone(),
             status: None,
             new_project: NewProjectDialog {
                 open: true,
                 name: name.to_string(),
+                preset: CanvasPreset::Custom,
                 width,
                 height,
                 units,
+                resolution: CanvasResolution::Cut,
                 error: None,
             },
             raster_import: RasterImportDialog::default(),
+            pending_artwork: Vec::new(),
+            artwork_batch: None,
             design: DesignTools::default(),
+            canvas_tools: CanvasToolState::default(),
             queue: QueueStore::new(PathBuf::new()),
             spool: SpoolWatcher::new(None),
             print: PrintEndpoint::disabled(),
@@ -3625,9 +7782,12 @@ mod tests {
             ui: UiStore::disabled(),
             settings: UiSettings::default(),
             settings_open: false,
+            about_open: false,
             panel_epoch: 0,
             sized_to_screen: true,
-            view: AppView::Design,
+            view: AppView::Image,
+            artwork_family: ArtworkFamily::default(),
+            image_preview: ImagePreview::default(),
         }
     }
 
@@ -3689,6 +7849,451 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn the_start_page_offers_the_three_ways_to_begin() {
+        // 960 is the narrow panel the app is sized to on a 1024-wide display.
+        for width in [960.0_f32, 1400.0] {
+            let mut app = app_for_new_project("Start", 4.0, 4.0, CutUnits::Inches);
+            let drawn = bar_text(width, |ui| {
+                let _ = app.show_welcome(ui);
+            });
+            let text = drawn
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for expected in [
+                "Start a sign",
+                "New project",
+                "Open project",
+                "Load image",
+                "Recent work",
+                "Handoff & output",
+            ] {
+                assert!(
+                    text.contains(expected),
+                    "the start page at {width} is missing {expected:?}: {text}"
+                );
+            }
+            for (rect, text) in &drawn {
+                // The start page keeps a 20-point gutter on both sides.
+                assert!(
+                    rect.max.x <= width - 19.5,
+                    "{text:?} runs past the right gutter at {width}: x {}..{}",
+                    rect.min.x,
+                    rect.max.x
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_new_project_dialog_converts_its_size_into_the_current_units() {
+        let mut app = app_for_new_project("Start", 4.0, 4.0, CutUnits::Inches);
+        app.new_project = NewProjectDialog::default();
+        app.settings.units = CutUnits::Inches;
+
+        app.open_new_project_dialog();
+
+        assert!(app.new_project.open);
+        assert_eq!(app.new_project.units, CutUnits::Inches);
+        assert!(
+            (app.new_project.width - 12.0).abs() < 0.01,
+            "304.8 mm is 12 in, got {}",
+            app.new_project.width
+        );
+        assert!(
+            (app.new_project.height - 18.0).abs() < 0.01,
+            "457.2 mm is 18 in, got {}",
+            app.new_project.height
+        );
+
+        // Opening the dialog again must not convert the already-inch values.
+        let (width, height) = (app.new_project.width, app.new_project.height);
+        app.new_project.open = false;
+        app.open_new_project_dialog();
+        assert_eq!(app.new_project.width, width);
+        assert_eq!(app.new_project.height, height);
+    }
+
+    /// Picking a preset fills the canvas in the dialog's units and names a new
+    /// canvas after it; a name the operator typed is kept.
+    #[test]
+    fn a_canvas_preset_sets_its_size_and_name() {
+        let mut dialog = NewProjectDialog::default();
+        assert_eq!(dialog.preset, CanvasPreset::SmallSign);
+        assert_eq!(dialog.name, "Small sign");
+
+        dialog.apply_preset(CanvasPreset::YardSign);
+        assert_eq!(dialog.preset, CanvasPreset::YardSign);
+        assert!((dialog.width - 457.2).abs() < 0.01, "{}", dialog.width);
+        assert!((dialog.height - 609.6).abs() < 0.01, "{}", dialog.height);
+        assert_eq!(dialog.name, "Yard sign");
+
+        dialog.name = "Shop front".to_string();
+        dialog.apply_preset(CanvasPreset::Decal);
+        assert_eq!(dialog.name, "Shop front");
+        assert!((dialog.width - 101.6).abs() < 0.01, "{}", dialog.width);
+
+        // The same preset in inches keeps the real size.
+        dialog.units = CutUnits::Inches;
+        dialog.apply_preset(CanvasPreset::Banner);
+        assert!((dialog.width - 24.0).abs() < 0.01, "{}", dialog.width);
+        assert!((dialog.height - 48.0).abs() < 0.01, "{}", dialog.height);
+
+        // Custom leaves the size alone.
+        let (width, height) = (dialog.width, dialog.height);
+        dialog.apply_preset(CanvasPreset::Custom);
+        assert_eq!(dialog.preset, CanvasPreset::Custom);
+        assert_eq!((dialog.width, dialog.height), (width, height));
+    }
+
+    /// The New Project window is a canvas setup: a preset picker, the live
+    /// canvas, its size, the orientation, and the create actions.
+    #[test]
+    fn the_new_project_window_shows_the_canvas_setup() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(apply_text_styles);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(900.0, 900.0));
+        let mut app = app_for_new_project("Start", 4.0, 4.0, CutUnits::Millimeters);
+        app.new_project = NewProjectDialog::default();
+        app.new_project.open = true;
+        let input = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        // A window learns its size on its first frame, so measure it twice.
+        let mut warmup = ctx.run_pass(input.clone(), |ctx| app.show_new_project_dialog(ctx));
+        warmup.textures_delta.clear();
+        let mut output = ctx.run_pass(input, |ctx| app.show_new_project_dialog(ctx));
+        let labels: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) => Some(shape.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+
+        for expected in [
+            "Name",
+            "Preset",
+            "Width",
+            "Detail",
+            "Orientation",
+            "Create",
+            "Cancel",
+        ] {
+            assert!(
+                labels.iter().any(|label| label == expected),
+                "the canvas setup is missing {expected:?}: {labels:?}"
+            );
+        }
+        assert!(
+            labels.iter().any(|label| label.contains("Small sign")),
+            "the canvas setup does not name its preset: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("304.8 x 457.2 mm")),
+            "the canvas preview does not show its size: {labels:?}"
+        );
+    }
+
+    /// A new canvas is created at the preset's physical size and opens on the
+    /// Image screen with the inspector on Layers.
+    #[test]
+    fn a_new_canvas_is_created_at_the_preset_size_on_the_image_screen() {
+        let mut app = app_for_new_project("Start", 4.0, 4.0, CutUnits::Millimeters);
+        app.new_project = NewProjectDialog::default();
+        app.new_project.resolution = CanvasResolution::Cut;
+
+        app.create_new_project();
+
+        let doc = app.doc.as_ref().expect("a canvas");
+        assert_eq!((doc.width, doc.height), (305, 457));
+        assert_eq!(doc.dpi, 25.4);
+        assert_eq!(doc.name, "Small sign");
+        assert_eq!(app.view, AppView::Image);
+        assert_eq!(app.design.current_tab(), InspectorTab::Layers);
+    }
+
+    /// The default canvas carries four pixels per millimetre, so photo detail
+    /// survives the physical size instead of being shrunk to one pixel a
+    /// millimetre.
+    #[test]
+    fn the_default_canvas_keeps_photo_detail() {
+        let mut app = app_for_new_project("Start", 4.0, 4.0, CutUnits::Millimeters);
+        app.new_project = NewProjectDialog::default();
+        assert_eq!(app.new_project.resolution, CanvasResolution::Detail);
+
+        app.create_new_project();
+
+        let doc = app.doc.as_ref().expect("a canvas");
+        assert_eq!((doc.width, doc.height), (1219, 1829));
+        assert!((doc.dpi - 101.6).abs() < 0.01, "dpi {}", doc.dpi);
+    }
+
+    /// Every preset fits the default detail, so the picker never offers a
+    /// canvas the guard would refuse.
+    #[test]
+    fn every_preset_fits_the_default_resolution() {
+        for preset in CanvasPreset::ALL {
+            let mut dialog = NewProjectDialog::default();
+            dialog.apply_preset(preset);
+            assert!(
+                dialog.resolution_error().is_none(),
+                "{} does not fit {}: {:?}",
+                preset.label(),
+                dialog.resolution.label(),
+                dialog.resolution_error()
+            );
+        }
+    }
+
+    /// A large preset at a high resolution is refused instead of allocating an
+    /// enormous canvas, and the dialog says why.
+    #[test]
+    fn a_canvas_beyond_the_pixel_budget_is_refused() {
+        let mut dialog = NewProjectDialog::default();
+        dialog.apply_preset(CanvasPreset::Banner);
+        dialog.resolution = CanvasResolution::Photo;
+        assert_eq!(dialog.canvas_px(), Some((4877, 9754)));
+        assert!(
+            dialog
+                .resolution_error()
+                .is_some_and(|error| error.contains("MP")),
+            "unexpected error: {:?}",
+            dialog.resolution_error()
+        );
+
+        // The same banner at the default detail fits.
+        dialog.resolution = CanvasResolution::Detail;
+        assert!(dialog.resolution_error().is_none());
+
+        // The guard also refuses an edge past the canvas model's limit.
+        dialog.apply_preset(CanvasPreset::Custom);
+        dialog.width = 200.0;
+        dialog.height = 3_000.0;
+        dialog.resolution = CanvasResolution::Photo;
+        assert!(
+            dialog
+                .resolution_error()
+                .is_some_and(|error| error.contains("16384")),
+            "unexpected error: {:?}",
+            dialog.resolution_error()
+        );
+
+        let mut app = app_for_new_project("Start", 4.0, 4.0, CutUnits::Millimeters);
+        app.new_project = dialog;
+        app.create_new_project();
+        assert!(app.doc.is_none());
+        assert!(app.new_project.error.is_some());
+    }
+
+    /// A new project opens on the pixel canvas with the brush chosen, so the
+    /// first drag paints instead of selecting or doing nothing.
+    #[test]
+    fn a_new_project_opens_ready_to_paint() {
+        let mut app = app_for_new_project("Draw", 4.0, 4.0, CutUnits::Millimeters);
+        app.create_new_project();
+
+        assert_eq!(app.view, AppView::Image);
+        assert_eq!(app.design.image_tool(), ImageTool::Brush);
+        assert!(app.image_editor_open(), "the pixel canvas is up");
+
+        let mut doc = app.doc.take().expect("a canvas");
+        let mut paint = app.design.paint_context();
+        paint.tool = ImageTool::Brush;
+        let (x, y) = (doc.width as f32 * 0.5, doc.height as f32 * 0.5);
+        let stroke = begin_image_stroke(&mut doc, (x, y), &paint)
+            .expect("the new sheet is paintable without adding a layer first");
+        stroke.finish(&mut doc);
+        let pixel = doc
+            .active_layer()
+            .and_then(|layer| layer.as_raster())
+            .expect("the raster layer")
+            .tiles
+            .get_pixel(x as i32, y as i32);
+        assert_eq!(
+            pixel.a, 255,
+            "the first stroke leaves paint on the new sheet"
+        );
+        app.doc = Some(doc);
+    }
+
+    /// The rectangle the artwork canvas drew its texture into, read back from
+    /// the frame so a test can press where the pixels actually are instead of
+    /// guessing at the central panel's width.
+    fn canvas_mesh_rect(output: &egui::FullOutput) -> Option<egui::Rect> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) => Some(mesh.calc_bounds()),
+                _ => None,
+            })
+            .reduce(|a, b| a.union(b))
+    }
+
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Painting was dead because the shell sent the drag to the object canvas:
+    /// the Image page showed pixels but the pointer hit the vector editor. This
+    /// drives a real press, move, and release through the shell's canvas
+    /// routing on a project that has just been created, and checks the active
+    /// raster's pixels move.
+    #[test]
+    fn a_press_move_release_on_a_new_project_paints_the_active_raster() {
+        let mut app = app_for_new_project("Paint", 20.0, 20.0, CutUnits::Millimeters);
+        app.new_project.resolution = CanvasResolution::Detail;
+        app.create_new_project();
+        assert!(
+            app.image_editor_open(),
+            "a new project must open on the pixel canvas"
+        );
+        let colour = ColorRgba8::from_rgba(230, 40, 60, 255);
+        app.design.set_paint_color(colour);
+        let before_revision = app
+            .doc
+            .as_ref()
+            .expect("a canvas")
+            .history
+            .revision();
+
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(apply_text_styles);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 900.0));
+        let frame = |app: &mut CutBearApp, events: Vec<egui::Event>, time: f64| {
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                focused: true,
+                events,
+                ..Default::default()
+            });
+            let mut ui = egui::Ui::new(
+                ctx.clone(),
+                // The same id on every pass, so the canvas widget keeps its
+                // drag state between the press, the move and the release.
+                egui::Id::unique("cutbear canvas routing probe"),
+                egui::UiBuilder::new().max_rect(screen),
+            );
+            let _ = app.show_canvas_panel(&mut ui);
+            let mut output = ctx.end_pass();
+            output.textures_delta.clear();
+            canvas_mesh_rect(&output)
+        };
+
+        // The first frame lays the canvas out; the drag then hits that widget.
+        let image_rect = frame(&mut app, Vec::new(), 1.0)
+            .expect("the shell must draw the Image canvas's pixels, not the object canvas");
+        let press = image_rect.center();
+        let release = press + image_rect.size() * 0.2;
+        frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(press), pointer_button(press, true)],
+            2.0,
+        );
+        frame(&mut app, vec![egui::Event::PointerMoved(release)], 3.0);
+        frame(&mut app, vec![pointer_button(release, false)], 4.0);
+
+        let doc = app.doc.as_ref().expect("the canvas");
+        let scale = image_rect.width() / doc.width as f32;
+        let pixel_at = |at: egui::Pos2| {
+            let x = ((at.x - image_rect.min.x) / scale).floor() as i32;
+            let y = ((at.y - image_rect.min.y) / scale).floor() as i32;
+            doc.layer(doc.active_layer_id)
+                .and_then(|layer| layer.as_raster())
+                .expect("the active raster")
+                .tiles
+                .get_pixel(x, y)
+        };
+        assert_eq!(
+            pixel_at(press),
+            colour,
+            "the press must paint the active raster in the brush colour"
+        );
+        assert_eq!(
+            pixel_at(release),
+            colour,
+            "the move must keep painting along the drag"
+        );
+        assert_eq!(
+            pixel_at(image_rect.min + vec2(2.0, 2.0)).a,
+            0,
+            "the drag must not flood the rest of the sheet"
+        );
+        assert!(
+            doc.history.revision() > before_revision,
+            "the release must commit the stroke as one undo step"
+        );
+        assert!(
+            app.image_preview.stroke.is_none(),
+            "the released stroke must not stay live"
+        );
+    }
+
+    /// Choosing the brush while type is selected gives the brush pixels to
+    /// paint on rather than leaving the object canvas in place.
+    #[test]
+    fn choosing_the_brush_with_type_selected_adds_a_paint_layer() {
+        let mut app = app_for_new_project("Draw", 4.0, 4.0, CutUnits::Millimeters);
+        app.create_new_project();
+        let doc = app.doc.as_mut().expect("a canvas");
+        app.design
+            .place_text_at(doc, [40.0, 40.0])
+            .expect("type placed");
+        app.choose_canvas_tool(CanvasTool::Type);
+        assert_eq!(app.artwork_family, ArtworkFamily::Vector);
+        assert!(!app.image_editor_open(), "type gets the object canvas");
+
+        let before = app.doc.as_ref().expect("a canvas").layers.len();
+        app.choose_image_tool(ImageTool::Brush);
+
+        let doc = app.doc.as_ref().expect("a canvas");
+        assert_eq!(app.artwork_family, ArtworkFamily::Raster);
+        assert!(app.image_editor_open(), "the brush shows the pixel canvas");
+        assert_eq!(doc.layers.len(), before + 1, "a paint layer was added");
+        assert!(doc.active_layer().is_some_and(|layer| layer.is_raster()));
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|status| status.contains("pixels to paint")),
+            "status: {:?}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn the_start_bar_names_the_three_ways_to_begin() {
+        let mut app = app_for_new_project("Start", 4.0, 4.0, CutUnits::Inches);
+        let mut request = WelcomeRequest::default();
+        let drawn = bar_text(900.0, |ui| app.show_start_options(ui, &mut request));
+        let text = drawn
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "Start",
+            "New Project...",
+            "Open Project...",
+            "Load Image...",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}: {text}");
+        }
+    }
+
     /// A document with artwork and a text layer, so the layout probes exercise
     /// the rows that grow when the panels are narrow.
     fn probe_doc() -> CanvasDoc {
@@ -3699,6 +8304,32 @@ mod tests {
             VectorContent::Path {
                 path: VectorPath::rectangle(10.0, 10.0, 40.0, 30.0, 0.0),
                 fill: VectorFill::Solid(ColorRgba8::from_rgba(0, 0, 0, 255)),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        doc
+    }
+
+    /// A black square and a small red square: two colour jobs of very
+    /// different sizes, so a shared cut area and a fitted one differ visibly.
+    fn two_colour_probe_doc() -> CanvasDoc {
+        let mut doc = CanvasDoc::new_blank("Two colours", 120, 120, None);
+        doc.dpi = 25.4;
+        doc.add_vector_layer(
+            "Square",
+            VectorContent::Path {
+                path: VectorPath::rectangle(10.0, 10.0, 40.0, 30.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::from_rgba(0, 0, 0, 255)),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        doc.add_vector_layer(
+            "Heart",
+            VectorContent::Path {
+                path: VectorPath::rectangle(70.0, 70.0, 20.0, 20.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::from_rgba(220, 30, 40, 255)),
                 stroke: None,
             },
             Affine2D::IDENTITY,
@@ -3769,53 +8400,59 @@ mod tests {
         overflow
     }
 
-    /// The bar used to lay its status over the buttons from the right, which
-    /// stacked two pieces of text on top of each other once the window was
-    /// narrower than the whole row; every piece of its text must stay clear of
-    /// every other.
+    /// Draws `bar` at `width` and returns every piece of text it painted, so a
+    /// row that overlaps or runs out of the window is caught without a screen.
+    fn bar_text(width: f32, mut bar: impl FnMut(&mut egui::Ui)) -> Vec<(egui::Rect, String)> {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(apply_text_styles);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 400.0));
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        });
+        let mut root = egui::Ui::new(
+            ctx.clone(),
+            egui::Id::unique("shell bar probe"),
+            egui::UiBuilder::new().max_rect(rect),
+        );
+        bar(&mut root);
+        let mut output = ctx.end_pass();
+        let text = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) => Some((
+                    clipped.shape.visual_bounding_rect(),
+                    shape.galley.text().to_string(),
+                )),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+        text
+    }
+
+    /// The menu row must stay inside the window and must never stack its labels
+    /// on top of each other, including the right-aligned document readout.
     #[test]
-    fn the_top_bar_never_stacks_its_text() {
-        fn drawn_text(width: f32) -> Vec<(egui::Rect, String)> {
+    fn the_menu_bar_fits_and_never_stacks() {
+        for width in [860.0_f32, 1400.0] {
             let mut app = app_for_new_project("Header", 4.0, 4.0, CutUnits::Inches);
             app.doc = Some(probe_doc());
             app.doc_path = Some(PathBuf::from("/tmp/uranus.rpsd"));
-            app.status = Some(format!(
-                "Opened {}.eps with a companion PostScript file and two layers; the cutter path \
-                 covers every visible vector layer.",
-                "a".repeat(40)
-            ));
-            let ctx = egui::Context::default();
-            ctx.all_styles_mut(apply_text_styles);
-            let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 400.0));
-            ctx.begin_pass(egui::RawInput {
-                screen_rect: Some(rect),
-                ..Default::default()
+            let drawn = bar_text(width, |ui| {
+                let _ = app.show_menu_bar(ui);
             });
-            let mut root = egui::Ui::new(
-                ctx.clone(),
-                egui::Id::unique("header probe"),
-                egui::UiBuilder::new().max_rect(rect),
-            );
-            let _ = app.show_header(&mut root);
-            let mut output = ctx.end_pass();
-            let text = output
-                .shapes
-                .iter()
-                .filter_map(|clipped| match &clipped.shape {
-                    egui::Shape::Text(shape) => Some((
-                        clipped.shape.visual_bounding_rect(),
-                        shape.galley.text().to_string(),
-                    )),
-                    _ => None,
-                })
-                .collect();
-            output.textures_delta.clear();
-            text
-        }
-
-        for width in [860.0_f32, 1400.0] {
-            let drawn = drawn_text(width);
-            assert!(!drawn.is_empty(), "the bar drew no text at {width}");
+            assert!(!drawn.is_empty(), "the menu bar drew no text at {width}");
+            let labels: Vec<&str> = drawn.iter().map(|(_, text)| text.as_str()).collect();
+            for expected in [
+                "File", "Edit", "Image", "Layer", "Select", "Filter", "View", "Help",
+            ] {
+                assert!(
+                    labels.iter().any(|label| label.starts_with(expected)),
+                    "the {expected} menu is missing at {width}: {labels:?}"
+                );
+            }
             for (index, (left, left_text)) in drawn.iter().enumerate() {
                 assert!(
                     left.max.x <= width + 0.5,
@@ -3835,13 +8472,193 @@ mod tests {
         }
     }
 
+    /// The options row carries a full sentence, four actions, and a truncated
+    /// status at laptop width; none of it may leave the row or overlap.
     #[test]
-    fn design_panel_fits_its_minimum_width() {
+    fn the_options_bar_fits_and_never_stacks() {
+        for view in [AppView::Image, AppView::Cut] {
+            for width in [960.0_f32, 1400.0] {
+                let mut app = app_for_new_project("Options", 4.0, 4.0, CutUnits::Inches);
+                app.doc = Some(probe_doc());
+                app.view = view;
+                app.status = Some(format!(
+                    "Opened {}.eps with a companion PostScript file and two layers; the cutter path \
+                     covers every visible vector layer.",
+                    "a".repeat(40)
+                ));
+                let drawn = bar_text(width, |ui| {
+                    let _ = app.show_options_bar(ui);
+                });
+                assert!(
+                    !drawn.is_empty(),
+                    "the options bar drew no text at {width} in {view:?}"
+                );
+                for (left, left_text) in &drawn {
+                    assert!(
+                        left.max.x <= width + 0.5,
+                        "{left_text:?} runs past {width}: x {}..{}",
+                        left.min.x,
+                        left.max.x
+                    );
+                }
+            }
+        }
+    }
+
+    /// The artwork options row must show the actual brush controls and the
+    /// deliberate exit into cutting, not a generic editor row.
+    #[test]
+    fn the_artwork_options_show_brush_controls_and_finish_to_cut() {
+        let mut app = app_for_new_project("Brush bar", 4.0, 4.0, CutUnits::Inches);
         let mut doc = probe_doc();
+        let id = doc.add_raster_layer("Photo");
+        doc.active_layer_id = id;
+        app.doc = Some(doc);
+        app.view = AppView::Image;
+        app.design.open_tab(InspectorTab::Image);
+        app.design
+            .set_image_tool(crate::design_tools::ImageTool::Brush);
+
+        for width in [960.0_f32, 1400.0] {
+            let drawn = bar_text(width, |ui| {
+                let _ = app.show_options_bar(ui);
+            });
+            let labels: Vec<&str> = drawn.iter().map(|(_, text)| text.as_str()).collect();
+            for expected in [
+                "Artwork",
+                "Brush",
+                "Preset",
+                "Hardness",
+                "Opacity",
+                "Send to cut →",
+            ] {
+                assert!(
+                    labels.iter().any(|label| label.starts_with(expected)),
+                    "the artwork options are missing {expected:?} at {width}: {labels:?}"
+                );
+            }
+            for (rect, text) in &drawn {
+                assert!(
+                    rect.max.x <= width + 0.5,
+                    "{text:?} runs past {width}: x {}..{}",
+                    rect.min.x,
+                    rect.max.x
+                );
+            }
+        }
+    }
+
+    /// The Image screen hands the design to the Cut screen from every inspector
+    /// page, not only the pixel canvas.
+    #[test]
+    fn every_image_page_sends_the_design_to_cut() {
+        for tab in InspectorTab::ALL {
+            let mut app = app_for_new_project("Handoff", 4.0, 4.0, CutUnits::Inches);
+            app.doc = Some(probe_doc());
+            app.view = AppView::Image;
+            app.design.open_tab(tab);
+            let drawn = bar_text(1400.0, |ui| {
+                let _ = app.show_options_bar(ui);
+            });
+            let labels: Vec<&str> = drawn.iter().map(|(_, text)| text.as_str()).collect();
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label.starts_with("Send to cut →")),
+                "the {} page has no handoff to Cut: {labels:?}",
+                tab.label()
+            );
+        }
+    }
+
+    /// A long project name may clip, but the Image and Cut screen tabs must stay
+    /// on-screen and readable.
+    #[test]
+    fn the_document_tab_keeps_its_switches_visible() {
+        for width in [760.0_f32, 960.0, 1400.0] {
+            let mut app = app_for_new_project("Tabs", 4.0, 4.0, CutUnits::Inches);
+            let mut doc = probe_doc();
+            doc.name = format!("{}.svg", "very-long-sign-name-".repeat(8));
+            app.doc = Some(doc);
+            let drawn = bar_text(width, |ui| {
+                let _ = app.show_document_tabs(ui);
+            });
+            let labels: Vec<&str> = drawn.iter().map(|(_, text)| text.as_str()).collect();
+            for expected in ["Image", "Cut"] {
+                assert!(
+                    labels.contains(&expected),
+                    "the {expected} switch is missing at {width}: {labels:?}"
+                );
+            }
+            for (left, left_text) in &drawn {
+                assert!(
+                    left.max.x <= width + 0.5,
+                    "{left_text:?} runs past {width}: x {}..{}",
+                    left.min.x,
+                    left.max.x
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_inspector_tab_fits_the_minimum_width() {
+        for tab in InspectorTab::ALL {
+            let mut doc = probe_doc();
+            let mut cut = CutBearState::default();
+            let mut design = DesignTools::default();
+            design.open_tab(tab);
+            let overflow = panel_overflow(
+                egui::Panel::left(format!("probe_design_{}", tab.label())),
+                DESIGN_PANEL_MIN_WIDTH,
+                |ui| {
+                    design.show(ui, &mut doc, &mut cut);
+                },
+            );
+            assert!(
+                overflow.is_empty(),
+                "the {} inspector does not fit {DESIGN_PANEL_MIN_WIDTH} points: {overflow:#?}",
+                tab.label()
+            );
+        }
+    }
+
+    #[test]
+    fn the_inspector_tabs_have_distinct_labels_and_hints() {
+        let mut labels = Vec::new();
+        for tab in InspectorTab::ALL {
+            assert!(!tab.label().is_empty());
+            assert!(!tab.hint().is_empty());
+            labels.push(tab.label());
+        }
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), InspectorTab::ALL.len());
+    }
+
+    /// The Image page is the widest set of controls, so it gets its own fit
+    /// probe with a real raster active rather than the vector-only probe.
+    #[test]
+    fn the_image_page_fits_the_minimum_width() {
+        let mut doc = probe_doc();
+        let id = doc.add_raster_layer("Photo");
+        let raster = doc
+            .layer_mut(id)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("a raster layer");
+        for y in 0..30 {
+            for x in 0..30 {
+                raster
+                    .tiles
+                    .set_pixel(x, y, ColorRgba8::from_rgba(220, 120, 40, 255));
+            }
+        }
+        doc.active_layer_id = id;
         let mut cut = CutBearState::default();
         let mut design = DesignTools::default();
+        design.open_tab(InspectorTab::Image);
         let overflow = panel_overflow(
-            egui::Panel::left("probe_design"),
+            egui::Panel::left("probe_image_page"),
             DESIGN_PANEL_MIN_WIDTH,
             |ui| {
                 design.show(ui, &mut doc, &mut cut);
@@ -3849,8 +8666,792 @@ mod tests {
         );
         assert!(
             overflow.is_empty(),
-            "design panel does not fit {DESIGN_PANEL_MIN_WIDTH} points: {overflow:#?}"
+            "the Image inspector does not fit {DESIGN_PANEL_MIN_WIDTH} points: {overflow:#?}"
         );
+    }
+
+    #[test]
+    fn the_image_preview_decodes_transparent_pixels() {
+        let mut doc = CanvasDoc::new_blank("Preview", 40, 30, None);
+        let id = doc.add_raster_layer("Photo");
+        let raster = doc
+            .layer_mut(id)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("a raster layer");
+        for y in 4..7 {
+            for x in 5..9 {
+                let color = if x == 6 && y == 5 {
+                    ColorRgba8::TRANSPARENT
+                } else {
+                    ColorRgba8::from_rgba(240, 20, 10, 255)
+                };
+                raster.tiles.set_pixel(x, y, color);
+            }
+        }
+
+        let bounds = raster_non_empty_bounds(
+            doc.layer(id)
+                .and_then(|layer| layer.as_raster())
+                .expect("the raster layer"),
+        )
+        .expect("the image has pixels");
+        let image = raster_preview_image(&doc, id, bounds).expect("the preview decodes");
+
+        assert_eq!(image.resolution(), [4, 3]);
+        let opaque = image.pixels()[0];
+        assert_eq!((opaque.r(), opaque.g(), opaque.b()), (240, 20, 10));
+        let clear = image.pixels()[5];
+        assert_eq!(clear.a(), 0);
+        assert!(raster_preview_image(&doc, id, bounds).is_some());
+    }
+
+    #[test]
+    fn an_ordinary_photo_keeps_native_pixels_in_the_editor_preview() {
+        assert_eq!(preview_step_for(4000, 3000, IMAGE_PREVIEW_MAX_PIXELS), 1);
+        assert_eq!(
+            preview_step_for(6000, 4000, IMAGE_PREVIEW_MAX_PIXELS),
+            1,
+            "24 MP still fits native"
+        );
+        assert_eq!(
+            preview_step_for(6000, 4000, PAINT_PREVIEW_MAX_PIXELS),
+            3,
+            "a live stroke reduces a 24 MP photo before uploading it"
+        );
+        assert_eq!(
+            preview_step_for(4000, 3000, PAINT_PREVIEW_MAX_PIXELS),
+            2,
+            "a 12 MP photo paints through a 3 MP proxy"
+        );
+        assert_eq!(
+            preview_step_for(8000, 6000, IMAGE_PREVIEW_MAX_PIXELS),
+            2,
+            "larger images use a whole step"
+        );
+        assert_eq!(
+            preview_step_for(20_000, 10_000, IMAGE_PREVIEW_MAX_PIXELS),
+            3
+        );
+    }
+
+    #[test]
+    fn an_image_drag_becomes_a_rectangular_selection() {
+        let mut doc = CanvasDoc::new_blank("Selection", 120, 90, None);
+        let bounds = PixelRect::new(0, 0, 120, 90);
+
+        let changed = apply_image_marquee(
+            &mut doc,
+            [10.2, 20.6],
+            [40.1, 60.2],
+            SelectionOp::Replace,
+            bounds,
+        );
+
+        assert!(changed);
+        let selected = doc.selection.bounds();
+        assert_eq!(
+            (selected.x, selected.y, selected.w, selected.h),
+            (10, 20, 31, 41)
+        );
+        assert!(doc.undo(), "the selection is one undo step");
+        assert!(doc.selection.is_empty());
+    }
+
+    #[test]
+    fn a_brush_stroke_paints_live_and_finishes_as_one_undo_step() {
+        let mut doc = CanvasDoc::new_blank("Brush", 64, 48, None);
+        let id = doc.active_layer_id;
+        let mut paint = ImagePaintContext {
+            tool: ImageTool::Brush,
+            color: ColorRgba8::from_rgba(230, 40, 20, 255),
+            ..ImagePaintContext::default()
+        };
+        paint.brush.diameter = 12.0;
+        paint.brush.hardness = 1.0;
+        paint.brush.opacity = 1.0;
+        paint.brush.flow = 1.0;
+
+        let mut stroke = begin_image_stroke(&mut doc, (24.0, 24.0), &paint)
+            .expect("the brush starts on the raster layer");
+        stroke.continue_to(&mut doc, (40.0, 24.0));
+        let mut preview = ImagePreview {
+            stroke: Some(stroke),
+            live_revision: 3,
+            ..ImagePreview::default()
+        };
+        assert!(preview.finish_stroke(&mut doc));
+
+        let pixel = doc
+            .layer(id)
+            .and_then(|layer| layer.as_raster())
+            .expect("the raster layer")
+            .tiles
+            .get_pixel(24, 24);
+        assert_eq!(pixel, ColorRgba8::from_rgba(230, 40, 20, 255));
+        assert_eq!(preview.live_revision, 4);
+        assert_eq!(doc.history.revision(), 1);
+        assert!(doc.undo());
+        let cleared = doc
+            .layer(id)
+            .and_then(|layer| layer.as_raster())
+            .expect("the raster layer")
+            .tiles
+            .get_pixel(24, 24);
+        assert_eq!(cleared, ColorRgba8::TRANSPARENT);
+    }
+
+    #[test]
+    fn a_transparent_layer_can_take_its_first_brush_dab() {
+        let mut doc = CanvasDoc::new_blank("First dab", 64, 48, None);
+        let id = doc.active_layer_id;
+        assert!(
+            doc.layer(id)
+                .and_then(|layer| layer.as_raster())
+                .and_then(raster_non_empty_bounds)
+                .is_none(),
+            "the new layer starts with no content bounds"
+        );
+        let paint = ImagePaintContext {
+            tool: ImageTool::Brush,
+            color: ColorRgba8::from_rgba(240, 120, 20, 255),
+            ..ImagePaintContext::default()
+        };
+
+        let stroke = begin_image_stroke(&mut doc, (24.0, 24.0), &paint)
+            .expect("the empty sheet is still paintable");
+        stroke.finish(&mut doc);
+
+        assert!(
+            doc.layer(id)
+                .and_then(|layer| layer.as_raster())
+                .and_then(raster_non_empty_bounds)
+                .is_some(),
+            "the first dab gives the layer a content bound"
+        );
+    }
+
+    #[test]
+    fn a_stroke_outside_the_selection_is_refused() {
+        let mut doc = CanvasDoc::new_blank("Selection brush", 64, 48, None);
+        doc.apply_marquee(
+            MarqueeMode::Rectangular,
+            PixelRect::new(0, 0, 16, 16),
+            SelectionOp::Replace,
+        );
+        let paint = ImagePaintContext {
+            tool: ImageTool::Brush,
+            ..ImagePaintContext::default()
+        };
+
+        assert!(
+            begin_image_stroke(&mut doc, (32.0, 24.0), &paint).is_none(),
+            "a click outside the selection must not create an empty brush step"
+        );
+        assert!(
+            begin_image_stroke(&mut doc, (8.0, 8.0), &paint).is_some(),
+            "the brush still starts inside the selection"
+        );
+    }
+
+    #[test]
+    fn fill_and_eraser_edit_the_active_raster_in_undoable_steps() {
+        let mut doc = CanvasDoc::new_blank(
+            "Fill and erase",
+            32,
+            24,
+            Some(ColorRgba8::from_rgba(250, 250, 250, 255)),
+        );
+        let id = doc.active_layer_id;
+        let mut paint = ImagePaintContext {
+            tool: ImageTool::Fill,
+            color: ColorRgba8::from_rgba(20, 90, 220, 255),
+            ..ImagePaintContext::default()
+        };
+        assert!(fill_image_at(&mut doc, (16.0, 12.0), &paint));
+        assert_eq!(
+            doc.layer(id)
+                .and_then(|layer| layer.as_raster())
+                .expect("the raster layer")
+                .tiles
+                .get_pixel(16, 12),
+            ColorRgba8::from_rgba(20, 90, 220, 255)
+        );
+        assert!(doc.undo());
+
+        paint.tool = ImageTool::Eraser;
+        paint.brush.diameter = 8.0;
+        paint.brush.hardness = 1.0;
+        let stroke = begin_image_stroke(&mut doc, (16.0, 12.0), &paint)
+            .expect("the eraser starts on the raster layer");
+        stroke.finish(&mut doc);
+        assert_eq!(
+            doc.layer(id)
+                .and_then(|layer| layer.as_raster())
+                .expect("the raster layer")
+                .tiles
+                .get_pixel(16, 12)
+                .a,
+            0,
+            "the eraser lifted the pixel's alpha"
+        );
+        assert!(doc.undo());
+        assert_eq!(
+            doc.layer(id)
+                .and_then(|layer| layer.as_raster())
+                .expect("the raster layer")
+                .tiles
+                .get_pixel(16, 12),
+            ColorRgba8::from_rgba(250, 250, 250, 255)
+        );
+    }
+
+    #[test]
+    fn marquee_points_and_zoom_pan_stay_inside_the_image() {
+        let bounds = PixelRect::new(20, 30, 100, 80);
+        let image = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 160.0));
+
+        assert_eq!(
+            image_source_pos(pos2(0.0, 0.0), image, bounds, 2.0),
+            [20.0, 30.0]
+        );
+        assert_eq!(
+            image_source_pos(pos2(40.0, 60.0), image, bounds, 2.0),
+            [40.0, 60.0]
+        );
+        assert_eq!(
+            image_screen_pos([40.0, 60.0], image, bounds, 2.0),
+            pos2(40.0, 60.0)
+        );
+        assert_eq!(
+            marquee_pixel_rect([20.0, 30.0], [120.0, 110.0], bounds),
+            PixelRect::new(20, 30, 100, 80)
+        );
+        let area = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
+        let pan = clamp_image_pan(vec2(10_000.0, 10_000.0), vec2(200.0, 100.0), area);
+        assert_eq!(pan, vec2(260.0, 160.0));
+    }
+
+    #[test]
+    fn the_image_page_paints_an_uploaded_pixel_texture() {
+        let mut doc = probe_doc();
+        let id = doc.add_raster_layer("Photo");
+        let raster = doc
+            .layer_mut(id)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("a raster layer");
+        for y in 0..30 {
+            for x in 0..30 {
+                raster
+                    .tiles
+                    .set_pixel(x, y, ColorRgba8::from_rgba(20, 160, 220, 255));
+            }
+        }
+        doc.active_layer_id = id;
+
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(apply_text_styles);
+        let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 420.0));
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        });
+        let mut root = egui::Ui::new(
+            ctx.clone(),
+            egui::Id::unique("image page probe"),
+            egui::UiBuilder::new().max_rect(rect),
+        );
+        let mut preview = ImagePreview::default();
+        let bounds = doc
+            .layer(id)
+            .and_then(|layer| layer.as_raster())
+            .and_then(raster_non_empty_bounds);
+        paint_image_editor(
+            &mut root,
+            &mut doc,
+            1,
+            bounds,
+            LiveImagePreview::default(),
+            ImagePaintContext::default(),
+            &mut preview,
+        );
+        let mut output = ctx.end_pass();
+
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|clipped| matches!(clipped.shape, egui::Shape::Mesh(_))),
+            "the image page drew no texture mesh"
+        );
+        assert!(
+            !output.textures_delta.set.is_empty(),
+            "the image page uploaded no texture"
+        );
+        output.textures_delta.clear();
+        assert!(preview.texture.is_some());
+        assert_eq!(
+            preview.key.as_ref().map(|key| key.bounds),
+            Some(PixelRect::new(0, 0, 120, 90)),
+            "the artwork canvas covers the whole sheet, not just the painted square"
+        );
+    }
+
+    /// Painting must not change the canvas rectangle when the layer's tight
+    /// content bounds appear or disappear. Both frames build their texture from
+    /// the same document rectangle.
+    #[test]
+    fn the_artwork_canvas_includes_vectors_and_layer_opacity() {
+        let mut doc = CanvasDoc::new_blank("Composite features", 64, 48, None);
+        let photo = doc.add_raster_layer("Photo");
+        let raster = doc
+            .layer_mut(photo)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("the photo layer");
+        for y in 0..48 {
+            for x in 0..64 {
+                raster
+                    .tiles
+                    .set_pixel(x, y, ColorRgba8::from_rgba(220, 30, 30, 255));
+            }
+        }
+        let vector = doc.add_vector_layer(
+            "Square",
+            VectorContent::Path {
+                path: VectorPath::rectangle(8.0, 8.0, 20.0, 20.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::from_rgba(20, 60, 220, 255)),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        doc.active_layer_id = photo;
+        let sheet = PixelRect::new(0, 0, 64, 48);
+
+        let image = raster_preview_image(&doc, photo, sheet).expect("a vector composite");
+        let square = image.pixels()[(16 * 64 + 16) as usize];
+        assert_eq!(
+            (square.r(), square.g(), square.b()),
+            (20, 60, 220),
+            "the Image page must show vector layers above the active raster"
+        );
+
+        let behind = image.pixels()[(40 * 64 + 50) as usize];
+        assert_eq!((behind.r(), behind.g(), behind.b()), (220, 30, 30));
+        if let Some(layer) = doc.layer_mut(vector) {
+            layer.opacity = 0.5;
+        }
+        let image = raster_preview_image(&doc, photo, sheet).expect("a translucent composite");
+        let square = image.pixels()[(16 * 64 + 16) as usize];
+        assert!(
+            square.r() > 20 && square.r() < 220 && square.b() > 20 && square.b() < 220,
+            "layer opacity must blend the vector over the photo, got {square:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_active_paint_layer_is_called_out_before_layout() {
+        let mut app = app_for_new_project("Paint warning", 4.0, 4.0, CutUnits::Inches);
+        let mut doc = CanvasDoc::new_blank("Paint warning", 64, 48, None);
+        let photo = doc.add_raster_layer("Photo");
+        let raster = doc
+            .layer_mut(photo)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("the photo layer");
+        raster
+            .tiles
+            .set_pixel(10, 10, ColorRgba8::from_rgba(10, 10, 10, 255));
+        let paint_layer = doc.add_raster_layer("Paint 1");
+        doc.active_layer_id = paint_layer;
+        app.doc = Some(doc);
+        app.design.open_tab(InspectorTab::Image);
+
+        assert!(
+            app.active_raster_cut_is_empty(),
+            "a new blank paint layer cannot trace into a cut"
+        );
+        let raster = app
+            .doc
+            .as_mut()
+            .and_then(|doc| doc.layer_mut(paint_layer))
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("the paint layer");
+        raster
+            .tiles
+            .set_pixel(10, 10, ColorRgba8::from_rgba(10, 10, 10, 255));
+        assert!(
+            !app.active_raster_cut_is_empty(),
+            "once the paint layer has pixels the warning goes away"
+        );
+    }
+
+    #[test]
+    fn the_artwork_canvas_shows_a_paint_layer_over_the_photo_beneath_it() {
+        let mut doc = CanvasDoc::new_blank("Composite", 64, 48, None);
+        let photo = doc.add_raster_layer("Photo");
+        let raster = doc
+            .layer_mut(photo)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("the photo layer");
+        for y in 0..48 {
+            for x in 0..64 {
+                raster
+                    .tiles
+                    .set_pixel(x, y, ColorRgba8::from_rgba(220, 30, 30, 255));
+            }
+        }
+        let paint_layer = doc.add_raster_layer("Paint 1");
+        doc.active_layer_id = paint_layer;
+        let sheet = PixelRect::new(0, 0, 64, 48);
+
+        let image = raster_preview_image(&doc, paint_layer, sheet).expect("a composite texture");
+        let center = image.pixels()[(24 * 64 + 32) as usize];
+        assert_eq!(
+            (center.r(), center.g(), center.b(), center.a()),
+            (220, 30, 30, 255),
+            "the empty paint layer must reveal the photo beneath it, not a checkerboard"
+        );
+
+        let paint = ImagePaintContext {
+            tool: ImageTool::Brush,
+            color: ColorRgba8::from_rgba(20, 80, 230, 255),
+            ..ImagePaintContext::default()
+        };
+        begin_image_stroke(&mut doc, (32.0, 24.0), &paint)
+            .expect("a paint dab")
+            .finish(&mut doc);
+        let image = raster_preview_image(&doc, paint_layer, sheet).expect("a painted texture");
+        let center = image.pixels()[(24 * 64 + 32) as usize];
+        assert_eq!(
+            (center.r(), center.g(), center.b(), center.a()),
+            (20, 80, 230, 255),
+            "the stroke paints over the photo in the composite canvas"
+        );
+        let corner = image.pixels()[0];
+        assert_eq!(
+            (corner.r(), corner.g(), corner.b(), corner.a()),
+            (220, 30, 30, 255),
+            "untouched pixels still show the photo"
+        );
+    }
+
+    #[test]
+    fn a_live_preview_maps_over_the_content_inside_the_full_sheet() {
+        let sheet = PixelRect::new(0, 0, 120, 90);
+        let image = egui::Rect::from_min_size(pos2(10.0, 20.0), vec2(240.0, 180.0));
+        let content = PixelRect::new(20, 10, 40, 30);
+
+        assert_eq!(
+            image_sub_rect(content, sheet, image, 2.0),
+            egui::Rect::from_min_max(pos2(50.0, 40.0), pos2(130.0, 100.0)),
+            "content pixels keep their document-space position under the sheet"
+        );
+    }
+
+    #[test]
+    fn the_artwork_viewport_stays_on_the_whole_sheet_across_the_first_dab() {
+        let mut doc = CanvasDoc::new_blank("Viewport", 120, 90, None);
+        let id = doc.add_raster_layer("Paint");
+        doc.active_layer_id = id;
+
+        let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 420.0));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(apply_text_styles);
+        let mut cache = ImagePreview::default();
+
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        });
+        let mut root = egui::Ui::new(
+            ctx.clone(),
+            egui::Id::unique("empty artwork viewport"),
+            egui::UiBuilder::new().max_rect(rect),
+        );
+        paint_image_editor(
+            &mut root,
+            &mut doc,
+            1,
+            None,
+            LiveImagePreview::default(),
+            ImagePaintContext {
+                tool: ImageTool::Brush,
+                ..ImagePaintContext::default()
+            },
+            &mut cache,
+        );
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        assert_eq!(
+            cache.key.as_ref().map(|key| key.bounds),
+            Some(PixelRect::new(0, 0, 120, 90))
+        );
+
+        let paint = ImagePaintContext {
+            tool: ImageTool::Brush,
+            ..ImagePaintContext::default()
+        };
+        let stroke = begin_image_stroke(&mut doc, (60.0, 45.0), &paint).expect("a first dab");
+        stroke.finish(&mut doc);
+        let content = doc
+            .layer(id)
+            .and_then(|layer| layer.as_raster())
+            .and_then(raster_non_empty_bounds);
+        assert!(content.is_some(), "the dab created tight content bounds");
+
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        });
+        let mut root = egui::Ui::new(
+            ctx.clone(),
+            egui::Id::unique("painted artwork viewport"),
+            egui::UiBuilder::new().max_rect(rect),
+        );
+        paint_image_editor(
+            &mut root,
+            &mut doc,
+            1,
+            content,
+            LiveImagePreview::default(),
+            paint,
+            &mut cache,
+        );
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        assert_eq!(
+            cache.key.as_ref().map(|key| key.bounds),
+            Some(PixelRect::new(0, 0, 120, 90)),
+            "the first dab must not re-fit the canvas to the new ink bounds"
+        );
+    }
+
+    #[test]
+    fn the_image_page_draws_the_live_preview_document() {
+        let mut doc = probe_doc();
+        let id = doc.add_raster_layer("Photo");
+        let raster = doc
+            .layer_mut(id)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("a raster layer");
+        for y in 0..30 {
+            for x in 0..30 {
+                raster
+                    .tiles
+                    .set_pixel(x, y, ColorRgba8::from_rgba(200, 20, 20, 255));
+            }
+        }
+        doc.active_layer_id = id;
+        let mut preview_doc = doc.clone();
+        let raster = preview_doc
+            .layer_mut(id)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("the preview raster");
+        for y in 0..30 {
+            for x in 0..30 {
+                raster
+                    .tiles
+                    .set_pixel(x, y, ColorRgba8::from_rgba(20, 20, 200, 255));
+            }
+        }
+
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(apply_text_styles);
+        let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 420.0));
+        let mut cache = ImagePreview::default();
+        let bounds = doc
+            .layer(id)
+            .and_then(|layer| layer.as_raster())
+            .and_then(raster_non_empty_bounds);
+
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        });
+        let mut root = egui::Ui::new(
+            ctx.clone(),
+            egui::Id::unique("live image preview"),
+            egui::UiBuilder::new().max_rect(rect),
+        );
+        paint_image_editor(
+            &mut root,
+            &mut doc,
+            1,
+            bounds,
+            LiveImagePreview::default(),
+            ImagePaintContext::default(),
+            &mut cache,
+        );
+        let mut first = ctx.end_pass();
+        first.textures_delta.clear();
+        // A marquee pushes a history entry. While the preview document is on
+        // screen that must not re-decode the old texture before the next
+        // preview frame arrives.
+        doc.select_all();
+        assert!(doc.history.revision() > 0);
+
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        });
+        let mut root = egui::Ui::new(
+            ctx.clone(),
+            egui::Id::unique("live image preview"),
+            egui::UiBuilder::new().max_rect(rect),
+        );
+        paint_image_editor(
+            &mut root,
+            &mut doc,
+            1,
+            bounds,
+            LiveImagePreview {
+                document: Some(&preview_doc),
+                bounds: Some(PixelRect::new(0, 0, 15, 15)),
+                revision: 1,
+            },
+            ImagePaintContext::default(),
+            &mut cache,
+        );
+        let mut output = ctx.end_pass();
+        assert_eq!(cache.key.as_ref().map(|key| key.preview), Some(1));
+        assert_eq!(
+            cache.key.as_ref().map(|key| key.revision),
+            Some(0),
+            "a preview texture is keyed by its own revision, not the selection history"
+        );
+        let texture = cache.texture.as_ref().expect("the preview texture");
+        assert_eq!(
+            texture.resolution(),
+            [120, 90],
+            "a full-size preview document is composited across the whole sheet"
+        );
+        let delta = output
+            .textures_delta
+            .set
+            .iter()
+            .find(|(id, _)| **id == texture.id())
+            .map(|(_, deltas)| &deltas[0])
+            .expect("the preview upload");
+        #[allow(irrefutable_let_patterns)]
+        let egui::ImageData::Color(image) = &delta.image;
+        assert_eq!(
+            image.pixels().first().map(|pixel| pixel.to_array()),
+            Some([20, 20, 200, 255]),
+            "the canvas must upload the preview document's composite, not the committed one"
+        );
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn the_image_preview_is_scoped_to_its_document() {
+        let mut doc = probe_doc();
+        let id = doc.add_raster_layer("Photo");
+        let raster = doc
+            .layer_mut(id)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("a raster layer");
+        for y in 0..30 {
+            for x in 0..30 {
+                raster
+                    .tiles
+                    .set_pixel(x, y, ColorRgba8::from_rgba(200, 20, 20, 255));
+            }
+        }
+        doc.active_layer_id = id;
+
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(apply_text_styles);
+        let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 420.0));
+        let mut preview = ImagePreview::default();
+        let mut first_texture = None;
+        for (epoch, color) in [
+            (1, ColorRgba8::from_rgba(200, 20, 20, 255)),
+            (2, ColorRgba8::from_rgba(20, 20, 200, 255)),
+        ] {
+            if epoch == 2 {
+                let raster = doc
+                    .layer_mut(id)
+                    .and_then(|layer| layer.as_raster_mut())
+                    .expect("a raster layer");
+                for y in 0..30 {
+                    for x in 0..30 {
+                        raster.tiles.set_pixel(x, y, color);
+                    }
+                }
+            }
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            });
+            let mut root = egui::Ui::new(
+                ctx.clone(),
+                egui::Id::unique("document-scoped image preview"),
+                egui::UiBuilder::new().max_rect(rect),
+            );
+            let bounds = doc
+                .layer(id)
+                .and_then(|layer| layer.as_raster())
+                .and_then(raster_non_empty_bounds);
+            paint_image_editor(
+                &mut root,
+                &mut doc,
+                epoch,
+                bounds,
+                LiveImagePreview::default(),
+                ImagePaintContext::default(),
+                &mut preview,
+            );
+            let mut output = ctx.end_pass();
+            assert_eq!(
+                preview.key.as_ref().map(|key| key.document),
+                Some(epoch),
+                "the preview must remember which document it belongs to"
+            );
+            let texture = preview.texture.as_ref().map(|texture| texture.id());
+            if epoch == 1 {
+                first_texture = texture;
+            } else {
+                assert_eq!(
+                    texture, first_texture,
+                    "repainting reuses the canvas texture instead of allocating a new one per edit"
+                );
+                assert!(
+                    !output.textures_delta.set.is_empty(),
+                    "a new document epoch must upload fresh pixels"
+                );
+            }
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn the_canvas_can_be_turned_and_cropped_to_an_image() {
+        let mut app = app_for_new_project("Image ops", 4.0, 4.0, CutUnits::Inches);
+        let mut doc = CanvasDoc::new_blank("Image ops", 120, 90, None);
+        let id = doc.add_raster_layer("Photo");
+        let raster = doc
+            .layer_mut(id)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("a raster layer");
+        for y in 20..50 {
+            for x in 30..60 {
+                raster
+                    .tiles
+                    .set_pixel(x, y, ColorRgba8::from_rgba(10, 10, 10, 255));
+            }
+        }
+        doc.active_layer_id = id;
+        app.doc = Some(doc);
+
+        app.rotate_canvas(1);
+        let doc = app.doc.as_mut().expect("rotated canvas");
+        assert_eq!((doc.width, doc.height), (90, 120));
+        assert!(doc.history.can_undo());
+        assert!(doc.undo());
+        let doc = app.doc.as_ref().expect("restored canvas");
+        assert_eq!((doc.width, doc.height), (120, 90));
+
+        app.crop_canvas_to_selected_image();
+        let doc = app.doc.as_ref().expect("cropped canvas");
+        assert_eq!((doc.width, doc.height), (30, 30));
     }
 
     /// A palette is only useful if the drawing actually reads it; this renders
@@ -3916,6 +9517,76 @@ mod tests {
         assert_ne!(dark, light, "the panel ignored the palette");
     }
 
+    /// Draws the cutter panel offscreen once and returns the text it laid out.
+    fn panel_text(doc: &CanvasDoc, cut: &mut CutBearState, width: f32) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(apply_text_styles);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 4000.0));
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        });
+        let mut root = egui::Ui::new(
+            ctx.clone(),
+            egui::Id::unique("panel text probe"),
+            egui::UiBuilder::new().max_rect(rect),
+        );
+        egui::Panel::left("panel text probe")
+            .default_size(width)
+            .min_size(width)
+            .resizable(false)
+            .show(&mut root, |ui| {
+                show_cutbear_panel(ui, doc, 1, cut);
+            });
+        let mut output = ctx.end_pass();
+        let drawn = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+        drawn
+    }
+
+    /// With the fit flag off, the Send colour list quotes the previewed
+    /// colour's own sheet, not the whole job's.
+    #[test]
+    fn the_send_colour_list_quotes_each_colour_sheet() {
+        let doc = two_colour_probe_doc();
+        let mut cut = CutBearState::default();
+        cut.host_is_imagebear = false;
+        cut.fit_cut_area_to_job = false;
+        // The first frame settles the document and measures both colour jobs.
+        panel_text(&doc, &mut cut, CUTTER_PANEL_MIN_WIDTH);
+        cut.preview_color(&doc, Some((220, 30, 40)))
+            .expect("the red preview should build");
+        cut.review_send();
+        let drawn = panel_text(&doc, &mut cut, CUTTER_PANEL_MIN_WIDTH);
+
+        let layout = cut.preview_layout();
+        assert!(
+            layout.media_width_mm < cut.layout.media_width_mm,
+            "the colour sheet is not smaller than the whole-job sheet"
+        );
+        let sheet =
+            CutUnits::Millimeters.format_pair(layout.media_width_mm, layout.media_height_mm);
+        assert!(
+            drawn
+                .iter()
+                .any(|text| text.contains(&format!("sheet {sheet}"))),
+            "the red sheet {sheet} is not quoted: {drawn:#?}"
+        );
+        assert!(
+            drawn
+                .iter()
+                .any(|text| text.starts_with("Summary · Colour")),
+            "the colour summary is not named: {drawn:#?}"
+        );
+    }
+
     #[test]
     fn cutter_panel_fits_its_minimum_width() {
         let doc = probe_doc();
@@ -3952,36 +9623,7 @@ mod tests {
             if review_send {
                 cut.review_send();
             }
-            let ctx = egui::Context::default();
-            ctx.all_styles_mut(apply_text_styles);
-            let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 900.0));
-            ctx.begin_pass(egui::RawInput {
-                screen_rect: Some(rect),
-                ..Default::default()
-            });
-            let mut root = egui::Ui::new(
-                ctx.clone(),
-                egui::Id::unique("stage probe"),
-                egui::UiBuilder::new().max_rect(rect),
-            );
-            egui::Panel::left(format!("stage probe {review_send}"))
-                .default_size(width)
-                .min_size(width)
-                .resizable(false)
-                .show(&mut root, |ui| {
-                    show_cutbear_panel(ui, &doc, 1, &mut cut);
-                });
-            let mut output = ctx.end_pass();
-            let drawn = output
-                .shapes
-                .iter()
-                .filter_map(|clipped| match &clipped.shape {
-                    egui::Shape::Text(text) => Some(text.galley.text().to_string()),
-                    _ => None,
-                })
-                .collect();
-            output.textures_delta.clear();
-            drawn
+            panel_text(&doc, &mut cut, width)
         }
 
         for width in [CUTTER_PANEL_MIN_WIDTH, 400.0] {
@@ -3997,10 +9639,12 @@ mod tests {
                     "Set up still shows {heading} at {width}"
                 );
             }
-            assert!(
-                setup.iter().any(|line| line == "Production"),
-                "Set up lost its controls at {width}"
-            );
+            for tab in ["Job", "Cutter", "Material", "More"] {
+                assert!(
+                    setup.iter().any(|line| line == tab),
+                    "Set up lost its {tab} tab at {width}"
+                );
+            }
         }
     }
 
@@ -4055,6 +9699,27 @@ mod tests {
                 note_rect.max.y
             );
         }
+    }
+
+    #[test]
+    fn undo_and_redo_have_their_own_chords() {
+        assert_eq!(
+            doc_shortcut_for(egui::Key::Z, egui::Modifiers::COMMAND),
+            Some(DocShortcut::Undo)
+        );
+        assert_eq!(
+            doc_shortcut_for(
+                egui::Key::Z,
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+            ),
+            Some(DocShortcut::Redo)
+        );
+        assert_eq!(
+            doc_shortcut_for(egui::Key::Y, egui::Modifiers::COMMAND),
+            Some(DocShortcut::Redo)
+        );
+        assert_eq!(doc_shortcut_for(egui::Key::Z, egui::Modifiers::NONE), None);
+        assert_eq!(doc_shortcut_for(egui::Key::Z, egui::Modifiers::ALT), None);
     }
 
     #[test]
@@ -4183,7 +9848,10 @@ mod tests {
         assert_eq!(doc.dpi, 25.4);
         assert_eq!(app.doc_path, None);
         assert_eq!(app.doc_sequence, 1);
-        assert_eq!(app.status.as_deref(), Some("Created Sticker: 10 x 20 in"));
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Created Sticker: 10 x 20 in at 1 px/mm (254 × 508 px)")
+        );
         assert!(!app.new_project.open);
         assert_eq!(app.new_project.error, None);
         assert!(!app.cut.host_is_imagebear);
@@ -4217,10 +9885,114 @@ mod tests {
     fn raster_import_defaults_to_tracing_and_hiding_the_source() {
         let dialog = RasterImportDialog::default();
 
-        assert_eq!(dialog.action, RasterImportAction::Trace);
+        assert_eq!(dialog.action, RasterImportAction::TraceColours);
+        assert_eq!(dialog.colours, 4);
         assert!(dialog.hide_source);
         assert_eq!(dialog.trace.mode, RasterTraceMode::Dark);
         assert_eq!(dialog.trace.threshold, 128);
+    }
+
+    /// A loaded image opens in the Image screen, where the first conversion
+    /// offered is the colour trace that turns it into editable vector layers.
+    #[test]
+    fn an_image_opened_for_editing_starts_on_the_colour_trace() {
+        let mut app = app_for_new_project("Image edit", 4.0, 4.0, CutUnits::Inches);
+        let mut doc = CanvasDoc::new_blank("Image edit", 120, 90, None);
+        doc.add_raster_layer("Photo");
+        app.doc = Some(doc);
+
+        app.offer_trace_for_loaded_image(Path::new("photo.png"));
+
+        assert!(app.raster_import.open);
+        assert_eq!(app.raster_import.action, RasterImportAction::TraceColours);
+        assert_eq!(app.view, AppView::Image);
+    }
+
+    #[test]
+    fn a_pixel_selection_cannot_change_the_standalone_shell_cut() {
+        let mut app = app_for_new_project("Cut", 4.0, 4.0, CutUnits::Inches);
+        let mut doc = CanvasDoc::new_blank("Cut", 100, 20, None);
+        doc.dpi = 25.4;
+        for x in [0.0, 30.0, 60.0] {
+            doc.add_vector_layer(
+                "Piece",
+                VectorContent::Path {
+                    path: VectorPath::rectangle(x, 0.0, 10.0, 10.0, 0.0),
+                    fill: VectorFill::Solid(ColorRgba8::BLACK),
+                    stroke: None,
+                },
+                Affine2D::IDENTITY,
+            );
+        }
+        app.doc = Some(doc);
+        assert!(!app.cut.host_is_imagebear);
+        app.cut.layout_changed();
+        app.cut.ensure_preview(app.doc.as_ref().unwrap());
+        let baseline = app.cut.preview.as_ref().expect("the whole source");
+        assert!((baseline.width_mm - 70.0).abs() < 0.1);
+        assert_eq!(baseline.path_count, 3);
+
+        let doc = app.doc.as_mut().expect("the document");
+        doc.selection.select_all(doc.width, doc.height);
+        app.cut.layout_changed();
+        app.cut.ensure_preview(doc);
+
+        let plan = app.cut.preview.as_ref().expect("the selection is ignored");
+        assert!((plan.width_mm - 70.0).abs() < 0.1);
+        assert_eq!(plan.path_count, 3);
+    }
+
+    #[test]
+    fn keeping_a_raster_from_the_layout_screen_opens_the_image_editor() {
+        let mut app = app_for_new_project("Image edit", 4.0, 4.0, CutUnits::Inches);
+        let mut doc = CanvasDoc::new_blank("Image edit", 120, 90, None);
+        let id = doc.add_raster_layer("Photo");
+        doc.active_layer_id = id;
+        app.doc = Some(doc);
+        app.view = AppView::Cut;
+        app.raster_import.open = true;
+        app.raster_import.path = PathBuf::from("photo.png");
+        app.raster_import.action = RasterImportAction::KeepRaster;
+        app.raster_import.source_layer = Some(id);
+
+        app.commit_raster_import();
+
+        assert_eq!(app.view, AppView::Image);
+        assert_eq!(app.design.current_tab(), InspectorTab::Image);
+    }
+
+    /// A pick with several images opens one import dialog and holds the rest,
+    /// so every image gets the same trace-or-keep choice instead of importing
+    /// the others silently.
+    #[test]
+    fn a_multi_file_pick_imports_one_image_at_a_time() {
+        let mut app = app_for_new_project("Batch", 4.0, 4.0, CutUnits::Inches);
+        app.create_new_project();
+        let first = TempArtwork::file("first", "png", "first image");
+        let second = TempArtwork::file("second", "png", "second image");
+
+        app.add_artwork(first.path.clone());
+        assert!(
+            app.raster_import.open,
+            "the first image has no import dialog"
+        );
+        app.add_artwork(second.path.clone());
+        assert!(app.raster_import.open, "the second image stole the dialog");
+        assert_eq!(app.pending_artwork.len(), 1);
+        assert_eq!(
+            app.raster_import.path, first.path,
+            "the dialog is not showing the first image"
+        );
+
+        // Dismissing the first dialog does not drop the image picked with it.
+        app.raster_import.open = false;
+        app.pump_pending_artwork();
+        assert!(app.raster_import.open);
+        assert!(app.pending_artwork.is_empty());
+        assert_eq!(
+            app.raster_import.path, second.path,
+            "the queued image never opened"
+        );
     }
 
     #[test]
@@ -4256,6 +10028,106 @@ mod tests {
         assert_eq!(subpaths, 1);
         assert!(doc.layer(id).is_some_and(|layer| layer.is_vector()));
         assert_eq!(doc.active_layer_id, id);
+    }
+
+    #[test]
+    fn canvas_picking_finds_the_top_path_under_the_pointer() {
+        let mut doc = CanvasDoc::new_blank("Pick", 100, 100, None);
+        let square = |size: f32| Polyline {
+            points: vec![
+                Point::new(0.0, 0.0),
+                Point::new(size, 0.0),
+                Point::new(size, size),
+                Point::new(0.0, size),
+            ],
+            closed: true,
+        };
+        let add = |doc: &mut CanvasDoc, size: f32| {
+            doc.add_vector_layer(
+                format!("Square {size}"),
+                VectorContent::Path {
+                    path: polylines_to_vector_path(&[square(size)]),
+                    fill: VectorFill::Solid(ColorRgba8::BLACK),
+                    stroke: None,
+                },
+                Affine2D::IDENTITY,
+            )
+        };
+        let first = add(&mut doc, 20.0);
+        let bounds = object_bounds(&doc, first).expect("the path has bounds");
+        assert_eq!(bounds, [0.0, 0.0, 20.0, 20.0]);
+        let placement = Placement::new(&doc, CutLayout::default(), [0.0, 0.0, 100.0, 100.0], None)
+            .expect("the default layout is mappable");
+        let inside = placement.forward([10.0, 10.0], 0, 0);
+        let outside = placement.forward([50.0, 50.0], 0, 0);
+        assert_eq!(pick_object(&doc, inside, placement), Some(first));
+        assert_eq!(pick_object(&doc, outside, placement), None);
+
+        // A tiled sheet offsets the job into its own local millimetres; the
+        // inverse must undo that shift before finding the document point.
+        let shifted = Placement::new(
+            &doc,
+            CutLayout::default(),
+            [0.0, 0.0, 100.0, 100.0],
+            Some([5.0, 7.0]),
+        )
+        .expect("a one-copy tiled sheet is mappable");
+        let local = shifted.forward([10.0, 10.0], 0, 0);
+        assert_eq!(shifted.inverse(local, 0, 0), [10.0, 10.0]);
+
+        // New layers join the top of the stack; hiding one reveals the other.
+        let second = add(&mut doc, 30.0);
+        assert_eq!(pick_object(&doc, inside, placement), Some(second));
+
+        doc.layer_mut(second).expect("the layer").visible = false;
+        assert_eq!(pick_object(&doc, inside, placement), Some(first));
+    }
+
+    #[test]
+    fn canvas_picking_ignores_an_unpainted_part_of_a_top_layer() {
+        let mut doc = CanvasDoc::new_blank("Pick", 100, 100, None);
+        let lower = doc.add_vector_layer(
+            "Lower",
+            VectorContent::Path {
+                path: VectorPath::rectangle(0.0, 0.0, 100.0, 100.0, 0.0),
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        // An L shape whose bounding box covers the whole canvas but whose
+        // lower right corner is empty: clicking there must reach the layer
+        // underneath, not stop at the top layer's bounds.
+        let mut upper_path = VectorPath {
+            subpaths: Vec::new(),
+        };
+        upper_path.subpaths.push(editor_core::VectorSubpath {
+            points: vec![
+                AnchorPoint::corner(0.0, 0.0),
+                AnchorPoint::corner(100.0, 0.0),
+                AnchorPoint::corner(100.0, 20.0),
+                AnchorPoint::corner(20.0, 20.0),
+                AnchorPoint::corner(20.0, 100.0),
+                AnchorPoint::corner(0.0, 100.0),
+            ],
+            closed: true,
+        });
+        let upper = doc.add_vector_layer(
+            "Upper",
+            VectorContent::Path {
+                path: upper_path,
+                fill: VectorFill::Solid(ColorRgba8::BLACK),
+                stroke: None,
+            },
+            Affine2D::IDENTITY,
+        );
+        let placement = Placement::new(&doc, CutLayout::default(), [0.0, 0.0, 100.0, 100.0], None)
+            .expect("the default layout is mappable");
+
+        let in_upper_arm = placement.forward([10.0, 10.0], 0, 0);
+        assert_eq!(pick_object(&doc, in_upper_arm, placement), Some(upper));
+        let in_lower_only = placement.forward([60.0, 60.0], 0, 0);
+        assert_eq!(pick_object(&doc, in_lower_only, placement), Some(lower));
     }
 
     #[test]
@@ -4355,6 +10227,35 @@ mod tests {
                 .as_deref()
                 .is_some_and(|status| status.contains("Open failed"))
         );
+    }
+
+    #[test]
+    fn svg_export_writes_millimetre_cut_paths_with_a_flipped_y_axis() {
+        let job = CutJob::new(
+            vec![Polyline {
+                points: vec![
+                    Point::new(0.0, 0.0),
+                    Point::new(40.0, 0.0),
+                    Point::new(40.0, 40.0),
+                    Point::new(0.0, 40.0),
+                ],
+                closed: true,
+            }],
+            CutterSettings::new(80, 100),
+        );
+
+        let svg = job_to_svg(&job).expect("the job exports");
+
+        assert!(svg.contains("width=\"42.000mm\""), "{svg}");
+        assert!(
+            svg.contains("viewBox=\"-1.000 -1.000 42.000 42.000\""),
+            "{svg}"
+        );
+        assert!(svg.contains("translate(0 40.0000) scale(1 -1)"), "{svg}");
+        assert!(svg.contains("M 0.0000 0.0000 L 40.0000 0.0000"), "{svg}");
+        assert!(svg.contains(" Z"), "a closed contour is closed in the SVG");
+        assert!(!svg.contains("<image"), "only vector paths are exported");
+        assert!(job_to_svg(&CutJob::new(Vec::new(), CutterSettings::new(80, 100))).is_err());
     }
 
     #[test]
@@ -4469,14 +10370,18 @@ mod tests {
         target.dpi = 25.4;
 
         let (count, warnings) =
-            add_artwork_to_doc(&mut target, &artwork.path).expect("artwork should be added");
+            add_artwork_to_doc(&mut target, &artwork.path, 0, 1).expect("artwork should be added");
 
         assert_eq!(count, 1);
         assert!(warnings.is_empty());
         let layer = target
             .layer(target.active_layer_id)
             .expect("added layer should be active");
-        assert_eq!(layer.name, "SVG Artwork");
+        assert!(
+            layer.name.starts_with("SVG Artwork"),
+            "the colour layer keeps the artwork's name: {}",
+            layer.name
+        );
         let LayerKind::Vector(vector) = &layer.kind else {
             panic!("added artwork should be a vector layer");
         };
@@ -4487,6 +10392,54 @@ mod tests {
         assert_close(top_left[1], 0.0);
         assert_close(bottom_right[0], 250.0);
         assert_close(bottom_right[1], 100.0);
+    }
+
+    /// A pick of several files lays them out in cells, so a batch of logos
+    /// lands side by side instead of piled in the middle of the sheet.
+    #[test]
+    fn a_batch_of_artwork_is_laid_out_side_by_side() {
+        let artwork = TempArtwork::svg(
+            "batch",
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50" viewBox="0 0 100 50">
+                <rect x="0" y="0" width="100" height="50" fill="#000"/>
+            </svg>"##,
+        );
+        let mut target = CanvasDoc::new_blank("Project", 300, 100, None);
+        target.dpi = 25.4;
+
+        add_artwork_to_doc(&mut target, &artwork.path, 0, 2).expect("first artwork");
+        add_artwork_to_doc(&mut target, &artwork.path, 1, 2).expect("second artwork");
+
+        let mut spans = Vec::new();
+        for info in cut_layers(&target) {
+            let layer = target.layer(info.id).expect("added layer");
+            let LayerKind::Vector(vector) = &layer.kind else {
+                panic!("added artwork should be a vector layer");
+            };
+            let left = vector.transform.transform_point([0.0, 0.0])[0];
+            let right = vector.transform.transform_point([100.0, 0.0])[0];
+            spans.push((left, right));
+        }
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(spans.len(), 2, "both files should be in the project");
+        assert_close(spans[0].0, 0.0);
+        assert_close(spans[1].0, 150.0);
+        assert!(
+            spans[0].1 <= spans[1].0 + 0.01,
+            "the two files overlap: {spans:?}"
+        );
+    }
+
+    /// The cells a pick is laid out in: one file fills the sheet, two or three
+    /// sit across it, and a fourth starts a second row.
+    #[test]
+    fn artwork_cells_tile_the_sheet() {
+        let doc = CanvasDoc::new_blank("Sheet", 300, 100, None);
+        assert_eq!(artwork_cell(&doc, 0, 1), (0.0, 0.0, 300.0, 100.0));
+        assert_eq!(artwork_cell(&doc, 0, 2), (0.0, 0.0, 150.0, 100.0));
+        assert_eq!(artwork_cell(&doc, 1, 2), (150.0, 0.0, 150.0, 100.0));
+        assert_eq!(artwork_cell(&doc, 2, 3), (200.0, 0.0, 100.0, 100.0));
+        assert_eq!(artwork_cell(&doc, 3, 4), (0.0, 50.0, 100.0, 50.0));
     }
 
     #[test]
@@ -4648,6 +10601,65 @@ mod tests {
                 .count(),
             1,
             "no second copy of the image is placed"
+        );
+    }
+
+    #[test]
+    fn a_failed_import_is_drawn_as_an_error() {
+        assert!(status_is_error("Open failed: unsupported file"));
+        assert!(status_is_error("Add artwork failed: no vector layers"));
+        assert!(status_is_error("Autosave failed: disk full"));
+        assert!(status_is_error("Capture failed: no camera"));
+        assert!(status_is_error("Could not write export: no space left"));
+        assert!(!status_is_error("Opened /tmp/artwork.svg"));
+        assert!(!status_is_error("Created Sticker: 10 x 20 in"));
+    }
+
+    #[test]
+    fn tracing_a_two_colour_image_keeps_both_colours() {
+        let mut pixels = vec![255u8; 40 * 40 * 4];
+        for y in 8..32 {
+            for x in 4..20 {
+                let i = (y * 40 + x) * 4;
+                pixels[i..i + 4].copy_from_slice(&[5, 5, 5, 255]);
+            }
+            for x in 20..36 {
+                let i = (y * 40 + x) * 4;
+                pixels[i..i + 4].copy_from_slice(&[230, 169, 0, 255]);
+            }
+        }
+        let mut doc =
+            CanvasDoc::from_rgba_image("Two colours", 40, 40, &pixels).expect("image document");
+        doc.dpi = 25.4;
+        let source = first_raster_layer_id(&doc).expect("a raster layer to trace");
+
+        let (layers, contours) =
+            trace_raster_colours_to_layers(&mut doc, source, 4).expect("both colours trace");
+
+        assert_eq!(layers, 2, "one editable layer per colour");
+        assert!(contours >= 2, "{contours} contours");
+        let fills: Vec<[u8; 3]> = doc
+            .layers
+            .iter()
+            .filter_map(|layer| layer.as_vector())
+            .filter_map(|vector| match &vector.content {
+                VectorContent::Path {
+                    fill: VectorFill::Solid(color),
+                    ..
+                } => Some([color.r, color.g, color.b]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills.len(), 2, "both traced layers carry a fill");
+        assert!(
+            fills.iter().any(|[r, g, b]| *r < 20 && *g < 20 && *b < 20),
+            "the black group keeps black: {fills:?}"
+        );
+        assert!(
+            fills
+                .iter()
+                .any(|[r, g, b]| *r > 200 && *g > 140 && *b < 40),
+            "the gold group keeps gold: {fills:?}"
         );
     }
 
@@ -5223,7 +11235,7 @@ mod tests {
         let mut target = CanvasDoc::new_blank("Project", 300, 100, None);
         target.dpi = 25.4;
 
-        let result = add_artwork_to_doc(&mut target, &path);
+        let result = add_artwork_to_doc(&mut target, &path, 0, 1);
         let _ = std::fs::remove_file(&path);
         let (count, warnings) = result.expect("AI should import through the PDF path reader");
 
@@ -5251,8 +11263,133 @@ mod tests {
             let mut target = CanvasDoc::new_blank("Project", 300, 100, None);
             target.dpi = 25.4;
 
-            let _ = add_artwork_to_doc(&mut target, &artwork.path);
+            let _ = add_artwork_to_doc(&mut target, &artwork.path, 0, 1);
         }
+    }
+
+    #[test]
+    fn an_oversized_import_is_tiled_instead_of_vanishing() {
+        let artwork = TempArtwork::svg(
+            "oversized",
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"><rect width="2000" height="1000" fill="#050505"/></svg>"##,
+        );
+        let mut app = app_for_new_project("Wide", 24.0, 24.0, CutUnits::Inches);
+
+        assert!(app.open_path(&artwork.path));
+
+        let doc = app.doc.as_ref().expect("the SVG opened");
+        app.cut.ensure_preview(doc);
+        assert!(
+            app.cut
+                .tiling
+                .as_ref()
+                .is_some_and(|tiling| tiling.sheets.len() > 1),
+            "a 2000 px SVG is wider than the 584 mm sheet, so it tiles"
+        );
+        assert_eq!(app.cut.preview_error, None);
+
+        let placement = canvas_placement(doc, &app.cut).expect("the tiled sheet is mappable");
+        let sheet = &app.cut.tiling.as_ref().expect("tiling").sheets[app.cut.sheet_index];
+        // Choose a document point inside the artwork; the sheet itself can be
+        // taller than the artwork, and a click in that blank area should miss.
+        let doc_point = [doc.width as f32 * 0.25, doc.height as f32 * 0.5];
+        let local = placement.forward(doc_point, 0, 0);
+        assert!(local[0] >= 0.0 && local[0] <= sheet.width_mm);
+        assert!(local[1] >= 0.0 && local[1] <= sheet.height_mm);
+        let round_trip = placement.inverse(local, 0, 0);
+        assert!((round_trip[0] - doc_point[0]).abs() < 1.0e-3);
+        assert!((round_trip[1] - doc_point[1]).abs() < 1.0e-3);
+        assert!(pick_object(doc, local, placement).is_some());
+    }
+
+    #[test]
+    fn a_two_colour_svg_becomes_editable_colour_layers() {
+        let artwork = TempArtwork::svg(
+            "two-colour",
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+                <g fill="#050505"><rect x="0" y="0" width="10" height="10"/></g>
+                <rect x="20" y="0" width="10" height="10" fill="#E6A900"/>
+            </svg>"##,
+        );
+        let mut app = app_for_new_project("Sign", 24.0, 24.0, CutUnits::Inches);
+
+        assert!(app.open_path(&artwork.path));
+
+        let doc = app.doc.as_ref().expect("the SVG opened");
+        let fills: Vec<(u8, u8, u8)> = doc
+            .layers
+            .iter()
+            .filter_map(|layer| layer.as_vector())
+            .filter_map(|vector| match &vector.content {
+                VectorContent::Path {
+                    fill: VectorFill::Solid(color),
+                    ..
+                } => Some((color.r, color.g, color.b)),
+                _ => None,
+            })
+            .collect();
+        assert!(fills.contains(&(5, 5, 5)), "{fills:?}");
+        assert!(fills.contains(&(230, 169, 0)), "{fills:?}");
+        assert!(
+            !doc.layers.iter().any(|layer| {
+                layer
+                    .as_vector()
+                    .is_some_and(|vector| matches!(vector.content, VectorContent::Svg { .. }))
+            }),
+            "the SVG is replaced by editable colour layers"
+        );
+    }
+
+    #[test]
+    fn a_one_colour_svg_becomes_an_editable_colour_layer() {
+        let artwork = TempArtwork::svg(
+            "one-colour",
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect x="0" y="0" width="10" height="10" fill="#E6A900"/></svg>"##,
+        );
+        let mut app = app_for_new_project("Badge", 24.0, 24.0, CutUnits::Inches);
+
+        assert!(app.open_path(&artwork.path));
+
+        let doc = app.doc.as_ref().expect("the SVG opened");
+        assert!(
+            doc.layers
+                .iter()
+                .any(|layer| layer.as_vector().is_some_and(|vector| {
+                    matches!(
+                        vector.content,
+                        VectorContent::Path {
+                            fill: VectorFill::Solid(color),
+                            ..
+                        } if (color.r, color.g, color.b) == (230, 169, 0)
+                    )
+                })),
+            "the one solid fill is kept as a colour layer"
+        );
+        assert!(!doc.layers.iter().any(|layer| {
+            layer
+                .as_vector()
+                .is_some_and(|vector| matches!(vector.content, VectorContent::Svg { .. }))
+        }));
+    }
+
+    #[test]
+    fn fitting_an_oversized_import_makes_it_one_sheet() {
+        let artwork = TempArtwork::svg(
+            "oversized-fit",
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"><rect width="2000" height="1000" fill="#050505"/></svg>"##,
+        );
+        let mut app = app_for_new_project("Wide", 24.0, 24.0, CutUnits::Inches);
+        assert!(app.open_path(&artwork.path));
+        let doc = app.doc.take().expect("the SVG opened");
+        app.cut.ensure_preview(&doc);
+        assert!(app.cut.tiling.is_some());
+
+        app.cut.fit_to_media(&doc);
+        app.cut.layout_changed();
+        app.cut.ensure_preview(&doc);
+
+        assert!(app.cut.tiling.is_none(), "the fitted job is one sheet");
+        assert!(app.cut.preview.is_some());
     }
 
     #[test]
@@ -5260,7 +11397,7 @@ mod tests {
         let mut target = CanvasDoc::new_blank("Project", 300, 100, None);
         let before = target.layers.len();
 
-        let error = add_artwork_to_doc(&mut target, Path::new("notes.txt"))
+        let error = add_artwork_to_doc(&mut target, Path::new("notes.txt"), 0, 1)
             .expect_err("text files should be rejected");
 
         assert!(error.contains("not a vector or image format"));

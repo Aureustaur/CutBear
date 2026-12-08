@@ -1954,6 +1954,50 @@ mod tests {
     }
 
     #[test]
+    fn raster_tracing_ignores_display_opacity_and_blend_mode() {
+        let mut doc = path_doc(40, 40);
+        let id = doc.add_raster_layer("Artwork");
+        let raster = doc
+            .layer_mut(id)
+            .and_then(|layer| layer.as_raster_mut())
+            .expect("raster layer");
+        for y in 2..4 {
+            for x in 2..4 {
+                raster.tiles.set_pixel(x, y, ColorRgba8::BLACK);
+            }
+        }
+        let build = |doc: &CanvasDoc| {
+            build_raster_cut_plan(
+                doc,
+                id,
+                RasterTraceSettings::default(),
+                false,
+                CutLayout::default(),
+                CutterSettings::new(80, 100),
+            )
+            .expect("raster trace should build")
+        };
+        let opaque = build(&doc);
+        assert_eq!(opaque.path_count, 1, "the opaque raster must trace a path");
+        assert_eq!(opaque.job.polylines.len(), 1);
+        assert!(!opaque.preview_polylines.is_empty());
+
+        let layer = doc.layer_mut(id).expect("raster layer");
+        layer.opacity = 0.15;
+        layer.blend_mode = editor_core::BlendMode::Multiply;
+        let display_changed = build(&doc);
+
+        assert_eq!(
+            display_changed.job, opaque.job,
+            "opacity and blend must not change the cut geometry"
+        );
+        assert_eq!(
+            display_changed.preview_polylines, opaque.preview_polylines,
+            "the canvas cut preview must stay on the raw active-layer pixels"
+        );
+    }
+
+    #[test]
     fn selection_outline_builds_a_plan() {
         let mut doc = path_doc(40, 40);
         doc.apply_marquee(

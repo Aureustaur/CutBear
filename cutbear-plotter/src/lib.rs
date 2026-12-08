@@ -43,7 +43,8 @@ pub use serial::{
     available_ports,
 };
 pub use trace::{
-    MAX_TRACE_PIXELS, RasterTraceMode, RasterTraceSettings, trace_layer_pixels, trace_raster_layer,
+    ColourTrace, MAX_TRACE_COLOURS, MAX_TRACE_PIXELS, MIN_TRACE_COLOURS, RasterTraceMode,
+    RasterTraceSettings, trace_layer_pixels, trace_raster_layer, trace_raster_layer_colours,
     trace_raster_layer_in_selection, trace_selection,
 };
 pub use transport::{MockTransport, MockTransportError, Transport};

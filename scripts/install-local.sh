@@ -60,6 +60,21 @@ if [ ! -x "$binary" ]; then
   echo "cutbear: no $profile binary at $binary; run again without --no-build" >&2
   exit 1
 fi
+if [ "$build" -eq 0 ]; then
+  # --no-build must never reinstall an executable that predates the
+  # checkout's Rust sources; that is how a desktop launcher ends up showing
+  # an older UI after a successful build.
+  newer_source=$(find "$root" \
+    -path "$root/target" -prune -o \
+    -path "$root/.git" -prune -o \
+    -type f \( -name '*.rs' -o -name Cargo.toml -o -name Cargo.lock -o -name build.rs \) \
+    -newer "$binary" -print -quit 2>/dev/null)
+  if [ -n "$newer_source" ]; then
+    echo "cutbear: $binary is older than ${newer_source#"$root/"}" >&2
+    echo "cutbear: run without --no-build to rebuild before installing" >&2
+    exit 1
+  fi
+fi
 
 # Replace the installed binary in one rename, so a running window keeps its
 # own inode and a half-copied file is never left in place.

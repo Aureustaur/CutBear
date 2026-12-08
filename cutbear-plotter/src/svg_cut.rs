@@ -15,7 +15,7 @@ use cutbear_core::{
     BooleanOp, ImportTimer, MAX_IMPORT_PATHS, MAX_IMPORT_POINTS, boolean, check_import_byte_len,
     check_import_path_points, import_path_limit_error, import_point_limit_error,
 };
-use editor_core::{Affine2D, AnchorPoint, VectorPath, VectorSubpath};
+use editor_core::{Affine2D, AnchorPoint, ColorRgba8, VectorPath, VectorSubpath};
 use resvg::{tiny_skia, usvg};
 
 use crate::flatten::{Point, Polyline, flatten_path};
@@ -83,6 +83,24 @@ pub struct SvgCutGeometry {
     pub path_count: usize,
     /// Unsupported features found while extracting, each reported once.
     pub warnings: Vec<SvgCutFeature>,
+    /// The visible geometry split by its solid fill colour, so a sign keeps
+    /// its black and gold as editable layers instead of one silhouette. A
+    /// gradient or pattern fill has no single colour and leaves its path out.
+    pub colours: Vec<SvgColourPath>,
+    /// Whether a visible path paints with a gradient, pattern, or partial
+    /// opacity, so the artwork cannot be split into solid colour layers.
+    pub has_non_solid_fill: bool,
+}
+
+/// One solid fill colour's share of an SVG's cut geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SvgColourPath {
+    /// The fill colour the paths were painted with.
+    pub color: ColorRgba8,
+    /// Those paths' contours, with transforms baked in.
+    pub path: VectorPath,
+    /// How many SVG path elements contributed to this colour.
+    pub path_count: usize,
 }
 
 /// Extracts direct-cut Bezier geometry from an imported SVG document.
@@ -491,6 +509,40 @@ fn svg_cut_geometry_with_test_font(raw_svg: &str) -> Result<SvgCutGeometry, Stri
     svg_cut_geometry_with_options(raw_svg, &opts, missing_text_font)
 }
 
+/// The single solid colour a path is painted with, or `None` for a gradient,
+/// pattern, or translucent paint, which cannot become a solid vinyl layer.
+/// The caller still cuts such a path; `has_non_solid_fill` stops the artwork
+/// from being split by colour.
+fn solid_paint_colour(
+    path: &usvg::Path,
+    fill_visible: bool,
+    stroke: Option<&usvg::Stroke>,
+    out: &mut SvgCutGeometry,
+) -> Option<ColorRgba8> {
+    let paint = if fill_visible {
+        path.fill().map(|fill| (fill.paint(), fill.opacity().get()))
+    } else {
+        stroke.map(|stroke| (stroke.paint(), stroke.opacity().get()))
+    };
+    let (paint, opacity) = paint?;
+    if opacity < 0.999 {
+        out.has_non_solid_fill = true;
+        return None;
+    }
+    match paint {
+        usvg::Paint::Color(color) => Some(ColorRgba8::from_rgba(
+            color.red,
+            color.green,
+            color.blue,
+            255,
+        )),
+        _ => {
+            out.has_non_solid_fill = true;
+            None
+        }
+    }
+}
+
 fn collect_svg_group(
     group: &usvg::Group,
     out: &mut SvgCutGeometry,
@@ -532,6 +584,7 @@ fn collect_svg_group(
                 // Counted before the Bezier path is built, so a path that
                 // alone exceeds the per-path ceiling never allocates.
                 check_import_path_points(path.data().segments().count(), "SVG")?;
+                let paint_colour = solid_paint_colour(path, fill_visible, stroke, out);
                 let mut extracted = if fill_visible {
                     // A filled path is cut at its fill; a stroke on the same
                     // path only thickens the drawn edge, it is not the piece.
@@ -556,7 +609,19 @@ fn collect_svg_group(
                 }
                 budget.add(&extracted.subpaths)?;
                 out.path_count += 1;
-                out.path.subpaths.extend(extracted.subpaths);
+                out.path.subpaths.extend(extracted.subpaths.clone());
+                if let Some(color) = paint_colour {
+                    if let Some(entry) = out.colours.iter_mut().find(|entry| entry.color == color) {
+                        entry.path.subpaths.extend(extracted.subpaths);
+                        entry.path_count += 1;
+                    } else {
+                        out.colours.push(SvgColourPath {
+                            color,
+                            path: extracted,
+                            path_count: 1,
+                        });
+                    }
+                }
             }
             usvg::Node::Text(text) => {
                 let before = out.path_count;
@@ -1198,6 +1263,41 @@ fn map_svg_point(transform: tiny_skia::Transform, point: tiny_skia::Point) -> [f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_two_colour_svg_keeps_a_path_per_fill() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <g fill="#050505"><rect x="0" y="0" width="10" height="10"/></g>
+            <rect x="20" y="0" width="10" height="10" fill="#E6A900"/>
+        </svg>"##;
+
+        let geometry = svg_cut_geometry(svg).expect("the sign imports");
+
+        assert!(!geometry.has_non_solid_fill);
+        assert_eq!(geometry.colours.len(), 2, "{:?}", geometry.colours);
+        assert_eq!(geometry.path.subpaths.len(), 2, "the cut is unchanged");
+        assert_eq!(geometry.colours[0].color.r, 5);
+        assert_eq!(geometry.colours[0].path_count, 1);
+        assert_eq!(geometry.colours[1].color.g, 169);
+        assert_eq!(geometry.colours[1].path_count, 1);
+    }
+
+    #[test]
+    fn a_gradient_svg_is_not_split_by_colour() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <defs><linearGradient id="g"><stop stop-color="#050505"/><stop offset="1" stop-color="#E6A900"/></linearGradient></defs>
+            <rect x="0" y="0" width="10" height="10" fill="url(#g)"/>
+        </svg>"##;
+
+        let geometry = svg_cut_geometry(svg).expect("the gradient imports");
+
+        assert!(
+            geometry.has_non_solid_fill,
+            "a gradient has no single colour"
+        );
+        assert!(geometry.colours.is_empty());
+        assert_eq!(geometry.path.subpaths.len(), 1, "the cut is unchanged");
+    }
 
     fn text_svg(attributes: &str) -> String {
         format!(

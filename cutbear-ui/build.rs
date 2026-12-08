@@ -7,6 +7,23 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:rerun-if-env-changed=CUTBEAR_GIT_COMMIT");
+    // The standalone app recompiles when its own sources change but this
+    // library may not, which would leave the About window's build stamp
+    // behind the executable. Watch the sibling packages when this checkout
+    // has them, so a local build always describes the binary it is linked
+    // into. A vendored copy without those paths simply skips them.
+    for path in [
+        "../cutbear-app/src",
+        "../cutbear-core/src",
+        "../cutbear-plotter/src",
+        "../cutbear-cli/src",
+        "../Cargo.toml",
+        "../Cargo.lock",
+    ] {
+        if std::path::Path::new(path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
     let commit = git_commit(env!("CARGO_MANIFEST_DIR"));
     let epoch = build_epoch();
     let out = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR for build scripts");

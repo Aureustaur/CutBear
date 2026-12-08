@@ -7,6 +7,7 @@
 //! RPSD format there. On timeout the parent kills and reaps the child, so no
 //! unbounded worker is left behind.
 
+use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -73,7 +74,7 @@ pub fn import_through_child(program: &Path, input: &Path) -> Result<CanvasDoc, S
         .arg(&output)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("failed to start the {format} import worker: {error}"))?;
 
@@ -86,8 +87,18 @@ pub fn import_through_child(program: &Path, input: &Path) -> Result<CanvasDoc, S
     };
     if !status.success() {
         let _ = std::fs::remove_file(&output);
+        // The worker's reason is worth more than its exit code alone, so it
+        // travels back in the message the Open dialog shows.
+        let mut detail = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut detail);
+        }
+        let detail = detail.trim();
         return Err(match status.code() {
-            Some(code) => format!("the {format} import worker exited with status {code}"),
+            Some(code) if detail.is_empty() => {
+                format!("the {format} import worker exited with status {code}")
+            }
+            Some(code) => format!("the {format} import worker exited with status {code}: {detail}"),
             None => format!("the {format} import worker ended abnormally"),
         });
     }
@@ -145,6 +156,48 @@ mod tests {
         let doc = load_rpsd_file(&output).expect("load the converted project");
 
         assert!(doc.width > 0 && doc.height > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_worker_reports_its_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cutbear-worker-fail-{}-{}",
+            std::process::id(),
+            NEXT_WORKER_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the work directory");
+        let program = dir.join("worker.sh");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\necho 'the parser said no' >&2\nexit 7\n",
+        )
+        .expect("write the worker");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("make the worker executable");
+        let input = dir.join("artwork.svg");
+        std::fs::write(&input, "<svg/>").expect("write the input");
+
+        // A concurrent fork can inherit this just-written file for a moment,
+        // which Linux reports as ETXTBSY. Retry that, not a real failure.
+        let mut error = String::new();
+        for _ in 0..5 {
+            match import_through_child(&program, &input) {
+                Ok(_) => panic!("the worker should fail"),
+                Err(candidate) => error = candidate,
+            }
+            if !error.contains("Text file busy") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(error.contains("status 7"), "{error}");
+        assert!(error.contains("the parser said no"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

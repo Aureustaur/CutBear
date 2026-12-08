@@ -7,6 +7,241 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The Image screen paints when you pick a brush.** The canvas used to switch
+  between the pixel editor and the object editor based on which inspector page
+  was open and whether the active layer happened to be a raster, so choosing
+  the brush with a type or shape layer selected left a canvas where a drag did
+  nothing, with no message. The canvas now follows the tool you chose: the
+  pixel tools always show the pixel editor, and choosing a pixel tool when a
+  vector or type layer is active adds a transparent **Paint** layer above the
+  artwork and selects it. A new project also opens with the brush chosen, so
+  the first drag on a new sheet paints. The zoom and pan reset when a different
+  document opens, so a new canvas cannot inherit the previous file's view and
+  leave clicks outside the image.
+
+### Added
+
+- **Type gains a real style block.** The Type page now carries a **Fill**
+  colour well with the twelve paint swatches, a **Rotation** angle that turns
+  the selected layer about its own centre (type used to have to be converted
+  to outlines before it could rotate), and a **Wrap** box: give it a width in
+  millimetres and long lines wrap inside it, or leave it off for point text
+  that runs as wide as the line needs. All three are live on the selected type
+  layer, one undo step per edit, and remembered for the next layer. Bold,
+  italic, alignment, line height, tracking, and the arc bend are unchanged.
+- **New documents open on a sign or decal canvas.** **New Project** now leads
+  with a canvas preset — decal (4 × 6 in), bumper sticker (3 × 8 in), small
+  sign (12 × 18 in), yard sign (18 × 24 in), storefront sign (24 × 36 in), or
+  banner (24 × 48 in) — drawn as a live outline at its real proportions, with
+  Portrait/Landscape and millimetre or inch entry. Picking a preset also names
+  a still-generic canvas after it; editing the size or orientation returns the
+  picker to Custom. A **Detail** setting chooses the canvas resolution — Cut
+  (1 px/mm), Standard (2), Detail (4, the default), or Photo (8) — so a placed
+  photo keeps its detail when it is traced, while the cut size stays exact at
+  every setting. The dialog shows the resulting pixel size and megapixels, and
+  a canvas that would exceed 24 MP or 16,384 px on an edge disables **Create**
+  and says why, so a banner cannot allocate an enormous canvas. The new canvas
+  opens on the Image screen with the inspector on Layers.
+- **The Image screen now opens like ImageBear and draws vectors.** The
+  left rail is an icon-only tool column instead of a row of unexplained
+  letters: **Select**, **Pen**, **Rectangle**, **Ellipse**, and **Type** for
+  vector work (V/P/R/O/T), then **Marquee**, **Brush**, **Eraser**,
+  **Eyedropper**, and **Fill** for pixels (M/B/E/I/G). The right dock leads
+  with ImageBear's **Color** block — a live colour well, hex value, Black reset,
+  and twelve swatches — above **Layers**, **Object**, **Type**, **Image**,
+  **Paths**, and **Print**, with Layers as the default page. The Pen places
+  corner points, closes a filled shape when its first point is clicked, and
+  double-clicking finishes an open cut line; Rectangle and Ellipse drag out
+  filled layers; Type places a live layer at the click. The Type page adds
+  bold, italic, left/centre/right alignment, line height, and a live arc bend,
+  and its installed-font list now offers up to 160 families. **File > Export
+  Artwork SVG...** writes the design itself as editable millimetre-scale
+  paths, **Export Cut Job SVG...** writes the laid-out cut outlines, and
+  **Export Cutter File...** writes HPGL, GPGL, or DMPL for the machine; no web
+  or flattened-image export is offered.
+- **The Image page edits pixels, not only cut paths.** Opening an image now
+  lands on a dedicated **Image** inspector page and a checkerboard pixel canvas
+  instead of only the traced cutter preview. The active raster can be lit and
+  coloured with brightness/contrast, exposure, hue/saturation, vibrance, black
+  & white, shadows/highlights, threshold, posterize, invert, and desaturate;
+  filtered with Gaussian blur, sharpen, unsharp mask, vignette, mosaic, noise,
+  emboss, and find edges; scaled, rotated, and flipped in place; and the whole
+  sheet can be turned, flipped, or cropped to the image. The pixel canvas has
+  fit and 100% views (native pixels up to 24 MP), wheel zoom, Space-drag or
+  middle-drag pan, and a drag marquee with Shift-add and Alt-subtract, so
+  adjustments and filters can stay inside a selected area. Moving an
+  adjustment or filter slider previews the result live on the canvas without
+    touching the document; choosing a preset also previews immediately, so even
+  slider-free operations such as Invert and Find Edges can be judged before
+  Apply. Large full-image drags and large rectangular selections stay
+  responsive on a reduced-size preview, then settle on exact full-resolution
+  pixels when the slider is released; small or free-form selections preview at
+  full resolution so their edges stay exact. The reduced base is kept through the exact settle so the next
+  drag starts without rebuilding it. **Apply** commits that preview as one undo
+  step, only the matching tool's Apply is enabled while a preview is visible,
+  and changing tools or inspector pages cancels it. Saving while a preview is
+  visible writes the committed pixels and cancels the preview with a note that
+  it was not applied; export waits for Apply or Cancel. Image selections limit
+  pixel edits only; they never change the cut source. Every edit is one undo
+  step, neutral operations are refused, and the preview refreshes as soon as
+  pixels change. The Image menu opens the editor and handles canvas turns,
+  flips, and crop; the Filter menu lists every bundled filter by name. The
+  File > Load Image flow opens on **Trace each colour to its own layer**, so a
+  loaded image arrives in the Image screen as editable vectors, with **Keep as
+  a raster layer (edit pixels)** one radio click away.
+- **The artwork canvas now draws as well as edits.** The left rail carries
+  ImageBear-style **Marquee**, **Brush**, **Eraser**, **Eyedropper**, and
+  **Fill** tools, with M/B/E/I/G shortcuts, `[` / `]` sizing, a brush cursor,
+  a colour picker, twelve swatches, and an options bar carrying the named brush
+  preset, blend mode, size, hardness, opacity, flow, and spacing. The full Draw
+  section adds tip shape, smoothing, and scatter; the eraser lifts pixels; the
+  eyedropper samples the composite; and the paint bucket honours tolerance,
+  contiguous mode, fill opacity, and the active pixel selection. The canvas
+  covers the whole sheet rather than the active layer's tight ink bounds, so
+  the first dab, painting into transparent margins, and erasing to empty no
+  longer re-fit or jump the view. The canvas shows the engine's visible
+  composite — raster, vector, text, opacity, blend modes, masks, and adjustment
+  layers — while edits target the active raster. **+ Paint layer** in the Layers
+  panel adds a transparent raster layer, and the Layers header carries the
+  active layer's blend mode and opacity (one undo step per opacity drag). Both
+  controls are labelled canvas-composite-only for cutting because raster
+  tracing follows the active layer's raw pixels. Compound pixel selections are
+  outlined by their true contour instead of a bounding box. The tool-rail colour well opens the same live picker as the options bar.
+  Every brush and eraser drag is one undo step, large photos paint through a
+  reduced live proxy that settles at native resolution on release, a click
+  outside the active pixel selection says so in the status bar, and painting is
+  blocked while a throwaway adjustment/filter preview is on screen. The artwork
+  options row names the active layer as the cut source before **Send to cut**. The **Send to cut →** button in the options bar deliberately leaves
+  the artwork canvas for Cut, where tracing and sending live; it is
+  disabled until an adjustment or filter preview is applied or cancelled.
+- **The top menus now match the artwork workflow:** File, Edit, Image, Layer,
+  Select, Filter, View, and Help. Layer keeps duplicate/reorder/delete and the
+  type commands; Select offers Select All Pixels, Deselect, and Crop Canvas to
+  Selection; Filter lists every bundled image filter.
+
+### Changed
+
+- **Two screens, Image and Cut, switch with a tab.** The document row now
+  carries **Image** and **Cut** tabs instead of the old Design / Layout & cut
+  switch, and each tab changes the canvas and the panels beside it: Image
+  keeps the tool rail, the inspector dock, and the vector and pixel canvases,
+  while Cut keeps the whole vinyl sheet and the cutter stages. The Image
+  screen's primary **Send to cut →** button sits in the options row on every
+  inspector page, so a finished design reaches the Cut screen in one click;
+  **← Image** returns. Loading an image opens in the Image screen and offers
+  the colour trace first, so the artwork arrives as one editable vector layer
+  per colour. **Export SVG...** on the Image screen (also **File > Export
+  Artwork SVG...**) writes the design itself as editable vector paths — one
+  copy at its true size, with no copies, rotation, mirroring, tiling, or
+  weeding — while **File > Export Cut Job SVG...** keeps the laid-out sheet.
+- **The workspace reads like an editor, not a form.** CutBear now has the
+  ImageBear-style shell: File, Edit, Image, Layer, Select, Filter, View and Help
+  menus; a context row for the current inspector page with Add Artwork, text,
+  Fit sheet and Send to cut; a document tab row with the Image and Cut
+  tabs; a narrow left rail; the inspector docked on the right; and a status
+  strip naming the selected object, its physical size, the sheet count and the
+  save state. On the Image page the options row becomes the artwork tool strip,
+  ending in **Send to cut →**. The inspector is split into **Layers**, **Object**, **Type**,
+  **Image**, **Paths** and **Print** pages instead of one long scroll, and physical rulers
+  along the design canvas read in the project's inches or millimetres. The
+  Layers list runs top-first, clicking the painted part of a path, type or
+  image object on the canvas selects it, and the status strip reports that
+  object's own size in Image and the cut job's artwork size in Cut. Image
+  and Cut share the loaded sheet, canvas selection also reaches tiled
+  sheets, and Fit sheet only reports a fit when the scale actually changes.
+  Type commands from the Cut screen return to Image so the inspector they
+  open is visible, and type edits rebuild the cut preview immediately.
+- **The Set up stage is four tabs.** Job (what to cut, its size, and its copies),
+  Cutter (machine, port, force, speed), Material (vinyl, material preset, blade,
+  weeding) and More (print & cut, calibration, saved layouts, About) replace one
+  long scroll of folded sections, so the controls a job is changed with sit one
+  click away. The stage strip above the tabs works like a tab bar instead of a
+  numbered stepper.
+- **The cutter dialog reads like a cut dialog.** The Send stage leads with the
+  job's own size, the colour list quotes each colour's job size, Destination is a
+  short machine/port/force/speed/passes grid, and the footer adds a **Total
+  size** line beside **Send**, **Done** and **More...**. Paragraph-long
+  explanations moved into hover text.
+- **What to cut.** The source picker says what the next cut will contain in one
+  sentence, and **Add artwork...** now sits next to it.
+- **One colour list, one set of controls.** The Send list and the Job tab draw
+  the same row: tick, swatch, job label, copies and preview. **Show whole job**
+  leaves a colour preview for the shared sheet, and leaving Send clears it, so
+  the canvas and the cut-area figures always agree. Each row quotes the job's
+  one-copy size, a multi-colour row adds the colour's own sheet, and the Job
+  tab names the shared **whole-job cut area** next to the previewed colour's
+  sheet.
+- **Adding several images at once.** Add artwork accepts a multi-file pick and
+  lays the files out across the sheet, up to three across then a new row, so a
+  batch of logos lands side by side instead of in one pile. Each image still gets
+  its own trace-or-keep choice in turn.
+- **Tracing can keep the image's colours.** The trace choice now offers **Trace
+  each colour to its own layer** beside the single-colour outline. A colour
+  trace groups the image's ink into two to eight colours, gives every colour a
+  layer filled with that colour and no stroke, so a two-colour sign traces into
+  a black layer and a gold layer that cut as separate colour jobs instead of
+  one monochrome outline. White and transparent pixels are treated as the page,
+  not as ink, and the soft pixels along an edge are folded into the nearest
+  colour instead of cutting as thin grey layers of their own; specks too small
+  to be a cut shape are dropped.
+- **An imported SVG keeps its colours.** A sign whose paths carry two or more
+  solid fill imports as one editable fill layer per colour, including a white
+  fill and a single-colour file, each named with that colour and cut as its own
+  colour job instead of one SVG layer that the canvas could only draw as black
+  outlines. The status line says how many colour layers the import made. Gradients, patterns and
+  translucent paints have no single colour, so those artworks stay a live SVG
+  layer.
+- **The Design panel edits the artwork, not only its type.** A **Layers** list
+  shows every layer with its kind, a colour swatch, and its visibility, and
+  clicking a row makes it the active layer; a long name keeps its colour at the
+  end, and **Delete layer** removes the active one. A **Transform** section
+  moves the active layer by signed millimetres and scales or rotates vector
+  layers about the document centre, so an imported SVG or a traced colour can
+  be nudged, resized and turned on the sheet without leaving CutBear. **All
+  visible layers** applies one transform to the whole traced logo so its
+  colours stay aligned, recorded as one undo step so undo cannot leave half a
+  logo moved; the locked background is never moved. **Undo** and **Redo** sit
+  above the list (Ctrl+Z and Ctrl+Shift+Z) so a wrong move, scale or delete is
+  one step back. Every one of these edits marks the project unsaved, so it
+  reaches the save and close checks.
+
+### Fixed
+
+- **Layer opacity and blend no longer imply a different cut.** The Layers
+  header now labels both controls as canvas-composite-only for cutting, and
+  the artwork hint and **Send to cut** tooltip say raster tracing uses the
+  active layer's raw pixels. Fading or blending a layer still changes the
+  canvas composite but leaves the cut outline alone; a regression test locks
+  that in.
+- **An artwork larger than the sheet says so instead of looking empty.** An
+  oversized import is tiled across sheets, and the Design canvas used to show
+  only sheet one with nothing to explain the missing rest. It now draws an
+  orange banner naming the sheet being shown out of the total and a **Fit to
+  sheet** button that scales the artwork down to one piece.
+- **A failed import is red and says why.** The status line draws failures in
+  the error colour rather than the same muted grey as routine progress, and an
+  SVG or PSD whose importer worker fails now quotes the worker's own error
+  message instead of only its exit code.
+- **A colour's cut area follows that colour.** The colour queue and the colour
+  preview now size each job to its own artwork, so the red hearts in a two-colour
+  decal get a small piece of vinyl instead of the tall sheet the black lettering
+  needs. The Layout screen, the design canvas and the Send summary all draw that
+  colour's own cut area. This holds even when the whole job's cut area was sized
+  by hand, which turns the automatic fit off: a colour job is one piece of vinyl,
+  so it is always fitted to that colour's own artwork. A single-colour job is
+  the whole job, so it still follows the cut area like the shared layout does.
+  A colour sheet is clamped to the loaded roll and the selected cutter, so a
+  colour too wide for the machine is reported instead of silently queued.
+- **An unticked colour stays out of the send.** When the artwork holds several
+  colours the colour queue leads even if only one colour is ticked, and the
+  keyboard chord starts the same job the Send button would, so unticking a colour
+  can no longer send the whole decal on one sheet. With nothing ticked, Send does
+  nothing instead of falling back to the whole job.
+- **Total size is the job's real footprint.** The footer quotes the size the
+  preview draws, copies included, for one colour's sheet or the whole job.
+
 ## [1.0.0] - 2026-12-06
 
 CutBear 1.0.0 is the first stable release: the local-only cutter workflow, the
