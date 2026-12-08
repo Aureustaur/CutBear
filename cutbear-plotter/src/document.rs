@@ -785,13 +785,15 @@ fn styled_text_polylines(
     // The canvas clips a text box's copy at its bottom edge, mid-glyph where
     // the edge crosses one; the cut has to follow that edge rather than keep
     // the whole glyph or drop it.
-    let base = match text.box_height {
-        Some(height) => {
-            let bottom = transform.transform_point([0.0, text.pos[1] + height.max(0.0)])[1];
-            clip_to_bottom(base, bottom)
-        }
-        None => base,
-    };
+    let mut base = base;
+    if let Some(height) = text.box_height {
+        let bottom = transform.transform_point([0.0, text.pos[1] + height.max(0.0)])[1];
+        base = clip_to(base, ClipEdge::Bottom(bottom));
+    }
+    if let Some(width) = text.box_width {
+        let right = transform.transform_point([text.pos[0] + width.max(0.0), 0.0])[0];
+        base = clip_to(base, ClipEdge::Right(right));
+    }
     if base.is_empty() {
         return (base, Vec::new());
     }
@@ -905,11 +907,44 @@ fn grow_filled_region(polylines: &[Polyline], distance: f32) -> (Vec<Polyline>, 
     }
 }
 
-/// Cuts polylines at the half-plane `y <= bottom`, the way a text box clips its
-/// copy on the canvas. Each crossing edge gets a vertex on the line, so a glyph
-/// that straddles the edge keeps its visible part with a straight cut edge, and
-/// a contour entirely below the edge disappears.
-fn clip_to_bottom(polylines: Vec<Polyline>, bottom: f32) -> Vec<Polyline> {
+/// One edge of a text box that the canvas clips its copy against, in the
+/// coordinates of the geometry being cut.
+#[derive(Clone, Copy)]
+enum ClipEdge {
+    /// Keep everything at or above this y; document y runs downward.
+    Bottom(f32),
+    /// Keep everything at or to the left of this x.
+    Right(f32),
+}
+
+impl ClipEdge {
+    fn inside(self, point: &Point) -> bool {
+        match self {
+            Self::Bottom(limit) => point.y <= limit,
+            Self::Right(limit) => point.x <= limit,
+        }
+    }
+
+    /// Where the segment from `a` to `b` meets the edge.
+    fn meet(self, a: &Point, b: &Point) -> Point {
+        match self {
+            Self::Bottom(limit) => {
+                let t = (limit - a.y) / (b.y - a.y);
+                Point::new(a.x + (b.x - a.x) * t, limit)
+            }
+            Self::Right(limit) => {
+                let t = (limit - a.x) / (b.x - a.x);
+                Point::new(limit, a.y + (b.y - a.y) * t)
+            }
+        }
+    }
+}
+
+/// Cuts polylines at one edge of a text box, the way the canvas clips the copy
+/// that runs past it. Each crossing edge gets a vertex on the box line, so a
+/// glyph that straddles the edge keeps its visible part with a straight cut,
+/// and a contour entirely past the edge disappears.
+fn clip_to(polylines: Vec<Polyline>, edge: ClipEdge) -> Vec<Polyline> {
     let mut clipped = Vec::with_capacity(polylines.len());
     for polyline in polylines {
         let points = &polyline.points;
@@ -923,14 +958,10 @@ fn clip_to_bottom(polylines: Vec<Polyline>, bottom: f32) -> Vec<Polyline> {
             } else {
                 points[index - 1]
             };
-            let current_inside = current.y <= bottom;
-            let previous_inside = previous.y <= bottom;
+            let current_inside = edge.inside(current);
+            let previous_inside = edge.inside(&previous);
             if current_inside != previous_inside {
-                let t = (bottom - previous.y) / (current.y - previous.y);
-                kept.push(Point::new(
-                    previous.x + (current.x - previous.x) * t,
-                    bottom,
-                ));
+                kept.push(edge.meet(&previous, current));
             }
             if current_inside {
                 kept.push(*current);
@@ -1716,6 +1747,45 @@ mod tests {
                     .iter()
                     .any(|point| (point.y - bottom).abs() < 0.01)),
             "no contour follows the box's bottom edge"
+        );
+
+        // Glyphs that overflow a narrow box are clipped at its right edge too.
+        // One 120 px W in a 64 px box cannot wrap, so it overflows the width.
+        let mut wide = TextLayer::new("WW", [10.0, 90.0], ColorRgba8::BLACK, 200, 200);
+        wide.font_size = 120.0;
+        wide.box_width = Some(64.0);
+        wide.box_height = Some(200.0);
+        let wide_id = doc.add_text_layer("Wide", wide);
+        let wide_layer = doc.layer(wide_id).expect("the wide text layer");
+        let wide_text = wide_layer.as_text().expect("text");
+        let clipped = styled_text_polylines(
+            wide_text,
+            &wide_layer.styles,
+            Affine2D::IDENTITY,
+            CUT_TOLERANCE_MM,
+            1.0,
+        )
+        .0;
+
+        assert!(!clipped.is_empty(), "part of the overflow remains");
+        let right = wide_text.pos[0] + 64.0;
+        for polyline in &clipped {
+            for point in &polyline.points {
+                assert!(
+                    point.x <= right + 0.01,
+                    "a cut point at {} runs past the box's right edge {right}",
+                    point.x
+                );
+            }
+        }
+        assert!(
+            clipped
+                .iter()
+                .any(|polyline| polyline
+                    .points
+                    .iter()
+                    .any(|point| (point.x - right).abs() < 0.01)),
+            "no contour follows the box's right edge"
         );
     }
 

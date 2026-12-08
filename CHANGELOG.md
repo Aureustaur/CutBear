@@ -20,9 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Area-text cuts clip at the box edge, mid glyph.** A text box with a height
   used to drop any line whose baseline sat below the bottom from the cut, so a
   line the canvas showed half-clipped disappeared from the blade entirely. The
-  cut now clips the flattened glyph outlines against the box's bottom edge:
-  each crossing contour gets vertices on the line and closes along it, exactly
-  where the canvas stops drawing. Dragging a text box out with the **Type**
+  cut now clips the flattened glyph outlines against the box's bottom edge, and
+  against its right edge too, so a word too long for the box is cut off where
+  the canvas cuts it: each crossing contour gets vertices on the line and
+  closes along it, exactly where the canvas stops drawing. Dragging a text box out with the **Type**
   tool also draws the rectangle live while the pointer moves, not only on
   release.
 - **The Image screen paints when you pick a brush.** The canvas used to switch
