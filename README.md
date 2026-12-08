@@ -6,9 +6,9 @@
 
 **Completely local sign-vinyl cutting in Rust. No account, no AI, no nonsense.**
 
-![Version: v1.0.0](https://img.shields.io/badge/Version-v1.0.0-success.svg)![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)![Platform: Linux | Windows | macOS](https://img.shields.io/badge/Platform-Linux_%7C_Windows_%7C_macOS-orange.svg)![Stack: Rust | egui](https://img.shields.io/badge/Stack-Rust_%7C_egui-red.svg)![Local: No AI | No Telemetry](https://img.shields.io/badge/Local-No_AI_%7C_No_Telemetry-success.svg)
+![Version: v1.0.1](https://img.shields.io/badge/Version-v1.0.1-success.svg)![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)![Platform: Linux | Windows | macOS](https://img.shields.io/badge/Platform-Linux_%7C_Windows_%7C_macOS-orange.svg)![Stack: Rust | egui](https://img.shields.io/badge/Stack-Rust_%7C_egui-red.svg)![Local: No AI | No Telemetry](https://img.shields.io/badge/Local-No_AI_%7C_No_Telemetry-success.svg)
 
-[**Releases**](https://github.com/morganlowe/CutBear/releases) · [**Report Bug**](https://github.com/morganlowe/CutBear/issues) · [**Request Feature**](https://github.com/morganlowe/CutBear/issues) · [**Security**](SECURITY.md)
+[**Releases**](https://github.com/Aureustaur/CutBear/releases) · [**Report Bug**](https://github.com/Aureustaur/CutBear/issues) · [**Request Feature**](https://github.com/Aureustaur/CutBear/issues) · [**Security**](SECURITY.md)
 
 ---
 
@@ -17,19 +17,19 @@
 
 ---
 
-CutBear is version 1.0.0 and lives at [github.com/morganlowe/CutBear](https://github.com/morganlowe/CutBear). It is the completely local sign-vinyl cutting companion to [ImageBear](https://github.com/morganlowe/ImageBear) (formerly PhotoBear) for signs, decals, and apparel — a pure-Rust workspace with no account, no AI, no cloud calls, and no telemetry. The desktop application uses `eframe`/`egui`, and every cutter-facing calculation also runs headlessly through `cutbear-core` and `cutbear-cli`.
+CutBear is version 1.0.1 and lives at [github.com/Aureustaur/CutBear](https://github.com/Aureustaur/CutBear). It is the completely local sign-vinyl cutting companion to [ImageBear](https://github.com/Aureustaur/ImageBear) (formerly PhotoBear) for signs, decals, and apparel — a pure-Rust workspace with no account, no AI, no cloud calls, and no telemetry. The desktop application uses `eframe`/`egui`, and every cutter-facing calculation also runs headlessly through `cutbear-core` and `cutbear-cli`.
 
 CutBear uses ImageBear's `editor-core` document engine at the dedicated `editor-core-v1.2.2` engine tag for RPSD, PSD, SVG, PDF, DXF, and image import (fetched by Cargo during a source build; it does not bundle or launch ImageBear). EPS and PostScript are read by CutBear's own `cutbear-core` importer rather than the engine so vector files cut their true cubic curves: each paint colour becomes its own layer with that fill (separating multi-colour artwork into one vinyl job per colour), and a full-page white background — or a white fill spanning all painted artwork when no `%%BoundingBox` is declared — is automatically skipped instead of being cut.
 
 ## Which App Do I Need?
 
-CutBear, [ImageBear](https://github.com/morganlowe/ImageBear), and [InkBear](https://github.com/morganlowe/InkBear) form the Bear family of local-first creative tools, with separate downloads and release notes:
+CutBear, [ImageBear](https://github.com/Aureustaur/ImageBear), and [InkBear](https://github.com/Aureustaur/InkBear) form the Bear family of local-first creative tools, with separate downloads and release notes:
 
 | Goal                                                                 | Application                                                       |
 |----------------------------------------------------------------------|-------------------------------------------------------------------|
 | Cut vinyl, make signs, or send jobs to a plotter                     | **CutBear**                                                       |
-| Edit photos, composites, vectors, text, and animation                | [**ImageBear**](https://github.com/morganlowe/ImageBear)          |
-| Paint and illustrate with a SAI or Clip Studio Paint style workspace | [**InkBear**](https://github.com/morganlowe/InkBear)              |
+| Edit photos, composites, vectors, text, and animation                | [**ImageBear**](https://github.com/Aureustaur/ImageBear)          |
+| Paint and illustrate with a SAI or Clip Studio Paint style workspace | [**InkBear**](https://github.com/Aureustaur/InkBear)              |
 | Edit a design and then cut it                                        | Save an RPSD or PSD in ImageBear, then open it in CutBear         |
 | Paint an illustration, refine it, and cut it                         | Save RPSD in InkBear -> edit/text in ImageBear -> open in CutBear |
 
@@ -114,9 +114,9 @@ CutBear 1.0.0 establishes the local-only cutting baseline across four subsystems
   px on an edge disables **Create** with the reason. The new canvas opens on
   the Image screen at that physical size (rounded to whole millimetres).
 * **Direct Sizing & Trim to Artwork:** **Cut area follows the artwork** sizes the cut area automatically around artwork, copies, gaps, and margins unless set manually (with ratio lock and `in` / `mm` / `%` entry). **Trim to Artwork** crops wide empty margins in one undo step while keeping blade offset and overcut inside the edge.
-* **Artwork tools, then cutting:** the left rail is an icon-only ImageBear-style tool column rather than a row of letters. **Select**, **Pen**, **Rectangle**, **Ellipse**, and **Type** draw and edit vectors with V/P/R/O/T shortcuts, while **Marquee**, **Brush**, **Eraser**, **Eyedropper**, **Fill**, and **Smart fill** paint pixels with M/B/E/I/G/H — Smart fill reads the visible artwork as its boundary and closes small gaps first, so filling line art on another layer colours inside the outlines instead of flooding the whole layer. The right dock leads with ImageBear's **Color** block — a live colour well and twelve swatches — above the **Layers**, **Object**, **Type**, **Image**, **Paths**, and **Print** pages, with Layers open by default. The Pen adds corner points, clicking its first point closes a filled shape, and double-clicking finishes an open cut line; Rectangle and Ellipse drag out filled layers. Type places a live text layer where you click, and the Type page adds a fill colour well with the paint swatches, a rotation angle about the text's own centre, optional area text in a box with a width that wraps and a height that clips (drag one out with the Type tool and see the box preview while dragging; the cut clips the letters on the same edges), bold, italic, left/centre/right alignment, line height, and an arc bend alongside a larger installed-font list. A resizable brush cursor and `[` / `]` brush sizing remain available. The brush uses the bundled engine's named presets, tip shapes, 27 blend modes, size, hardness, opacity, flow, spacing, smoothing, and scatter; eraser strokes lift pixels, the eyedropper samples the composite, and the paint bucket honours tolerance, contiguous mode, opacity, and the pixel selection. The canvas is the whole sheet (not the layer's tight ink bounds), so the first dab, erasing to empty, and painting into transparent margins never re-fit or shift the view. It shows the engine's visible composite — raster, vector, text, opacity, blend modes, masks, and adjustment layers — while brush and fill edits target the active raster. **+ Paint layer** in Layers adds a transparent raster layer for multi-layer artwork, and the Layers header carries the active layer's blend mode and opacity (one undo step per opacity drag). Both are labelled canvas-composite-only for cutting: raster tracing follows the active layer's raw pixels, so fading or blending a layer changes the canvas composite but not the cut outline. Selections are outlined by their real contour, including added and subtracted islands. Each brush or eraser drag is one undo step, a live stroke repaints through a reduced-size proxy only on very large images when no other visible layer would disappear, settles at native pixels on release, and a click the pixel selection refuses is reported in the status bar instead of failing silently. **Send to cut →** in the options bar leaves the artwork canvas for **Cut** when it is time to trace and send; it is disabled while an unapplied adjustment or filter preview is visible, so the cutter cannot receive the unedited pixels by accident. The menus follow the same order: File, Edit, Image, Layer, Select, Filter, View, and Help.
+* **Artwork tools, then cutting:** the left rail is an icon-only ImageBear-style tool column rather than a row of letters. **Select**, **Pen**, **Rectangle**, **Ellipse**, and **Type** draw and edit vectors with V/P/R/O/T shortcuts, while **Marquee**, **Brush**, **Eraser**, **Eyedropper**, **Fill**, and **Smart fill** paint pixels with M/B/E/I/G/H — Smart fill reads the visible artwork as its boundary and closes small gaps first, so filling line art on another layer colours inside the outlines instead of flooding the whole layer. The right dock leads with ImageBear's **Color** block — a live colour well and twelve swatches — above the **Layers**, **Object**, **Type**, **Image**, **Paths**, and **Print** pages, with Layers open by default. The Pen adds corner points, clicking its first point closes a filled shape, and double-clicking finishes an open cut line; Rectangle and Ellipse drag out filled layers. Type places a live text layer where you click, and the Type page adds a fill colour well with the paint swatches, a rotation angle about the text's own centre, optional area text in a box with a width that wraps and a height that clips (drag one out with the Type tool and see the box preview while dragging; the cut clips the letters on the same edges), bold, italic, left/centre/right alignment, line height, and an arc bend alongside a larger installed-font list. A resizable brush cursor and `[` / `]` brush sizing remain available. The brush uses the bundled engine's twelve named presets (listed in the Image page's **Brushes** library), tip shapes, 27 blend modes, size, hardness, opacity, flow, spacing, smoothing, and scatter; eraser strokes lift pixels, the eyedropper samples the composite, and the paint bucket honours tolerance, contiguous mode, opacity, and the pixel selection. The canvas is the whole sheet (not the layer's tight ink bounds), so the first dab, erasing to empty, and painting into transparent margins never re-fit or shift the view. It shows the engine's visible composite — raster, vector, text, opacity, blend modes, masks, and adjustment layers — while brush and fill edits target the active raster. **+ Paint layer** in Layers adds a transparent raster layer for multi-layer artwork, and the Layers header carries the active layer's blend mode and opacity (one undo step per opacity drag). Both are labelled canvas-composite-only for cutting: raster tracing follows the active layer's raw pixels, so fading or blending a layer changes the canvas composite but not the cut outline. Selections are outlined by their real contour, including added and subtracted islands. Each brush or eraser drag is one undo step, a live stroke repaints through a reduced-size proxy only on very large images when no other visible layer would disappear, settles at native pixels on release, and a click the pixel selection refuses is reported in the status bar instead of failing silently. **Send to cut →** in the options bar leaves the artwork canvas for **Cut** when it is time to trace and send; it is disabled while an unapplied adjustment or filter preview is visible, so the cutter cannot receive the unedited pixels by accident. The menus follow the same order: File, Edit, Image, Layer, Select, Filter, View, and Help.
 * **Vector drawing, type, and layers:** the Image canvas is also a vector workspace. The Select tool picks paths, type, and images directly; the Pen and shape tools add editable vector layers; and Type adds live text with installed fonts, fill colour, rotation, wrapping, bold, italic, alignment, line height, tracking, and arc warping, convertible to outlines for cutting. The Type page also carries the engine's non-destructive layer effects — a stroke with an outside, centre, or inside edge, a drop shadow, and an outer glow, each with its own colour and size in millimetres — which preview as you drag and undo as one step; they render on the canvas, and the stroke and shadow also cut — the stroke widens the letters' cut outline (outside by its full width, centre by half, inside stays on the letters) and the shadow adds an offset copy of it, while the glow stays a canvas-only effect. The Layers page keeps the full stack, pull-down colour, blend, opacity, visibility, reorder, and delete controls together.
-* **Image workspace with real pixel edits:** the **Image** page opens the visible layer composite on a checkerboard pixel canvas instead of the cutter paths, with the active raster as the paint target. The canvas has fit and 100% views (native pixels up to 24 MP), wheel zoom, Space-drag or middle-drag pan, and a drag marquee with Shift-add and Alt-subtract selection; Select all and Deselect sit in the inspector. These selections limit pixel edits only and never change the cut source. It applies the bundled `editor-core` adjustments (brightness/contrast, exposure, hue/saturation, vibrance, black & white, shadows/highlights, threshold, posterize, invert, desaturate) and filters (Gaussian blur, sharpen, unsharp mask, vignette, mosaic, noise, emboss, find edges); scales, rotates, and flips image pixels; and turns, flips, or crops the whole sheet. Moving an adjustment or filter slider previews the result live on the canvas without changing the document, and choosing a preset previews it immediately, including slider-free Invert and Find Edges; large full-image drags and large rectangular selections use a reduced-size preview that settles on exact pixels when released, while small or free-form selections preview at full resolution; if another visible layer contributes pixels, the preview stays full-size so no layer disappears during the drag. **Apply** commits that preview as one undo step; only the matching tool's Apply is enabled while a preview is visible, changing tools or inspector pages cancels it, saving while it is visible writes the committed pixels with a note that the preview was not applied, and export waits for Apply or Cancel. Every operation is one undo step, and the cut preview returns as soon as another inspector page is open. The cut source remains the active layer, which the artwork options row says before **Send to cut**; when the pixels are final, trace them from **Cut → Source → Active layer trace** or choose another source there.
+* **Image workspace with real pixel edits:** the **Image** page opens the visible layer composite on a white vinyl sheet instead of the cutter paths, with the active raster as the paint target; **View → White canvas** swaps the paper for the transparency checkerboard. The sheet has millimetre or inch rulers on by default, an optional grid, fit and 100% views (native pixels up to 24 MP), wheel zoom, Space-drag, middle-drag, the **Hand** tool, the **Zoom** tool (Z), and a drag marquee with Shift-add and Alt-subtract selection; right-clicking the canvas opens Undo, selection, zoom, view, and tool-setting commands. Select all and Deselect sit in the inspector. These selections limit pixel edits only and never change the cut source. It applies the bundled `editor-core` adjustments (brightness/contrast, exposure, hue/saturation, vibrance, black & white, shadows/highlights, threshold, posterize, invert, desaturate) and filters (Gaussian blur, sharpen, unsharp mask, vignette, mosaic, noise, emboss, find edges); scales, rotates, and flips image pixels; and turns, flips, or crops the whole sheet. Moving an adjustment or filter slider previews the result live on the canvas without changing the document, and choosing a preset previews it immediately, including slider-free Invert and Find Edges; large full-image drags and large rectangular selections use a reduced-size preview that settles on exact pixels when released, while small or free-form selections preview at full resolution; if another visible layer contributes pixels, the preview stays full-size so no layer disappears during the drag. **Apply** commits that preview as one undo step; only the matching tool's Apply is enabled while a preview is visible, changing tools or inspector pages cancels it, saving while it is visible writes the committed pixels with a note that the preview was not applied, and export waits for Apply or Cancel. Every operation is one undo step, and the cut preview returns as soon as another inspector page is open. The cut source remains the active layer, which the artwork options row says before **Send to cut**; when the pixels are final, trace them from **Cut → Source → Active layer trace** or choose another source there.
 * **Named Layouts & Persistent Roll Tracking:** Named layouts preserve copies, gap, origin, rotation, cut area, weeding, vinyl size, cutter, force, and speed across restarts. The panel tracks loaded roll width, remaining length, and consumption with the queue.
 * **Load Image Welcome Flow & Settings:** **Load Image...** on the welcome screen opens rasters with an immediate trace-or-keep choice, or opens SVG, PDF, AI, DXF, EPS, PS, PSD, and RPSD projects. **Settings** configures Dark, Midnight, or Light palettes, interface scale, and panel layout (`ui.json`).
 * **Autosave, Crash Recovery & Job Ledger:** Modified projects show `*` and autosave lossless recovery snapshots (`recovery.rpsd.corrupt` quarantine if damaged). An About section and `cutbear --about` report version, git commit, and build time, and a recent-job ledger retains the newest 50 finished, failed, and cancelled jobs.
@@ -163,11 +163,11 @@ Features from the product proposal not yet implemented — including full part-i
 
 ### Prebuilt Releases
 
-Download the latest build from the [**GitHub Releases**](https://github.com/morganlowe/CutBear/releases) page:
+Download the latest build from the [**GitHub Releases**](https://github.com/Aureustaur/CutBear/releases) page:
 
 | Platform                   | Asset                              | Run                                               |
 |----------------------------|------------------------------------|---------------------------------------------------|
-| Linux x86_64 (`.deb`)      | `cutbear_1.0.0_amd64.deb`          | `sudo apt install ./cutbear_1.0.0_amd64.deb`      |
+| Linux x86_64 (`.deb`)      | `cutbear_1.0.1_amd64.deb`          | `sudo apt install ./cutbear_1.0.1_amd64.deb`      |
 | Linux x86_64 (Tarball)     | `cutbear-linux-x86_64.tar.gz`      | Extract, then run `./cutbear/cutbear`             |
 | Windows x86_64 (Installer) | `cutbear-windows-x86_64-setup.exe` | Run the installer                                 |
 | Windows x86_64 (Portable)  | `cutbear-windows-x86_64.zip`       | Extract, then run `cutbear.exe`                   |
@@ -191,7 +191,7 @@ CutBear is unsigned and not notarized on macOS. On first launch, choose one of:
 
 ```sh
 sha256sum -c SHA256SUMS.txt
-gh attestation verify <archive> --repo morganlowe/CutBear
+gh attestation verify <archive> --repo Aureustaur/CutBear
 ```
 
 </details>
@@ -215,7 +215,7 @@ gh attestation verify <archive> --repo morganlowe/CutBear
 ### Build and Run
 
 ```bash
-git clone https://github.com/morganlowe/CutBear.git
+git clone https://github.com/Aureustaur/CutBear.git
 cd CutBear
 cargo run -p cutbear-app --release
 ```
@@ -306,7 +306,7 @@ No. CutBear has zero accounts, zero telemetry, zero update client, and zero AI. 
 <details>
 <summary><strong>Do I need to install ImageBear or InkBear to use CutBear?</strong></summary>
 
-No. CutBear is completely standalone. If you already use [ImageBear](https://github.com/morganlowe/ImageBear) or [InkBear](https://github.com/morganlowe/InkBear), CutBear opens their `.rpsd` and `.psd` files directly without any conversion step.
+No. CutBear is completely standalone. If you already use [ImageBear](https://github.com/Aureustaur/ImageBear) or [InkBear](https://github.com/Aureustaur/InkBear), CutBear opens their `.rpsd` and `.psd` files directly without any conversion step.
 
 </details>
 <details>
@@ -318,14 +318,14 @@ HP-GL / CAMM-GL, GP-GL, and DMPL encoders are covered by automated protocol fram
 <details>
 <summary><strong>How do I verify an unsigned macOS download or release archive?</strong></summary>
 
-Every release publishes `SHA256SUMS.txt` and GitHub build provenance attestations (`gh attestation verify <archive> --repo morganlowe/CutBear`). On macOS, right-click `CutBear.app` -> **Open** (or run `xattr -dr com.apple.quarantine /Applications/CutBear.app`) once to allow the unsigned bundle.
+Every release publishes `SHA256SUMS.txt` and GitHub build provenance attestations (`gh attestation verify <archive> --repo Aureustaur/CutBear`). On macOS, right-click `CutBear.app` -> **Open** (or run `xattr -dr com.apple.quarantine /Applications/CutBear.app`) once to allow the unsigned bundle.
 
 </details>
 ---
 
 ## Contributing
 
-Bug reports, hardware protocol captures, and pull requests are welcome at [github.com/morganlowe/CutBear](https://github.com/morganlowe/CutBear).
+Bug reports, hardware protocol captures, and pull requests are welcome at [github.com/Aureustaur/CutBear](https://github.com/Aureustaur/CutBear).
 
 1. Fork the repository and create a feature branch.
 2. Keep `cutbear-core` strictly free of GUI dependencies and match [COMPATIBILITY.md](COMPATIBILITY.md) when updating `editor-core`.
@@ -335,7 +335,7 @@ Bug reports, hardware protocol captures, and pull requests are welcome at [githu
 
 CutBear has no network client for accounts, telemetry, or updates. Network transports are limited to the plotter address supplied by the operator, and the IPP print endpoint is bound to loopback (`127.0.0.1`) with no authentication. File parsers (`RPSD`, `PSD`, `SVG`, `PDF`, `DXF`, `EPS`) and serial/TCP/CUPS transport paths are the highest-risk surfaces.
 
-Report a suspected vulnerability privately through [GitHub Security Advisories](https://github.com/morganlowe/CutBear/security/advisories/new). See [SECURITY.md](SECURITY.md) for supported versions and scope.
+Report a suspected vulnerability privately through [GitHub Security Advisories](https://github.com/Aureustaur/CutBear/security/advisories/new). See [SECURITY.md](SECURITY.md) for supported versions and scope.
 
 ---
 

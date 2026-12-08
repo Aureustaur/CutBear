@@ -231,8 +231,8 @@ issues_url="${repo_url}/issues"
   printf 'The macOS and Windows builds are unsigned. On macOS first launch, right-click `CutBear.app` and choose **Open**, or run `xattr -dr com.apple.quarantine /Applications/CutBear.app`. See the [install notes](%s) for details.\n\n' "$install_url"
 
   printf '## Related projects\n\n'
-  printf 'ImageBear is the raster and vector image editor on the shared `editor-core` engine at [github.com/morganlowe/ImageBear](https://github.com/morganlowe/ImageBear).\n'
-  printf 'InkBear is the painting-focused companion at [github.com/morganlowe/InkBear](https://github.com/morganlowe/InkBear).\n\n'
+  printf 'ImageBear is the raster and vector image editor on the shared `editor-core` engine at [github.com/Aureustaur/ImageBear](https://github.com/Aureustaur/ImageBear).\n'
+  printf 'InkBear is the painting-focused companion at [github.com/Aureustaur/InkBear](https://github.com/Aureustaur/InkBear).\n\n'
   printf -- '---\n\n'
 
   printf '## Changes\n\n'

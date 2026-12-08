@@ -792,7 +792,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "cutbear-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cutbear-core",
  "cutbear-plotter",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "cutbear-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cutbear-core",
  "cutbear-plotter",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "cutbear-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cosmic-text",
  "flate2",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "cutbear-plotter"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cosmic-text",
  "cutbear-core",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "cutbear-ui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cutbear-core",
  "cutbear-plotter",
@@ -1839,7 +1839,7 @@ dependencies = [
 [[package]]
 name = "imagebear-editor-core"
 version = "2.0.0"
-source = "git+https://github.com/morganlowe/ImageBear?tag=editor-core-v2.0.0#faff295128df8e7d729e3ae41288834f35d8501f"
+source = "git+https://github.com/Aureustaur/ImageBear?tag=editor-core-v2.0.0#faff295128df8e7d729e3ae41288834f35d8501f"
 dependencies = [
  "cosmic-text",
  "fast_image_resize",

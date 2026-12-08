@@ -13,7 +13,7 @@ Only the latest release receives security patches.
 
 If you discover a security vulnerability in CutBear, do not open a public issue.
 
-Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/morganlowe/CutBear/security/advisories/new).
+Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/Aureustaur/CutBear/security/advisories/new).
 
 ### Scope
 

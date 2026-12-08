@@ -9,13 +9,13 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
 # ImageBear publishes the editor engine as `imagebear-editor-core`; the library name is still `editor_core`.
-editor-core = { package = "imagebear-editor-core", version = "=2.0.0", git = "https://github.com/morganlowe/ImageBear", tag = "editor-core-v2.0.0" }
+editor-core = { package = "imagebear-editor-core", version = "=2.0.0", git = "https://github.com/Aureustaur/ImageBear", tag = "editor-core-v2.0.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serial2 = "0.2"
