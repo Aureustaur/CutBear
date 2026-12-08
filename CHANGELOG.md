@@ -5,7 +5,12 @@ All notable changes to **CutBear** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.1.0] - 2026-12-08
+## [1.1.1] - 2026-12-08
+
+CutBear 1.1.0 was tagged but not published: the release gate found
+[RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) in the
+locked `serde_json` 1.0.154. This release publishes the same changes with
+`serde_json` 1.0.157.
 
 ### Changed
 
@@ -34,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`serde_json` 1.0.157 closes RUSTSEC-2026-0650.** The 1.1.0 tag was never
+  published because the advisory check failed on 1.0.154; the lockfile now
+  uses the fixed parser.
 - **Adding type kept the Image sheet in place and stopped the zoom jump.**
   Choosing Type or dropping a text layer used to swap the white image sheet
   for the cutter's tiled media and then refit the view to the new glyphs, so a
@@ -1176,6 +1184,7 @@ baseline. The changes since 0.1.6 are below.
 - CutBear now consumes PhotoBear's `editor-core` document engine at the tagged `v1.1.0` release instead of sharing a workspace with the PhotoBear application.
 - CutBear releases no longer depend on PhotoBear's release workflow or archive names.
 
+[1.1.1]: https://github.com/Aureustaur/CutBear/releases/tag/v1.1.1
 [1.1.0]: https://github.com/Aureustaur/CutBear/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Aureustaur/CutBear/releases/tag/v1.0.0
 [0.1.6]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.6

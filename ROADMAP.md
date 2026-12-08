@@ -1,6 +1,6 @@
 # CutBear Roadmap
 
-Last updated: 2026-12-08 (1.1.0)
+Last updated: 2026-12-08 (1.1.1)
 
 This document covers CutBear and the cutter-facing plotter surface. It is a
 planning document, not a release commitment. "Shipped" means the feature is in

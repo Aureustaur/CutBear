@@ -26,8 +26,8 @@ change document behavior.
 | 0.1.5 | `editor-core-v1.2.2` | 1.2.2 | Completed branding docs and both SVG assets in every archive |
 | 0.1.6 | `editor-core-v1.2.2` | 1.2.2 | Artwork fill preview with open counters, Recent files, build identity in About, declared cutter dialects |
 | 1.0.0 | `editor-core-v1.2.2` | 1.2.2 | First stable release: Layout & cut screen, artwork-sized cut area, saved layouts, one colour grid for preview and queue, CAMM-GL III PNC-900 profile, Settings and Send stage |
-| 1.1.0 | `editor-core-v2.0.0` | 2.0.x | ImageBear canvas, rulers and guides, brush preview picker, type placement on the image sheet |
-| `main` | `editor-core-v2.0.0` | 2.0.x | Unreleased work after 1.1.0; cutter geometry lives in CutBear |
+| 1.1.1 | `editor-core-v2.0.0` | 2.0.x | ImageBear canvas, rulers and guides, brush preview picker, type placement on the image sheet |
+| `main` | `editor-core-v2.0.0` | 2.0.x | Unreleased work after 1.1.1; cutter geometry lives in CutBear |
 
 `editor-core-v1.2.1` was published as an engine contract, but no ImageBear 1.2.1
 or CutBear 0.1.1 desktop archive was published. Versions 1.2.2 and 0.1.2
