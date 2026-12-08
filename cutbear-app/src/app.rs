@@ -32,12 +32,11 @@ use crate::queue_store::QueueStore;
 use crate::spool_watch::SpoolWatcher;
 use crate::ui_store::UiStore;
 use editor_core::{
-    HistoryAction, HistoryEntry,
-    Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, EraserMode, GradientSettings, Layer, LayerId,
-    LayerKind, MarqueeMode, PixelRect, ResampleFilter, SelectionOp, StrokeCap, StrokeJoin,
-    StrokeMode, StrokeSession, TileCoord, VectorContent, VectorFill, VectorPath, VectorStroke,
-    VectorSubpath, apply_paint_bucket, composite_tiles_parallel, load_image_file, load_rpsd_file,
-    raster_non_empty_bounds, save_rpsd_file,
+    Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, EraserMode, GradientSettings, HistoryAction,
+    HistoryEntry, Layer, LayerId, LayerKind, MarqueeMode, PixelRect, ResampleFilter, SelectionOp,
+    StrokeCap, StrokeJoin, StrokeMode, StrokeSession, TileCoord, VectorContent, VectorFill,
+    VectorPath, VectorStroke, VectorSubpath, apply_paint_bucket, composite_tiles_parallel,
+    load_image_file, load_rpsd_file, raster_non_empty_bounds, save_rpsd_file,
 };
 use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
@@ -455,6 +454,8 @@ pub struct CutBearApp {
     /// The decoded image shown by the Image page, rebuilt only when the
     /// document revision, layer, or its bounds change.
     image_preview: ImagePreview,
+    /// Rulers, grid, and paper colour for the artwork canvas.
+    canvas_view: CanvasViewOptions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -487,10 +488,56 @@ struct LiveImagePreview<'a> {
     revision: u64,
 }
 
+/// What the artwork canvas draws around and over the sheet. Rulers are on by
+/// default, as a measured sign workspace expects; the grid and the transparent
+/// checkerboard are opt-in from the View menu or the canvas menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CanvasViewOptions {
+    pub(crate) rulers: bool,
+    pub(crate) grid: bool,
+    /// Draw the sheet as white vinyl instead of a transparent checkerboard.
+    pub(crate) white_paper: bool,
+}
+
+impl Default for CanvasViewOptions {
+    fn default() -> Self {
+        Self {
+            rulers: true,
+            grid: false,
+            white_paper: true,
+        }
+    }
+}
+
+/// A view tool that moves the canvas instead of the artwork.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CanvasNav {
+    #[default]
+    None,
+    /// Drag the sheet around; the same as holding Space or the middle button.
+    Hand,
+    /// Click to zoom in, Alt-click to zoom out.
+    Zoom,
+}
+
+/// A zoom asked for from the View menu, the keyboard, or the canvas menu. The
+/// canvas applies it where the current fit scale is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CanvasZoom {
+    In,
+    Out,
+    Fit,
+    Actual,
+}
+
 #[derive(Default)]
 struct ImagePreview {
     /// A right-click on the canvas asked for the floating tool settings here.
     tool_settings_request: Option<egui::Pos2>,
+    /// The active view tool, or `None` for the artwork tool.
+    nav: CanvasNav,
+    /// A menu or keyboard zoom waiting for the canvas to compute its scale.
+    zoom_request: Option<CanvasZoom>,
     key: Option<ImagePreviewKey>,
     texture: Option<egui::TextureHandle>,
     /// `None` follows the window size; `Some` is display points per image pixel.
@@ -947,6 +994,7 @@ impl CutBearApp {
             view: AppView::Image,
             artwork_family: ArtworkFamily::default(),
             image_preview: ImagePreview::default(),
+            canvas_view: CanvasViewOptions::default(),
         };
         if let Some(error) = app.spool.take_error() {
             app.status = Some(error);
@@ -1071,10 +1119,40 @@ impl CutBearApp {
     fn choose_image_tool(&mut self, tool: ImageTool) {
         self.finish_paint_stroke();
         self.canvas_tools.clear_pending();
+        self.image_preview.nav = CanvasNav::None;
         self.design.set_image_tool(tool);
         self.design.open_tab(InspectorTab::Image);
         self.artwork_family = ArtworkFamily::Raster;
         self.ensure_paint_layer();
+    }
+
+    /// Switches the artwork canvas between the hand, the zoom tool, and the
+    /// normal artwork tool. Clicking the active view tool again puts it away.
+    fn toggle_canvas_nav(&mut self, nav: CanvasNav) {
+        if self.image_preview.nav == nav {
+            self.image_preview.nav = CanvasNav::None;
+            return;
+        }
+        self.finish_paint_stroke();
+        self.canvas_tools.clear_pending();
+        self.image_preview.nav = nav;
+        self.image_preview.marquee = None;
+        // The view tools act on the pixel canvas, so bring it back when an
+        // object tool was showing the vector editor.
+        let has_raster = self.doc.as_ref().is_some_and(|doc| {
+            doc.active_layer()
+                .is_some_and(|layer| matches!(layer.kind, LayerKind::Raster(_)))
+        });
+        if !has_raster {
+            self.image_preview.nav = CanvasNav::None;
+            self.status = Some(
+                "Choose an image layer, or add a Paint layer, to pan or zoom the pixel canvas"
+                    .to_string(),
+            );
+            return;
+        }
+        self.artwork_family = ArtworkFamily::Raster;
+        self.design.open_tab(InspectorTab::Image);
     }
 
     /// Gives the pixel tools a raster layer to work on. Choosing the brush with
@@ -1113,6 +1191,7 @@ impl CutBearApp {
     /// Type for new text.
     fn choose_canvas_tool(&mut self, tool: CanvasTool) {
         self.finish_paint_stroke();
+        self.image_preview.nav = CanvasNav::None;
         self.canvas_tools.set_tool(tool);
         self.artwork_family = ArtworkFamily::Vector;
         let tab = match tool {
@@ -1127,6 +1206,11 @@ impl CutBearApp {
     /// objects, M is the pixel marquee, and the raster and vector tools share
     /// the rest of the row. Text fields keep their own keystrokes.
     fn handle_artwork_tool_shortcuts(&mut self, ctx: &egui::Context) {
+        enum ViewShortcut {
+            Rulers,
+            Grid,
+            Zoom(CanvasZoom),
+        }
         if self.view != AppView::Image
             || self.new_project.open
             || self.raster_import.open
@@ -1136,7 +1220,39 @@ impl CutBearApp {
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.canvas_tools.clear_pending();
+            self.image_preview.nav = CanvasNav::None;
             return;
+        }
+        let view_shortcut = ctx.input(|input| {
+            if !input.modifiers.command {
+                return None;
+            }
+            if input.key_pressed(egui::Key::R) {
+                Some(ViewShortcut::Rulers)
+            } else if input.key_pressed(egui::Key::Quote) {
+                Some(ViewShortcut::Grid)
+            } else if input.key_pressed(egui::Key::Plus) || input.key_pressed(egui::Key::Equals) {
+                Some(ViewShortcut::Zoom(CanvasZoom::In))
+            } else if input.key_pressed(egui::Key::Minus) {
+                Some(ViewShortcut::Zoom(CanvasZoom::Out))
+            } else if input.key_pressed(egui::Key::Num0) {
+                Some(ViewShortcut::Zoom(CanvasZoom::Fit))
+            } else if input.key_pressed(egui::Key::Num1) {
+                Some(ViewShortcut::Zoom(CanvasZoom::Actual))
+            } else {
+                None
+            }
+        });
+        match view_shortcut {
+            Some(ViewShortcut::Rulers) => self.canvas_view.rulers = !self.canvas_view.rulers,
+            Some(ViewShortcut::Grid) => self.canvas_view.grid = !self.canvas_view.grid,
+            Some(ViewShortcut::Zoom(request)) => {
+                self.image_preview.zoom_request = Some(request);
+            }
+            None => {}
+        }
+        if ctx.input(|input| !input.modifiers.command && input.key_pressed(egui::Key::Z)) {
+            self.toggle_canvas_nav(CanvasNav::Zoom);
         }
         enum Choice {
             Vector(CanvasTool),
@@ -3080,6 +3196,77 @@ impl CutBearApp {
                 }
                 ui.separator();
                 if ui
+                    .add(egui::Button::new("Zoom In").shortcut_text("Ctrl++"))
+                    .clicked()
+                {
+                    self.image_preview.zoom_request = Some(CanvasZoom::In);
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new("Zoom Out").shortcut_text("Ctrl+-"))
+                    .clicked()
+                {
+                    self.image_preview.zoom_request = Some(CanvasZoom::Out);
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new("Fit on Screen").shortcut_text("Ctrl+0"))
+                    .clicked()
+                {
+                    self.image_preview.zoom_request = Some(CanvasZoom::Fit);
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new("Actual Pixels (100%)").shortcut_text("Ctrl+1"))
+                    .clicked()
+                {
+                    self.image_preview.zoom_request = Some(CanvasZoom::Actual);
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .checkbox(&mut self.canvas_view.rulers, "Rulers")
+                    .on_hover_text("Measured edges around the artwork canvas (Ctrl+R)")
+                    .changed()
+                {
+                    ui.close();
+                }
+                if ui
+                    .checkbox(&mut self.canvas_view.grid, "Grid")
+                    .on_hover_text("Alignment grid over the sheet (Ctrl+')")
+                    .changed()
+                {
+                    ui.close();
+                }
+                if ui
+                    .checkbox(&mut self.canvas_view.white_paper, "White canvas")
+                    .on_hover_text(
+                        "Show the sheet as white vinyl; turn it off for the transparency checkerboard",
+                    )
+                    .changed()
+                {
+                    ui.close();
+                }
+                ui.menu_button("Ruler Units", |ui| {
+                    for (units, label) in [
+                        (CutUnits::Millimeters, "Millimetres"),
+                        (CutUnits::Inches, "Inches"),
+                    ] {
+                        if ui
+                            .selectable_label(self.settings.units == units, label)
+                            .clicked()
+                        {
+                            self.settings.units = units;
+                            self.cut.set_units(units);
+                            if let Err(error) = self.ui.save(&self.settings) {
+                                self.status = Some(error);
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
+                if ui
                     .button("Reset Panel Widths")
                     .on_hover_text("Lay the tool rail and inspector out again for this window")
                     .clicked()
@@ -3119,32 +3306,54 @@ impl CutBearApp {
         } else if image_editor {
             (
                 "Artwork",
-                "Paint the visible stack; the cut traces the active layer's raw pixels unless you pick another source in Cut.",
+                "Paint the visible stack; Cut traces the active layer unless you choose another source.",
             )
         } else {
             let tab = self.design.current_tab();
             (tab.label(), tab.hint())
         };
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.label(
                 RichText::new(scope)
                     .size(15.0)
                     .strong()
                     .color(look::text(ui)),
             );
-            ui.label(RichText::new(scope_hint).small().color(look::muted(ui)));
-            if active_image_is_hidden {
-                ui.label(
-                    RichText::new("Active layer hidden — show it in Layers to see edits")
-                        .small()
-                        .color(look::accent(ui)),
-                );
-            }
-            ui.separator();
-            if image_editor {
+            let action_width = if in_cut { 86.0 } else { 128.0 };
+            let hint_width = (ui.available_width() - action_width - 24.0).max(80.0);
+            ui.add_sized(
+                [hint_width, 18.0],
+                egui::Label::new(RichText::new(scope_hint).small().color(look::muted(ui)))
+                    .truncate(),
+            )
+            .on_hover_text(scope_hint);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if in_cut {
+                    if ui
+                        .button("← Image")
+                        .on_hover_text("Return to the artwork, its tools, and its inspector")
+                        .clicked()
+                    {
+                        request.view = Some(AppView::Image);
+                    }
+                } else if send_to_cut_button(ui, !self.design.image_preview_active()) {
+                    request.view = Some(AppView::Cut);
+                }
+            });
+        });
+        if image_editor {
+            ui.horizontal_wrapped(|ui| {
                 self.design.show_paint_options(ui);
-                ui.separator();
-            } else {
+                if active_image_is_hidden {
+                    ui.label(
+                        RichText::new("Active layer hidden — show it in Layers to see edits")
+                            .small()
+                            .color(look::accent(ui)),
+                    );
+                }
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .button("+ Artwork...")
                     .on_hover_text("Place an SVG, PDF, EPS, DXF, image, or layered document")
@@ -3174,27 +3383,7 @@ impl CutBearApp {
                 {
                     request.export_artwork_svg = true;
                 }
-            }
-            if in_cut {
-                if ui
-                    .button("← Image")
-                    .on_hover_text("Return to the artwork, its tools, and its inspector")
-                    .clicked()
-                {
-                    request.view = Some(AppView::Image);
-                }
-            } else if send_to_cut_button(ui, !self.design.image_preview_active()) {
-                request.view = Some(AppView::Cut);
-            }
-        });
-        if let Some(status) = &self.status {
-            let color = if status_is_error(status) {
-                ERROR
-            } else {
-                look::muted(ui)
-            };
-            ui.add(egui::Label::new(RichText::new(status).small().color(color)).truncate())
-                .on_hover_text(status);
+            });
         }
         request
     }
@@ -3350,7 +3539,7 @@ impl CutBearApp {
                 (ImageTool::Eraser, RailIcon::Eraser),
                 (ImageTool::Eyedropper, RailIcon::Eyedropper),
                 (ImageTool::Fill, RailIcon::Fill),
-                (ImageTool::SmartFill, RailIcon::Fill),
+                (ImageTool::SmartFill, RailIcon::SmartFill),
             ] {
                 let selected = image_page && self.design.image_tool() == tool;
                 if tool_button(
@@ -3362,6 +3551,27 @@ impl CutBearApp {
                 .clicked()
                 {
                     self.choose_image_tool(tool);
+                }
+                ui.add_space(2.0);
+            }
+            ui.add_space(3.0);
+            ui.separator();
+            ui.add_space(3.0);
+            for (nav, icon, hint) in [
+                (
+                    CanvasNav::Hand,
+                    RailIcon::Hand,
+                    "Hand — drag the artwork canvas to scroll it",
+                ),
+                (
+                    CanvasNav::Zoom,
+                    RailIcon::Zoom,
+                    "Zoom (Z) — click to zoom in, Alt-click to zoom out",
+                ),
+            ] {
+                let selected = image_page && self.image_preview.nav == nav;
+                if tool_button(ui, icon, selected, hint.to_string()).clicked() {
+                    self.toggle_canvas_nav(nav);
                 }
                 ui.add_space(2.0);
             }
@@ -3493,6 +3703,20 @@ impl CutBearApp {
                     ui.label(RichText::new(state).small().color(look::muted(ui)));
                     ui.separator();
                     ui.label(RichText::new(view.label()).small().color(look::muted(ui)));
+                    if let Some(status) = &self.status {
+                        ui.separator();
+                        let color = if status_is_error(status) {
+                            ERROR
+                        } else {
+                            look::muted(ui)
+                        };
+                        let width = (ui.available_width() - 8.0).max(80.0);
+                        ui.add_sized(
+                            [width, 16.0],
+                            egui::Label::new(RichText::new(status).small().color(color)).truncate(),
+                        )
+                        .on_hover_text(status);
+                    }
                 });
             } else {
                 ui.label(
@@ -3921,6 +4145,9 @@ enum RailIcon {
     Eraser,
     Eyedropper,
     Fill,
+    SmartFill,
+    Hand,
+    Zoom,
     Pen,
     Rectangle,
     Ellipse,
@@ -4012,6 +4239,53 @@ fn paint_rail_icon(painter: &egui::Painter, rect: egui::Rect, icon: RailIcon, co
             painter.line_segment([at(0.52, 0.16), at(0.63, 0.1)], stroke);
             painter.circle_filled(at(0.78, 0.82), rect.width() * 0.09, color);
         }
+        RailIcon::SmartFill => {
+            // A wand, so the smart fill is not a second paint bucket.
+            painter.line_segment([at(0.2, 0.82), at(0.68, 0.34)], Stroke::new(2.2, color));
+            painter.line_segment([at(0.58, 0.4), at(0.7, 0.52)], stroke);
+            for (x, y) in [(0.78, 0.16), (0.86, 0.3), (0.66, 0.18)] {
+                painter.line_segment(
+                    [at(x, y) + vec2(-2.5, 0.0), at(x, y) + vec2(2.5, 0.0)],
+                    Stroke::new(1.3, color),
+                );
+                painter.line_segment(
+                    [at(x, y) + vec2(0.0, -2.5), at(x, y) + vec2(0.0, 2.5)],
+                    Stroke::new(1.3, color),
+                );
+            }
+        }
+        RailIcon::Hand => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    at(0.3, 0.86),
+                    at(0.2, 0.6),
+                    at(0.26, 0.56),
+                    at(0.34, 0.7),
+                    at(0.34, 0.24),
+                    at(0.42, 0.24),
+                    at(0.42, 0.66),
+                    at(0.46, 0.66),
+                    at(0.46, 0.16),
+                    at(0.54, 0.16),
+                    at(0.54, 0.66),
+                    at(0.58, 0.66),
+                    at(0.58, 0.22),
+                    at(0.66, 0.22),
+                    at(0.66, 0.72),
+                    at(0.74, 0.58),
+                    at(0.8, 0.64),
+                    at(0.66, 0.9),
+                ],
+                faint,
+                stroke,
+            ));
+        }
+        RailIcon::Zoom => {
+            painter.circle_stroke(at(0.44, 0.42), rect.width() * 0.26, stroke);
+            painter.line_segment([at(0.63, 0.63), at(0.84, 0.84)], Stroke::new(2.2, color));
+            painter.line_segment([at(0.32, 0.42), at(0.56, 0.42)], stroke);
+            painter.line_segment([at(0.44, 0.3), at(0.44, 0.54)], stroke);
+        }
         RailIcon::Pen => {
             painter.add(egui::Shape::convex_polygon(
                 vec![at(0.5, 0.08), at(0.78, 0.72), at(0.5, 0.92), at(0.22, 0.72)],
@@ -4076,9 +4350,13 @@ impl CutBearApp {
                             let outcome = paint_image_editor(
                                 ui,
                                 doc,
-                                document_epoch,
-                                bounds,
-                                preview,
+                                ImageCanvasFrame {
+                                    document_epoch,
+                                    content_bounds: bounds,
+                                    preview,
+                                    units: self.cut.units,
+                                    view: &mut self.canvas_view,
+                                },
                                 paint,
                                 &mut self.image_preview,
                             );
@@ -6133,8 +6411,7 @@ fn paint_document(
                 );
             }
             if canvas.drag_stopped_by(egui::PointerButton::Primary) {
-                if let (Some(start), Some(end)) =
-                    (canvas_tools.shape_start.take(), document_point)
+                if let (Some(start), Some(end)) = (canvas_tools.shape_start.take(), document_point)
                 {
                     let (width, height) = (end[0] - start[0], end[1] - start[1]);
                     if width.abs() >= 6.0 && height.abs() >= 6.0 {
@@ -6437,12 +6714,7 @@ fn smart_fill_at(
             if filled[next] || barrier[next] {
                 continue;
             }
-            if !selection_empty
-                && doc
-                    .selection
-                    .sample(bounds.x + nx, bounds.y + ny)
-                    == 0
-            {
+            if !selection_empty && doc.selection.sample(bounds.x + nx, bounds.y + ny) == 0 {
                 continue;
             }
             filled[next] = true;
@@ -6469,12 +6741,9 @@ fn smart_fill_at(
             raster.tiles.set_pixel(x, y, blended);
             changed += 1;
             dirty = Some(match dirty {
-                Some((min_x, min_y, max_x, max_y)) => (
-                    min_x.min(x),
-                    min_y.min(y),
-                    max_x.max(x),
-                    max_y.max(y),
-                ),
+                Some((min_x, min_y, max_x, max_y)) => {
+                    (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+                }
                 None => (x, y, x, y),
             });
         }
@@ -6483,7 +6752,12 @@ fn smart_fill_at(
         return Ok(0);
     };
 
-    let rect = PixelRect::new(min_x, min_y, (max_x - min_x + 1) as u32, (max_y - min_y + 1) as u32);
+    let rect = PixelRect::new(
+        min_x,
+        min_y,
+        (max_x - min_x + 1) as u32,
+        (max_y - min_y + 1) as u32,
+    );
     doc.dirty.mark_rect(rect);
     doc.history.push(HistoryEntry {
         label: "Smart fill".to_string(),
@@ -6502,7 +6776,13 @@ fn smart_fill_at(
 
 /// Grows (`dilate`) or shrinks (`erode`) a one-byte mask by a square radius,
 /// horizontally then vertically. Used to close gaps in the fill boundary.
-fn spread_mask(mask: &[bool], width: usize, height: usize, radius: usize, dilate: bool) -> Vec<bool> {
+fn spread_mask(
+    mask: &[bool],
+    width: usize,
+    height: usize,
+    radius: usize,
+    dilate: bool,
+) -> Vec<bool> {
     let pass = |input: &[bool], across: usize, lines: usize, stride: usize| {
         let mut out = vec![false; input.len()];
         for line in 0..lines {
@@ -6512,11 +6792,19 @@ fn spread_mask(mask: &[bool], width: usize, height: usize, radius: usize, dilate
                 for offset in 1..=radius {
                     if step >= offset {
                         let other = input[line * stride + step - offset];
-                        value = if dilate { value || other } else { value && other };
+                        value = if dilate {
+                            value || other
+                        } else {
+                            value && other
+                        };
                     }
                     if step + offset < across {
                         let other = input[line * stride + step + offset];
-                        value = if dilate { value || other } else { value && other };
+                        value = if dilate {
+                            value || other
+                        } else {
+                            value && other
+                        };
                     }
                 }
                 out[at] = value;
@@ -6533,11 +6821,19 @@ fn spread_mask(mask: &[bool], width: usize, height: usize, radius: usize, dilate
             for offset in 1..=radius {
                 if y >= offset {
                     let other = horizontal[(y - offset) * width + x];
-                    value = if dilate { value || other } else { value && other };
+                    value = if dilate {
+                        value || other
+                    } else {
+                        value && other
+                    };
                 }
                 if y + offset < height {
                     let other = horizontal[(y + offset) * width + x];
-                    value = if dilate { value || other } else { value && other };
+                    value = if dilate {
+                        value || other
+                    } else {
+                        value && other
+                    };
                 }
             }
             vertical[at] = value;
@@ -6558,7 +6854,8 @@ fn fill_over(source: ColorRgba8, opacity: f32, under: ColorRgba8) -> ColorRgba8 
         return ColorRgba8::TRANSPARENT;
     }
     let channel = |top: u8, bottom: u8| {
-        (((f32::from(top) * source_alpha) + (f32::from(bottom) * under_alpha) * (1.0 - source_alpha))
+        (((f32::from(top) * source_alpha)
+            + (f32::from(bottom) * under_alpha) * (1.0 - source_alpha))
             / out_alpha)
             .round()
             .clamp(0.0, 255.0) as u8
@@ -6631,15 +6928,38 @@ fn clamp_image_pan(pan: egui::Vec2, image_size: egui::Vec2, area: egui::Rect) ->
 /// Draws the active image layer as pixels, rather than the cutter paths, while
 /// the Image page is open. This is what makes an adjustment visible before the
 /// image is traced.
+/// Size of the ruler strips around the artwork canvas, in points.
+const IMAGE_RULER_TOP: f32 = 20.0;
+const IMAGE_RULER_LEFT: f32 = 34.0;
+/// White vinyl, not pure white, so a white brush stroke and the paper can be
+/// told apart at a glance.
+const PAPER_COLOR: Color32 = Color32::from_rgb(250, 249, 245);
+
+/// The document preview and view state the artwork canvas draws. Bundled so
+/// the renderer keeps one argument per concern instead of a long tail of
+/// scalars that are easy to transpose.
+struct ImageCanvasFrame<'a> {
+    document_epoch: u64,
+    content_bounds: Option<PixelRect>,
+    preview: LiveImagePreview<'a>,
+    units: CutUnits,
+    view: &'a mut CanvasViewOptions,
+}
+
 fn paint_image_editor(
     ui: &mut egui::Ui,
     doc: &mut CanvasDoc,
-    document_epoch: u64,
-    content_bounds: Option<PixelRect>,
-    preview: LiveImagePreview<'_>,
+    frame: ImageCanvasFrame<'_>,
     paint: ImagePaintContext,
     cache: &mut ImagePreview,
 ) -> ImageEditOutcome {
+    let ImageCanvasFrame {
+        document_epoch,
+        content_bounds,
+        preview,
+        units,
+        view: canvas_view,
+    } = frame;
     let id = doc.active_layer_id;
     let Some(layer) = doc.layer(id) else {
         paint_image_message(ui, "No image layer is selected.");
@@ -6650,9 +6970,6 @@ fn paint_image_editor(
         return ImageEditOutcome::default();
     }
     let (outer, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-    if response.secondary_clicked() {
-        cache.tool_settings_request = ui.ctx().pointer_latest_pos();
-    }
     let painter = ui.painter_at(outer);
     painter.rect_filled(outer, 0, look::canvas_bg(ui));
     let name = short_layer_name(&layer.name);
@@ -6675,7 +6992,7 @@ fn paint_image_editor(
         outer.min + vec2(18.0, 34.0),
         Align2::LEFT_TOP,
         format!(
-            "{} · {control_hint} · scroll zoom · Space/middle-drag pan",
+            "{} · {control_hint} · right-click for options · scroll zoom · Space/middle-drag pan",
             paint.tool.label()
         ),
         FontId::proportional(12.0),
@@ -6705,7 +7022,21 @@ fn paint_image_editor(
     // stops erasing the edge from re-fitting the artwork on release.
     let bounds = PixelRect::new(0, 0, doc.width, doc.height);
     let preview_display_bounds = content_bounds.unwrap_or(bounds);
-    let area = egui::Rect::from_min_max(outer.min + vec2(24.0, 58.0), outer.max - vec2(24.0, 42.0));
+    // The ruler strips frame the canvas, so the sheet is fitted inside them
+    // rather than under them.
+    let panel =
+        egui::Rect::from_min_max(outer.min + vec2(14.0, 52.0), outer.max - vec2(14.0, 34.0));
+    let ruler_left = if canvas_view.rulers {
+        IMAGE_RULER_LEFT
+    } else {
+        0.0
+    };
+    let ruler_top = if canvas_view.rulers {
+        IMAGE_RULER_TOP
+    } else {
+        0.0
+    };
+    let area = egui::Rect::from_min_max(panel.min + vec2(ruler_left, ruler_top), panel.max);
     if area.width() <= 1.0 || area.height() <= 1.0 {
         return ImageEditOutcome::default();
     }
@@ -6725,6 +7056,119 @@ fn paint_image_editor(
     let fit_scale = (area.width() / bounds.w.max(1) as f32)
         .min(area.height() / bounds.h.max(1) as f32)
         .clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM);
+    // A View-menu, keyboard, or canvas-menu zoom is applied here, where the
+    // current fit scale is known.
+    if let Some(request) = cache.zoom_request.take() {
+        match request {
+            CanvasZoom::Fit => {
+                cache.zoom = None;
+                cache.pan = egui::Vec2::ZERO;
+            }
+            CanvasZoom::Actual => {
+                cache.zoom = Some(1.0);
+                cache.pan = egui::Vec2::ZERO;
+            }
+            CanvasZoom::In | CanvasZoom::Out => {
+                let factor = if request == CanvasZoom::In { 1.25 } else { 0.8 };
+                let base = cache.zoom.unwrap_or(fit_scale);
+                cache.zoom = Some((base * factor).clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM));
+            }
+        }
+        cache.marquee = None;
+    }
+
+    // The canvas menu carries the commands a sign editor expects on a
+    // right-click, plus the view switches that used to live only in the View
+    // menu.
+    let menu_at = ui
+        .ctx()
+        .pointer_latest_pos()
+        .unwrap_or_else(|| area.center());
+    let mut menu_committed = false;
+    let mut menu_tool_settings = None;
+    response.context_menu(|ui| {
+        ui.set_min_width(200.0);
+        ui.label(
+            RichText::new(format!("{} · {}", paint.tool.label(), name))
+                .small()
+                .color(look::muted(ui)),
+        );
+        ui.separator();
+        if ui
+            .add_enabled(
+                doc.history.can_undo(),
+                egui::Button::new("Undo").shortcut_text("Ctrl+Z"),
+            )
+            .clicked()
+        {
+            cache.finish_stroke(doc);
+            if doc.undo() {
+                menu_committed = true;
+            }
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                doc.history.can_redo(),
+                egui::Button::new("Redo").shortcut_text("Ctrl+Shift+Z"),
+            )
+            .clicked()
+        {
+            cache.finish_stroke(doc);
+            if doc.redo() {
+                menu_committed = true;
+            }
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Select all").clicked() {
+            doc.select_all();
+            menu_committed = true;
+            ui.close();
+        }
+        if ui
+            .add_enabled(!doc.selection.is_empty(), egui::Button::new("Deselect"))
+            .clicked()
+        {
+            if doc.deselect() {
+                menu_committed = true;
+            }
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Fit on screen").clicked() {
+            cache.zoom = None;
+            cache.pan = egui::Vec2::ZERO;
+            ui.close();
+        }
+        if ui.button("Actual pixels (100%)").clicked() {
+            cache.zoom = Some(1.0);
+            cache.pan = egui::Vec2::ZERO;
+            ui.close();
+        }
+        if ui.button("Zoom in").clicked() {
+            let base = cache.zoom.unwrap_or(fit_scale);
+            cache.zoom = Some((base * 1.25).clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM));
+            ui.close();
+        }
+        if ui.button("Zoom out").clicked() {
+            let base = cache.zoom.unwrap_or(fit_scale);
+            cache.zoom = Some((base * 0.8).clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM));
+            ui.close();
+        }
+        ui.separator();
+        ui.checkbox(&mut canvas_view.rulers, "Rulers");
+        ui.checkbox(&mut canvas_view.grid, "Grid");
+        ui.checkbox(&mut canvas_view.white_paper, "White canvas");
+        ui.separator();
+        if ui.button("Tool settings...").clicked() {
+            menu_tool_settings = Some(menu_at);
+            ui.close();
+        }
+    });
+    if let Some(at) = menu_tool_settings {
+        cache.tool_settings_request = Some(at);
+    }
 
     let fit_button =
         egui::Rect::from_min_size(pos2(area.max.x - 98.0, area.min.y + 8.0), vec2(42.0, 20.0));
@@ -6773,26 +7217,17 @@ fn paint_image_editor(
             (wheel * 0.0025).exp()
         };
         if (factor - 1.0).abs() > 1.0e-4 {
-            let old_scale = cache.zoom.unwrap_or(fit_scale);
-            let old_size = vec2(bounds.w as f32, bounds.h as f32) * old_scale;
-            let old_rect = egui::Rect::from_center_size(area.center() + cache.pan, old_size);
             let pointer = ui
                 .input(|input| input.pointer.hover_pos())
                 .unwrap_or(area.center());
-            let source = (pointer - old_rect.min) / old_scale;
-            let new_scale = (old_scale * factor).clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM);
-            if (new_scale - old_scale).abs() > f32::EPSILON {
-                let desired_min = pointer - source * new_scale;
-                let desired_center =
-                    desired_min + vec2(bounds.w as f32, bounds.h as f32) * new_scale * 0.5;
-                cache.zoom = Some(new_scale);
-                cache.pan = desired_center - area.center();
-            }
+            zoom_image_at_pointer(cache, area, bounds, fit_scale, pointer, factor);
         }
     }
     let space_down = ui.input(|input| input.key_down(egui::Key::Space));
+    let nav = cache.nav;
     let panning = response.dragged_by(egui::PointerButton::Middle)
-        || (space_down && response.dragged_by(egui::PointerButton::Primary));
+        || (space_down && response.dragged_by(egui::PointerButton::Primary))
+        || (nav == CanvasNav::Hand && response.dragged_by(egui::PointerButton::Primary));
     if panning {
         cache.zoom.get_or_insert(fit_scale);
         cache.pan += response.drag_delta();
@@ -6811,15 +7246,58 @@ fn paint_image_editor(
     }
     let image_rect = egui::Rect::from_center_size(area.center() + cache.pan, image_size);
     let area_painter = ui.painter_at(area);
-    paint_checkerboard(&area_painter, image_rect, area);
+    if canvas_view.white_paper {
+        // A sign sheet is white vinyl, so the artwork sits on paper rather than
+        // on a transparency checkerboard. The shadow lifts the sheet off the
+        // dark workspace the way a real sheet does on the table.
+        area_painter.rect_filled(
+            image_rect.translate(vec2(3.0, 4.0)),
+            CornerRadius::same(2),
+            Color32::from_black_alpha(90),
+        );
+        area_painter.rect_filled(image_rect, CornerRadius::same(1), PAPER_COLOR);
+    } else {
+        paint_checkerboard(&area_painter, image_rect, area);
+    }
 
     // Keep the bytes moving under the cursor, not the blank window around it.
-    if response.hovered() && panning {
+    if response.hovered() && nav == CanvasNav::Hand {
+        ui.ctx().set_cursor_icon(if panning {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        });
+    } else if response.hovered() && panning {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     } else if response.hovered() && space_down {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    } else if response.hovered() && nav == CanvasNav::Zoom {
+        ui.ctx()
+            .set_cursor_icon(if ui.input(|input| input.modifiers.alt) {
+                egui::CursorIcon::ZoomOut
+            } else {
+                egui::CursorIcon::ZoomIn
+            });
     } else if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+
+    // The zoom tool: a click zooms around the pointer, Alt-click zooms out.
+    if nav == CanvasNav::Zoom
+        && !panning
+        && response.clicked_by(egui::PointerButton::Primary)
+        && let Some(pointer) = ui.input(|input| input.pointer.interact_pos())
+        && area.contains(pointer)
+        && !fit_button.contains(pointer)
+        && !actual_button.contains(pointer)
+    {
+        let factor = if ui.input(|input| input.modifiers.alt) {
+            0.8
+        } else {
+            1.25
+        };
+        zoom_image_at_pointer(cache, area, bounds, scale, pointer, factor);
+        cache.marquee = None;
     }
 
     let paint_proxy = cache.stroke.is_some();
@@ -6902,6 +7380,9 @@ fn paint_image_editor(
         Stroke::new(1.0, look::border(ui)),
         egui::StrokeKind::Inside,
     );
+    if canvas_view.grid {
+        draw_image_grid(&area_painter, image_rect, bounds, scale, doc.dpi, units);
+    }
 
     if !doc.selection.is_empty() {
         // Draw the real contour, not its bounding box: an added or subtracted
@@ -6958,7 +7439,10 @@ fn paint_image_editor(
         );
     }
 
-    let mut outcome = ImageEditOutcome::default();
+    let mut outcome = ImageEditOutcome {
+        committed: menu_committed,
+        ..Default::default()
+    };
     let over_controls = fit_button.union(actual_button).contains(
         ui.input(|input| input.pointer.interact_pos())
             .unwrap_or(egui::Pos2::ZERO),
@@ -6967,7 +7451,7 @@ fn paint_image_editor(
     let primary_pressed = ui.input(|input| input.pointer.primary_pressed());
     let primary_released = ui.input(|input| input.pointer.primary_released());
     let primary_down = ui.input(|input| input.pointer.primary_down());
-    let painting_allowed = preview.document.is_none();
+    let painting_allowed = preview.document.is_none() && nav == CanvasNav::None;
     if primary_pressed
         && !space_down
         && painting_allowed
@@ -7045,7 +7529,7 @@ fn paint_image_editor(
         }
     }
 
-    if paint.tool == ImageTool::Select {
+    if paint.tool == ImageTool::Select && nav == CanvasNav::None {
         if let Some(marquee) = &mut cache.marquee {
             if !space_down
                 && response.dragged_by(egui::PointerButton::Primary)
@@ -7087,6 +7571,7 @@ fn paint_image_editor(
 
     if let Some(stroke) = cache.stroke.as_mut()
         && !space_down
+        && nav == CanvasNav::None
         && response.dragged_by(egui::PointerButton::Primary)
         && let Some(pointer) = pointer
     {
@@ -7145,7 +7630,12 @@ fn paint_image_editor(
         look::muted(ui),
     );
 
+    if canvas_view.rulers {
+        draw_image_rulers(ui, panel, area, image_rect, bounds, scale, doc.dpi, units);
+    }
+
     if paint.tool.paints()
+        && nav == CanvasNav::None
         && !panning
         && preview.document.is_none()
         && !over_controls
@@ -7177,6 +7667,172 @@ fn paint_image_editor(
         look::muted(ui),
     );
     outcome
+}
+
+/// Zooms around the pointer, so the pixel under it stays under it.
+fn zoom_image_at_pointer(
+    cache: &mut ImagePreview,
+    area: egui::Rect,
+    bounds: PixelRect,
+    base_scale: f32,
+    pointer: egui::Pos2,
+    factor: f32,
+) {
+    let old_scale = cache.zoom.unwrap_or(base_scale);
+    let image_size = vec2(bounds.w as f32, bounds.h as f32) * old_scale;
+    let old_rect = egui::Rect::from_center_size(area.center() + cache.pan, image_size);
+    let source = (pointer - old_rect.min) / old_scale;
+    let new_scale = (old_scale * factor).clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM);
+    if (new_scale - old_scale).abs() <= f32::EPSILON {
+        return;
+    }
+    let desired_min = pointer - source * new_scale;
+    let desired_center = desired_min + vec2(bounds.w as f32, bounds.h as f32) * new_scale * 0.5;
+    cache.zoom = Some(new_scale);
+    cache.pan = desired_center - area.center();
+}
+
+/// A grid step in display units that is at least `minimum` and reads as a
+/// round number: 1, 2, 5, 10, 20, or 50 in the project's unit.
+fn round_grid_step(minimum: f32) -> f32 {
+    const STEPS: [f32; 10] = [0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0];
+    STEPS
+        .into_iter()
+        .find(|step| *step >= minimum)
+        .unwrap_or(50.0)
+}
+
+/// Paints the optional alignment grid over the sheet. The lines are physical,
+/// not pixel-shaped, so the same grid reads correctly at every zoom.
+fn draw_image_grid(
+    painter: &egui::Painter,
+    image_rect: egui::Rect,
+    bounds: PixelRect,
+    scale: f32,
+    dpi: f32,
+    units: CutUnits,
+) {
+    let mm_per_px = 25.4 / dpi.max(1.0);
+    let units_per_px = units.from_mm(mm_per_px);
+    // A 10 mm (or half-inch) grid is the coarsest useful one; zooming out keeps
+    // at least 18 points between lines.
+    let base = if units == CutUnits::Inches { 0.5 } else { 10.0 };
+    let minimum = ((18.0 / scale) * units_per_px).max(base);
+    let step_px = units.to_mm(round_grid_step(minimum)) / mm_per_px;
+    let step_screen = step_px * scale;
+    if !step_screen.is_finite() || step_screen < 4.0 {
+        return;
+    }
+    let painter = painter.with_clip_rect(image_rect.intersect(painter.clip_rect()));
+    let stroke = Stroke::new(0.6, Color32::from_rgba_unmultiplied(70, 78, 90, 70));
+    let mut x = step_px;
+    while x < bounds.w as f32 {
+        let screen = image_rect.min.x + x * scale;
+        painter.line_segment(
+            [
+                pos2(screen, image_rect.min.y),
+                pos2(screen, image_rect.max.y),
+            ],
+            stroke,
+        );
+        x += step_px;
+    }
+    let mut y = step_px;
+    while y < bounds.h as f32 {
+        let screen = image_rect.min.y + y * scale;
+        painter.line_segment(
+            [
+                pos2(image_rect.min.x, screen),
+                pos2(image_rect.max.x, screen),
+            ],
+            stroke,
+        );
+        y += step_px;
+    }
+}
+
+/// Draws measured rulers along the top and left of the artwork canvas. Ticks
+/// read in the project's unit and follow the sheet as it pans and zooms.
+#[allow(clippy::too_many_arguments)]
+fn draw_image_rulers(
+    ui: &egui::Ui,
+    panel: egui::Rect,
+    area: egui::Rect,
+    image_rect: egui::Rect,
+    bounds: PixelRect,
+    scale: f32,
+    dpi: f32,
+    units: CutUnits,
+) {
+    let top = egui::Rect::from_min_max(panel.min, pos2(panel.max.x, area.min.y));
+    let left = egui::Rect::from_min_max(panel.min, pos2(area.min.x, panel.max.y));
+    let ruler_bg = look::bar_bg(ui).gamma_multiply(0.94);
+    let painter = ui.painter_at(panel);
+    painter.rect_filled(top, 0.0, ruler_bg);
+    painter.rect_filled(left, 0.0, ruler_bg);
+    let border = Stroke::new(1.0, look::border(ui));
+    painter.line_segment([top.left_bottom(), top.right_bottom()], border);
+    painter.line_segment([left.right_top(), left.right_bottom()], border);
+    let corner = egui::Rect::from_min_max(panel.min, area.min);
+    painter.rect_filled(corner, 0.0, look::bar_bg(ui));
+    painter.rect_stroke(corner, 0.0, border, egui::StrokeKind::Inside);
+    painter.text(
+        corner.center(),
+        Align2::CENTER_CENTER,
+        units.label(),
+        FontId::proportional(9.0),
+        look::muted(ui),
+    );
+
+    let mm_per_px = 25.4 / dpi.max(1.0);
+    let units_per_px = units.from_mm(mm_per_px);
+    let step_units = round_grid_step((72.0 / scale) * units_per_px);
+    let step_px = units.to_mm(step_units) / mm_per_px;
+    if !step_px.is_finite() || step_px <= 0.0 {
+        return;
+    }
+    let tick = Stroke::new(1.0, look::muted(ui).gamma_multiply(0.75));
+    let label_color = look::muted(ui);
+
+    let first_x = (((area.min.x - image_rect.min.x) / scale) / step_px).floor() * step_px;
+    let mut x = first_x.max(0.0);
+    while x <= bounds.w as f32 {
+        let screen = image_rect.min.x + x * scale;
+        if screen >= area.min.x - 0.5 && screen <= area.max.x + 0.5 {
+            painter.line_segment(
+                [pos2(screen, top.max.y - 4.0), pos2(screen, top.max.y)],
+                tick,
+            );
+            painter.text(
+                pos2(screen + 2.0, top.min.y + 2.0),
+                Align2::LEFT_TOP,
+                units.format_length_value(units.from_mm(x * mm_per_px)),
+                FontId::proportional(10.0),
+                label_color,
+            );
+        }
+        x += step_px;
+    }
+
+    let first_y = (((area.min.y - image_rect.min.y) / scale) / step_px).floor() * step_px;
+    let mut y = first_y.max(0.0);
+    while y <= bounds.h as f32 {
+        let screen = image_rect.min.y + y * scale;
+        if screen >= area.min.y - 0.5 && screen <= area.max.y + 0.5 {
+            painter.line_segment(
+                [pos2(left.max.x - 4.0, screen), pos2(left.max.x, screen)],
+                tick,
+            );
+            painter.text(
+                pos2(left.max.x - 5.0, screen),
+                Align2::RIGHT_CENTER,
+                units.format_length_value(units.from_mm(y * mm_per_px)),
+                FontId::proportional(10.0),
+                label_color,
+            );
+        }
+        y += step_px;
+    }
 }
 
 fn paint_image_message(ui: &mut egui::Ui, message: &str) {
@@ -8070,10 +8726,7 @@ mod tests {
         let mut doc = CanvasDoc::new_blank("Line art", 60, 60, None);
         doc.dpi = 25.4;
         let lines = doc.add_raster_layer("Lines");
-        if let Some(raster) = doc
-            .layer_mut(lines)
-            .and_then(|layer| layer.as_raster_mut())
-        {
+        if let Some(raster) = doc.layer_mut(lines).and_then(|layer| layer.as_raster_mut()) {
             for step in 10..50 {
                 let broken = gap && (27..30).contains(&step);
                 for width in 0..3 {
@@ -8194,6 +8847,7 @@ mod tests {
             view: AppView::Image,
             artwork_family: ArtworkFamily::default(),
             image_preview: ImagePreview::default(),
+            canvas_view: CanvasViewOptions::default(),
         }
     }
 
@@ -8569,12 +9223,7 @@ mod tests {
         );
         let colour = ColorRgba8::from_rgba(230, 40, 60, 255);
         app.design.set_paint_color(colour);
-        let before_revision = app
-            .doc
-            .as_ref()
-            .expect("a canvas")
-            .history
-            .revision();
+        let before_revision = app.doc.as_ref().expect("a canvas").history.revision();
 
         let ctx = egui::Context::default();
         ctx.all_styles_mut(apply_text_styles);
@@ -8607,7 +9256,10 @@ mod tests {
         let release = press + image_rect.size() * 0.2;
         frame(
             &mut app,
-            vec![egui::Event::PointerMoved(press), pointer_button(press, true)],
+            vec![
+                egui::Event::PointerMoved(press),
+                pointer_button(press, true),
+            ],
             2.0,
         );
         frame(&mut app, vec![egui::Event::PointerMoved(release)], 3.0);
@@ -9374,9 +10026,13 @@ mod tests {
         paint_image_editor(
             &mut root,
             &mut doc,
-            1,
-            bounds,
-            LiveImagePreview::default(),
+            ImageCanvasFrame {
+                document_epoch: 1,
+                content_bounds: bounds,
+                preview: LiveImagePreview::default(),
+                units: CutUnits::Millimeters,
+                view: &mut CanvasViewOptions::default(),
+            },
             ImagePaintContext::default(),
             &mut preview,
         );
@@ -9575,9 +10231,13 @@ mod tests {
         paint_image_editor(
             &mut root,
             &mut doc,
-            1,
-            None,
-            LiveImagePreview::default(),
+            ImageCanvasFrame {
+                document_epoch: 1,
+                content_bounds: None,
+                preview: LiveImagePreview::default(),
+                units: CutUnits::Millimeters,
+                view: &mut CanvasViewOptions::default(),
+            },
             ImagePaintContext {
                 tool: ImageTool::Brush,
                 ..ImagePaintContext::default()
@@ -9615,9 +10275,13 @@ mod tests {
         paint_image_editor(
             &mut root,
             &mut doc,
-            1,
-            content,
-            LiveImagePreview::default(),
+            ImageCanvasFrame {
+                document_epoch: 1,
+                content_bounds: content,
+                preview: LiveImagePreview::default(),
+                units: CutUnits::Millimeters,
+                view: &mut CanvasViewOptions::default(),
+            },
             paint,
             &mut cache,
         );
@@ -9680,9 +10344,13 @@ mod tests {
         paint_image_editor(
             &mut root,
             &mut doc,
-            1,
-            bounds,
-            LiveImagePreview::default(),
+            ImageCanvasFrame {
+                document_epoch: 1,
+                content_bounds: bounds,
+                preview: LiveImagePreview::default(),
+                units: CutUnits::Millimeters,
+                view: &mut CanvasViewOptions::default(),
+            },
             ImagePaintContext::default(),
             &mut cache,
         );
@@ -9706,12 +10374,16 @@ mod tests {
         paint_image_editor(
             &mut root,
             &mut doc,
-            1,
-            bounds,
-            LiveImagePreview {
-                document: Some(&preview_doc),
-                bounds: Some(PixelRect::new(0, 0, 15, 15)),
-                revision: 1,
+            ImageCanvasFrame {
+                document_epoch: 1,
+                content_bounds: bounds,
+                preview: LiveImagePreview {
+                    document: Some(&preview_doc),
+                    bounds: Some(PixelRect::new(0, 0, 15, 15)),
+                    revision: 1,
+                },
+                units: CutUnits::Millimeters,
+                view: &mut CanvasViewOptions::default(),
             },
             ImagePaintContext::default(),
             &mut cache,
@@ -9799,9 +10471,13 @@ mod tests {
             paint_image_editor(
                 &mut root,
                 &mut doc,
-                epoch,
-                bounds,
-                LiveImagePreview::default(),
+                ImageCanvasFrame {
+                    document_epoch: epoch,
+                    content_bounds: bounds,
+                    preview: LiveImagePreview::default(),
+                    units: CutUnits::Millimeters,
+                    view: &mut CanvasViewOptions::default(),
+                },
                 ImagePaintContext::default(),
                 &mut preview,
             );

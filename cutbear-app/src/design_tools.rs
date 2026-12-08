@@ -26,10 +26,9 @@ use editor_core::{
     BrushTipShape, CanvasDoc, ColorRgba8, EyedropperSampleSize, FilterOp, FreeTransformQuad,
     HistoryAction, HistoryEntry, HistoryStack, Layer, LayerId, LayerKind, LayerStyles, MarqueeMode,
     PixelRect, ResampleFilter, SelectionMask, SelectionOp, StrokeCap, StrokeJoin, StrokePosition,
-    TextAlign, TextLayer,
-    TextWarp, TileGrid, VectorContent, VectorFill, VectorPath, VectorStroke, VectorSubpath,
-    apply_adjustment_commit, apply_adjustment_preview, apply_filter_commit, apply_filter_preview,
-    list_system_font_families, raster_non_empty_bounds, resize_rgba8,
+    TextAlign, TextLayer, TextWarp, TileGrid, VectorContent, VectorFill, VectorPath, VectorStroke,
+    VectorSubpath, apply_adjustment_commit, apply_adjustment_preview, apply_filter_commit,
+    apply_filter_preview, list_system_font_families, raster_non_empty_bounds, resize_rgba8,
 };
 use egui::{Color32, RichText};
 
@@ -42,9 +41,6 @@ const DEFAULT_TEXT_MM: f32 = 12.0;
 const TEXT_MARGIN_MM: f32 = 20.0;
 /// Longest type layer name built from the words themselves.
 const MAX_NAME_CHARS: usize = 24;
-/// The Layers header note that opacity and blend do not drive raster cuts.
-const LAYER_COMPOSITE_ONLY: &str =
-    "Canvas composite only for cutting — opacity and blend do not change the cut outline.";
 const LAYER_COMPOSITE_ONLY_DETAIL: &str = "Opacity and blend affect the canvas composite only. Raster tracing uses the active layer's raw pixels, so the cut outline does not change.";
 /// Fonts listed by the picker before the font search narrows them.
 const MAX_FONT_OPTIONS: usize = 160;
@@ -788,6 +784,16 @@ struct ImageBoundsKey {
     revision: u64,
 }
 
+/// One cached layer thumbnail. History revisions move when pixels do, so the
+/// strip is redrawn only after an edit instead of once per frame.
+struct LayerThumb {
+    document: u64,
+    layer: LayerId,
+    revision: u64,
+    size: egui::Vec2,
+    texture: egui::TextureHandle,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ImagePreviewKind {
     Adjustment,
@@ -977,6 +983,8 @@ pub(crate) struct DesignTools {
     /// Layer and opacity at the start of a drag, so the whole drag is one
     /// undo step and the canvas can follow every intermediate value.
     layer_opacity_drag: Option<(LayerId, f32)>,
+    /// Thumbnails for the layer rows, with the revision they were drawn at.
+    layer_thumbs: Vec<LayerThumb>,
 }
 
 impl Default for DesignTools {
@@ -1052,6 +1060,7 @@ impl Default for DesignTools {
             image_preview_last_at: 0.0,
             image_preview_dragging: false,
             layer_opacity_drag: None,
+            layer_thumbs: Vec::new(),
         }
     }
 }
@@ -1412,7 +1421,7 @@ impl DesignTools {
             }
         });
         if self.image_tool.paints() {
-            brush_preset_combo(ui, &mut self.brush_preset, &mut self.brush, false);
+            self.show_brush_presets(ui);
             if self.image_tool == ImageTool::Brush {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Mode");
@@ -1507,6 +1516,57 @@ impl DesignTools {
                 .color(look::accent(ui)),
             );
         }
+    }
+
+    /// The engine's named brushes, listed instead of buried in a combo. A
+    /// preset replaces the whole brush (tip, spacing, and all), so the library
+    /// and the options bar never disagree about what "Hard Round" means.
+    fn show_brush_presets(&mut self, ui: &mut egui::Ui) {
+        if BUILTIN_BRUSH_PRESETS.is_empty() {
+            return;
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Brushes").strong().color(look::text(ui)));
+            ui.label(
+                RichText::new("engine presets")
+                    .small()
+                    .color(look::muted(ui)),
+            );
+        });
+        egui::ScrollArea::vertical()
+            .id_salt("cutbear_brush_library")
+            .max_height(150.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let mut category = "";
+                for (index, preset) in BUILTIN_BRUSH_PRESETS.iter().enumerate() {
+                    if preset.category != category {
+                        category = preset.category;
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(category).small().color(look::muted(ui)));
+                    }
+                    let selected = self.brush_preset == index;
+                    let response = ui
+                        .add_sized(
+                            [ui.available_width().max(80.0), 21.0],
+                            egui::Button::new(RichText::new(preset.name).size(12.0))
+                                .selected(selected)
+                                .truncate(),
+                        )
+                        .on_hover_text(format!(
+                            "{} · {} px · {}% hardness · {} flow",
+                            preset.category,
+                            preset.settings.diameter.round(),
+                            (preset.settings.hardness * 100.0).round(),
+                            (preset.settings.flow * 100.0).round()
+                        ));
+                    if response.clicked() {
+                        self.brush_preset = index;
+                        self.brush = preset.settings;
+                    }
+                }
+            });
     }
 
     /// Opens the type page and puts the caret in the words field, so the Type
@@ -1961,11 +2021,6 @@ impl DesignTools {
             InspectorTab::Layers => {
                 ui.add_space(6.0);
                 self.show_layer_list(ui, doc, cut);
-                ui.label(
-                    RichText::new("Click a layer to select it, then open Object to move, scale, or rotate it. The eye hides a layer from the cut.")
-                        .small()
-                        .color(look::muted(ui)),
-                );
             }
             InspectorTab::Object => {
                 ui.add_space(6.0);
@@ -2249,25 +2304,38 @@ impl DesignTools {
     /// of living only in the options strip.
     fn show_color_dock(&mut self, ui: &mut egui::Ui) {
         section(ui, "Color");
-        let color = self.paint_color;
+        let mut color = self.paint_color;
         ui.horizontal(|ui| {
-            paint_color_button(ui, &mut self.paint_color)
-                .on_hover_text("Choose the colour for brushes, fills, and new vector shapes");
+            // A full-size well, not a 16 px chip: it is the colour the brush,
+            // fill, and new shapes use, so it has to be findable.
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = 26.0;
+                paint_color_button(ui, &mut color)
+                    .on_hover_text("Choose the colour for brushes, fills, and new vector shapes");
+            });
             ui.label(
                 RichText::new(format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b))
                     .size(13.0)
                     .color(look::text(ui)),
             );
-            if ui
-                .small_button("Black")
-                .on_hover_text("Return to black")
-                .clicked()
-            {
-                self.paint_color = ColorRgba8::BLACK;
-            }
+            ui.menu_button("Picker…", |ui| {
+                ui.set_min_width(250.0);
+                let mut rgba = color.to_array();
+                let mut pick = Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
+                if egui::color_picker::color_picker_color32(
+                    ui,
+                    &mut pick,
+                    egui::color_picker::Alpha::OnlyBlend,
+                ) {
+                    rgba = pick.to_srgba_unmultiplied();
+                    color = ColorRgba8::from_rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
+                }
+            })
+            .response
+            .on_hover_text("Open the full colour picker: hue, saturation, value, and alpha");
         });
-        ui.label(RichText::new("Swatches").small().color(look::muted(ui)));
         ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Swatches").small().color(look::muted(ui)));
             ui.spacing_mut().item_spacing.x = 3.0;
             for swatch in PAINT_SWATCHES {
                 let response = ui
@@ -2279,10 +2347,11 @@ impl DesignTools {
                     )
                     .on_hover_text(format!("#{:02X}{:02X}{:02X}", swatch.r, swatch.g, swatch.b));
                 if response.clicked() {
-                    self.paint_color = swatch;
+                    color = swatch;
                 }
             }
         });
+        self.paint_color = color;
     }
 
     fn show_layer_list(&mut self, ui: &mut egui::Ui, doc: &mut CanvasDoc, cut: &mut CutBearState) {
@@ -2307,15 +2376,19 @@ impl DesignTools {
             .map_or(BlendMode::Normal, |layer| layer.blend_mode);
         let opacity_before = doc.layer(active).map_or(1.0, |layer| layer.opacity);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(short_layer_name(&active_name)).small());
-            egui::ComboBox::from_id_salt("cutbear_layer_blend_mode")
-                .width(112.0)
+            ui.add(
+                egui::Label::new(RichText::new(short_layer_name(&active_name)).small()).truncate(),
+            )
+            .on_hover_text(&active_name);
+            let blend = egui::ComboBox::from_id_salt("cutbear_layer_blend_mode")
+                .width(104.0)
                 .selected_text(blend_mode.display_name())
                 .show_ui(ui, |ui| {
                     for mode in BlendMode::ALL {
                         ui.selectable_value(&mut blend_mode, mode, mode.display_name());
                     }
                 });
+            blend.response.on_hover_text(LAYER_COMPOSITE_ONLY_DETAIL);
         });
         if blend_mode
             != doc
@@ -2331,11 +2404,13 @@ impl DesignTools {
         ui.horizontal(|ui| {
             ui.label("Opacity");
             let mut percent = opacity_before * 100.0;
-            let response = ui.add(
-                egui::Slider::new(&mut percent, 0.0..=100.0)
-                    .fixed_decimals(0)
-                    .suffix("%"),
-            );
+            let response = ui
+                .add(
+                    egui::Slider::new(&mut percent, 0.0..=100.0)
+                        .fixed_decimals(0)
+                        .suffix("%"),
+                )
+                .on_hover_text(LAYER_COMPOSITE_ONLY_DETAIL);
             if response.drag_started() {
                 self.layer_opacity_drag = Some((active, opacity_before));
             }
@@ -2354,57 +2429,75 @@ impl DesignTools {
                 doc.set_layer_opacity_commit(id, before, percent / 100.0);
             }
         });
-        ui.label(
-            RichText::new(LAYER_COMPOSITE_ONLY)
-                .small()
-                .color(look::muted(ui)),
-        )
-        .on_hover_text(LAYER_COMPOSITE_ONLY_DETAIL);
+        let revision = doc.history.revision();
+        let epoch = self.image_document_epoch;
         egui::ScrollArea::vertical()
             .id_salt("cutbear_design_layers")
-            .max_height(170.0)
+            .max_height(190.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for row in &rows {
-                    ui.horizontal(|ui| {
-                        ui.add_space(row.depth as f32 * 12.0);
-                        let mut visible = row.visible;
-                        if ui
-                            .checkbox(&mut visible, "")
-                            .on_hover_text("Show or hide this layer")
-                            .changed()
-                        {
-                            doc.toggle_layer_visible(row.id);
-                            changed = true;
-                        }
-                        if let Some(color) = row.color {
-                            let swatch = Color32::from_rgb(color.r, color.g, color.b);
-                            ui.colored_label(swatch, "■").on_hover_text(format!(
-                                "#{:02X}{:02X}{:02X}",
-                                color.r, color.g, color.b
-                            ));
-                        }
-                        let selected = doc.active_layer_id == row.id;
-                        // A long name must not widen the panel; the hover
-                        // text still carries it whole.
-                        let detail = match row.path_count {
-                            Some(count) => format!("{count} paths"),
-                            None => row.kind.to_string(),
-                        };
-                        if ui
-                            .selectable_label(selected, RichText::new(short_layer_name(&row.name)))
-                            .on_hover_text(format!("{} · {detail}", row.name))
-                            .clicked()
-                        {
-                            doc.active_layer_id = row.id;
-                        }
-                        ui.label(RichText::new(detail).small().color(look::muted(ui)));
-                    });
+                    let selected = doc.active_layer_id == row.id;
+                    let (texture, size) = self.layer_thumbnail(ui, doc, row.id, revision, epoch);
+                    egui::Frame::NONE
+                        .fill(if selected {
+                            look::well_bg(ui)
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .corner_radius(4)
+                        .inner_margin(egui::Margin::symmetric(4, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_space(row.depth as f32 * 12.0);
+                                ui.add(egui::Image::new((texture, size)).corner_radius(2));
+                                if visibility_button(ui, row.visible).clicked() {
+                                    doc.toggle_layer_visible(row.id);
+                                    changed = true;
+                                }
+                                // A long name must not widen the panel; the
+                                // hover text still carries it whole.
+                                let detail = match (row.path_count, row.color) {
+                                    (Some(count), Some(color)) => format!(
+                                        "{count} paths · #{:02X}{:02X}{:02X}",
+                                        color.r, color.g, color.b
+                                    ),
+                                    (Some(count), None) => format!("{count} paths"),
+                                    (None, Some(color)) => format!(
+                                        "{} · #{:02X}{:02X}{:02X}",
+                                        row.kind, color.r, color.g, color.b
+                                    ),
+                                    (None, None) => row.kind.to_string(),
+                                };
+                                let name_color = if selected {
+                                    look::text(ui)
+                                } else {
+                                    look::muted(ui)
+                                };
+                                let name = ui
+                                    .add_sized(
+                                        [(ui.available_width() - 2.0).max(40.0), 18.0],
+                                        egui::Button::new(
+                                            RichText::new(short_layer_name(&row.name))
+                                                .size(12.5)
+                                                .color(name_color),
+                                        )
+                                        .frame(false)
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(format!("{} · {detail}", row.name));
+                                if name.clicked() {
+                                    doc.active_layer_id = row.id;
+                                }
+                            });
+                        });
                 }
             });
-        ui.horizontal_wrapped(|ui| {
+        self.layer_thumbs
+            .retain(|thumb| thumb.document == epoch && thumb.revision == revision);
+        ui.horizontal(|ui| {
             if ui
-                .button("+ Paint layer")
+                .button("+ Paint")
                 .on_hover_text("Add a transparent raster layer for drawing or retouching")
                 .clicked()
             {
@@ -2426,54 +2519,77 @@ impl DesignTools {
                 ));
                 cut.layout_changed();
             }
-            let undo = doc.history.can_undo();
+            let can_duplicate = doc.layer(active).is_some();
             if ui
-                .add_enabled(undo, egui::Button::new("Undo"))
-                .on_hover_text("Undo the last edit (Ctrl+Z)")
+                .add_enabled(can_duplicate, egui::Button::new("Duplicate"))
+                .on_hover_text("Copy the active layer above it")
                 .clicked()
-                && doc.undo()
+                && let Some(copy) = doc.duplicate_layer(active)
             {
-                cut.layout_changed();
+                doc.active_layer_id = copy;
                 self.clear_image_feedback();
                 self.clear_image_preview();
-            }
-            let redo = doc.history.can_redo();
-            if ui
-                .add_enabled(redo, egui::Button::new("Redo"))
-                .on_hover_text("Redo the last undone edit (Ctrl+Shift+Z)")
-                .clicked()
-                && doc.redo()
-            {
+                self.transform_error = None;
+                self.transform_message = Some("Duplicated the active layer".to_string());
                 cut.layout_changed();
-                self.clear_image_feedback();
-                self.clear_image_preview();
             }
+            let can_delete = doc.layer(active).is_some()
+                && doc.layers.len() > 1
+                && !doc.is_background_locked(active);
             if ui
-                .button("Delete layer")
+                .add_enabled(can_delete, egui::Button::new("Delete"))
                 .on_hover_text("Delete the active layer; it can be undone")
                 .clicked()
             {
-                let id = doc.active_layer_id;
                 let name = doc
-                    .layer(id)
+                    .layer(active)
                     .map(|layer| layer.name.clone())
                     .unwrap_or_default();
-                if doc.is_background_locked(id) {
-                    self.transform_message = None;
-                    self.transform_error = Some("The background is locked".to_string());
-                } else if doc.delete_layer(id) {
+                if doc.delete_layer(active) {
                     self.transform_error = None;
                     self.transform_message = Some(format!("Deleted {name}"));
                     cut.layout_changed();
-                } else {
-                    self.transform_message = None;
-                    self.transform_error = Some("The project needs at least one layer".to_string());
                 }
             }
         });
         if changed {
             cut.layout_changed();
         }
+    }
+
+    /// The cached thumbnail for one layer, rendered when the layer or the
+    /// document revision is new.
+    fn layer_thumbnail(
+        &mut self,
+        ui: &egui::Ui,
+        doc: &CanvasDoc,
+        layer: LayerId,
+        revision: u64,
+        epoch: u64,
+    ) -> (egui::TextureId, egui::Vec2) {
+        if let Some(thumb) = self.layer_thumbs.iter().find(|thumb| {
+            thumb.document == epoch && thumb.layer == layer && thumb.revision == revision
+        }) {
+            return (thumb.texture.id(), thumb.size);
+        }
+        let (width, height, bytes) = doc.render_layer_thumbnail_rgba8(layer, 36, 26);
+        let image =
+            egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &bytes);
+        let texture = ui.ctx().load_texture(
+            format!("cutbear_layer_thumb_{layer:?}"),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        let size = egui::vec2(width as f32, height as f32);
+        let texture_id = texture.id();
+        self.layer_thumbs.push(LayerThumb {
+            document: epoch,
+            layer,
+            revision,
+            size,
+            texture,
+        });
+        (texture_id, size)
     }
 
     /// Moves, scales, or rotates the active layer. Values are relative, so a
@@ -4049,6 +4165,49 @@ fn paint_color_button(ui: &mut egui::Ui, color: &mut ColorRgba8) -> egui::Respon
         *color = ColorRgba8::from_array(rgba);
     }
     response
+}
+
+/// A small eye toggle for a layer row: filled pupil when visible, slash when
+/// hidden. A bare checkbox reads as "selected", not "visible".
+fn visibility_button(ui: &mut egui::Ui, visible: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+    let painter = ui.painter();
+    let center = rect.center();
+    let color = if visible {
+        look::text(ui)
+    } else {
+        look::muted(ui).gamma_multiply(0.5)
+    };
+    let stroke = egui::Stroke::new(1.3, color);
+    let half_width = 6.0;
+    let height = 3.6;
+    let mut top = Vec::with_capacity(9);
+    let mut bottom = Vec::with_capacity(9);
+    for step in 0..=8 {
+        let t = step as f32 / 8.0;
+        let x = -half_width + 2.0 * half_width * t;
+        let y = height * (std::f32::consts::PI * t).sin();
+        top.push(center + egui::vec2(x, -y));
+        bottom.push(center + egui::vec2(x, y));
+    }
+    painter.add(egui::Shape::line(top, stroke));
+    painter.add(egui::Shape::line(bottom, stroke));
+    if visible {
+        painter.circle_filled(center, 1.8, color);
+    } else {
+        painter.line_segment(
+            [
+                center + egui::vec2(-6.0, 6.0),
+                center + egui::vec2(6.0, -6.0),
+            ],
+            egui::Stroke::new(1.4, color),
+        );
+    }
+    response.on_hover_text(if visible {
+        "Hide this layer"
+    } else {
+        "Show this layer"
+    })
 }
 
 fn blend_mode_combo(ui: &mut egui::Ui, mode: &mut BlendMode, id: &str) {
@@ -6139,31 +6298,42 @@ mod tests {
         text
     }
 
+    /// The layer panel is controls, not a paragraph: the cut note lives on the
+    /// blend and opacity hover text, and every row still fits the narrowest
+    /// inspector.
     #[test]
-    fn the_layers_header_fits_a_composite_only_note() {
+    fn the_layers_panel_fits_without_a_paragraph_of_instructions() {
         use crate::app::DESIGN_PANEL_MIN_WIDTH;
 
         let mut doc = doc();
         doc.add_raster_layer("Photo");
 
         let text = layers_panel_text(DESIGN_PANEL_MIN_WIDTH, doc);
-        let (label_rect, label) = text
-            .iter()
-            .find(|(_, label)| label.contains("Canvas composite only"))
-            .expect("the Layers header must say the controls do not drive the cut");
-
         assert!(
-            label.contains("do not change the cut outline"),
-            "the label must say the controls do not drive the cut: {text:?}"
+            !text
+                .iter()
+                .any(|(_, label)| label.contains("Canvas composite only")),
+            "the layer panel should keep the cut note on hover, not in prose: {text:?}"
         );
         assert!(
-            label_rect.min.x >= -0.5 && label_rect.max.x <= DESIGN_PANEL_MIN_WIDTH + 0.5,
-            "the note must fit the {DESIGN_PANEL_MIN_WIDTH} point panel: {label_rect:?}"
+            text.iter().any(|(_, label)| label == "Photo"),
+            "the layer row is missing: {text:?}"
         );
-        assert!(
-            label_rect.min.y >= 0.0 && label_rect.max.y <= 500.0,
-            "the note must stay inside the panel height: {label_rect:?}"
-        );
+        for (rect, label) in &text {
+            // Colour swatch buttons carry an empty label, whose galley has no
+            // measurable bounds.
+            if label.is_empty() {
+                continue;
+            }
+            assert!(
+                rect.min.x >= -0.5 && rect.max.x <= DESIGN_PANEL_MIN_WIDTH + 0.5,
+                "{label:?} must fit the {DESIGN_PANEL_MIN_WIDTH} point panel: {rect:?}"
+            );
+            assert!(
+                rect.min.y >= 0.0 && rect.max.y <= 500.0,
+                "{label:?} must stay inside the panel height: {rect:?}"
+            );
+        }
     }
 
     #[test]

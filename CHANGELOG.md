@@ -41,6 +41,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The Image workspace reads like a sign editor again.** The pixel canvas now
+  opens on a white vinyl sheet instead of a transparency checkerboard (View →
+  White canvas brings the checkerboard back), with millimetre or inch rulers on
+  by default and an optional alignment grid. Right-clicking the canvas opens a
+  real menu with Undo/Redo, Select all/Deselect, Fit, 100%, zoom steps, the
+  ruler/grid/paper switches, and the floating tool settings. The tool rail adds
+  **Hand** and **Zoom** (Z) view tools beside the distinct **Smart fill** icon.
+  The Image page lists the engine's twelve brushes in a **Brushes** library
+  rather than hiding them in a combo, the colour dock has a labelled **Picker…**
+  with the full hue/saturation/alpha picker, and the Layers page replaces its
+  two instruction paragraphs with thumbnail rows, an eye toggle, and compact
+  **+ Paint**, **Duplicate**, and **Delete** buttons.
 - **Smart fill colours line art without flooding the layer.** The new **Smart
   fill** tool (H) reads the visible artwork instead of only the active layer:
   the pixel under the click seeds the fill, pixels that differ from it beyond
