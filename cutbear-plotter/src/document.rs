@@ -789,17 +789,22 @@ fn styled_text_polylines(
     // to be cut on all four edges: a glyph with a negative bearing, an italic
     // overhang, or a word too wide for the box spills past the left, top, and
     // right edges as well as the bottom one.
+    // The canvas starts its clip rectangle at the text origin as soon as either
+    // dimension is set, so the left and top edges always apply; the right and
+    // bottom edges only close the box in the dimension that was dragged.
     let mut base = base;
-    if let Some(height) = text.box_height {
+    if text.box_width.is_some() || text.box_height.is_some() {
+        let left = transform.transform_point([text.pos[0], 0.0])[0];
         let top = transform.transform_point([0.0, text.pos[1]])[1];
-        let bottom = transform.transform_point([0.0, text.pos[1] + height.max(0.0)])[1];
+        base = clip_to(base, ClipEdge::Left(left));
         base = clip_to(base, ClipEdge::Top(top));
+    }
+    if let Some(height) = text.box_height {
+        let bottom = transform.transform_point([0.0, text.pos[1] + height.max(0.0)])[1];
         base = clip_to(base, ClipEdge::Bottom(bottom));
     }
     if let Some(width) = text.box_width {
-        let left = transform.transform_point([text.pos[0], 0.0])[0];
         let right = transform.transform_point([text.pos[0] + width.max(0.0), 0.0])[0];
-        base = clip_to(base, ClipEdge::Left(left));
         base = clip_to(base, ClipEdge::Right(right));
     }
     if base.is_empty() {
