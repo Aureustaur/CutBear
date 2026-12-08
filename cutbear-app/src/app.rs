@@ -3764,8 +3764,8 @@ impl CutBearApp {
             });
         ui.add_space(6.0);
         ui.hyperlink_to(
-            RichText::new("github.com/morganlowe/CutBear"),
-            "https://github.com/morganlowe/CutBear",
+            RichText::new("github.com/Aureustaur/CutBear"),
+            "https://github.com/Aureustaur/CutBear",
         );
     }
 

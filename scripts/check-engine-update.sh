@@ -7,7 +7,7 @@ if [ -z "$current" ]; then
   exit 2
 fi
 
-latest="$(git ls-remote --tags --refs https://github.com/morganlowe/ImageBear.git 'editor-core-v*' \
+latest="$(git ls-remote --tags --refs https://github.com/Aureustaur/ImageBear.git 'editor-core-v*' \
   | sed 's#.*refs/tags/##' \
   | sort -V \
   | tail -n 1)"

@@ -956,7 +956,7 @@ baseline. The changes since 0.1.6 are below.
   installer icon was regenerated from the new 1024 px icon.
 - The ImageBear rename. Current documentation, UI copy, source comments,
   engine-update scripts, and the Cargo git source now use
-  `github.com/morganlowe/ImageBear`; the upstream crate remains published
+  `github.com/Aureustaur/ImageBear`; the upstream crate remains published
   as `photobear-editor-core` for compatibility.
 - Fail-closed cutter sending. HP-GL streams start with an explicit pen-up,
   cancellation and transport failures make a best-effort `PU;` plus flush,
@@ -1132,11 +1132,11 @@ baseline. The changes since 0.1.6 are below.
 - CutBear now consumes PhotoBear's `editor-core` document engine at the tagged `v1.1.0` release instead of sharing a workspace with the PhotoBear application.
 - CutBear releases no longer depend on PhotoBear's release workflow or archive names.
 
-[1.0.0]: https://github.com/morganlowe/CutBear/releases/tag/v1.0.0
-[0.1.6]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.6
-[0.1.5]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.5
-[0.1.4]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.4
-[0.1.0]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.0
-[0.1.2]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.2
-[0.1.3]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.3
-[0.1.1]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.1
+[1.0.0]: https://github.com/Aureustaur/CutBear/releases/tag/v1.0.0
+[0.1.6]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.6
+[0.1.5]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.5
+[0.1.4]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.4
+[0.1.0]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.0
+[0.1.2]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.2
+[0.1.3]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.3
+[0.1.1]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.1
