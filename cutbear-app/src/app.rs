@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use cutbear_core::Point;
 use cutbear_core::{
-    CaptureFlow, CutJob, CutterCondition, CutterProfile, CutterSettings, MAX_SAVED_VINYL, Point,
-    Polyline, SavedVinyl, SessionCapture, VinylStock, check_import_file, encode_protocol, load_dxf,
-    load_eps, load_machine_profiles, load_pdf, machines_directory, polyline_length,
+    CaptureFlow, CutJob, CutterCondition, CutterProfile, CutterSettings, MAX_SAVED_VINYL, Polyline,
+    SavedVinyl, SessionCapture, VinylStock, check_import_file, encode_protocol, load_dxf, load_eps,
+    load_machine_profiles, load_pdf, machines_directory,
 };
 use cutbear_plotter::{
     CutLayout, JobHandle, MAX_TRACE_COLOURS, MIN_TRACE_COLOURS, RasterTraceMode,
@@ -32,12 +34,12 @@ use crate::queue_store::QueueStore;
 use crate::spool_watch::SpoolWatcher;
 use crate::ui_store::UiStore;
 use editor_core::{
-    HistoryAction, HistoryEntry,
-    Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, EraserMode, GradientSettings, Layer, LayerId,
-    LayerKind, MarqueeMode, PixelRect, ResampleFilter, SelectionOp, StrokeCap, StrokeJoin,
-    StrokeMode, StrokeSession, TileCoord, VectorContent, VectorFill, VectorPath, VectorStroke,
-    VectorSubpath, apply_paint_bucket, composite_tiles_parallel, load_image_file, load_rpsd_file,
-    raster_non_empty_bounds, save_rpsd_file,
+    Affine2D, AnchorPoint, CanvasDoc, ColorRgba8, EraserMode, GradientSettings, GuideAxis,
+    HistoryAction, HistoryEntry, Layer, LayerId, LayerKind, MarqueeMode, PixelRect, ResampleFilter,
+    SelectionOp, StrokeCap, StrokeJoin, StrokeMode, StrokeSession, TileCoord, VectorContent,
+    VectorFill, VectorPath, VectorStroke, VectorSubpath, apply_paint_bucket,
+    composite_tiles_parallel, load_image_file, load_rpsd_file, raster_non_empty_bounds,
+    save_rpsd_file,
 };
 use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
@@ -455,6 +457,8 @@ pub struct CutBearApp {
     /// The decoded image shown by the Image page, rebuilt only when the
     /// document revision, layer, or its bounds change.
     image_preview: ImagePreview,
+    /// Rulers, grid, and paper colour for the artwork canvas.
+    canvas_view: CanvasViewOptions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -487,10 +491,59 @@ struct LiveImagePreview<'a> {
     revision: u64,
 }
 
+/// What the artwork canvas draws around and over the sheet. Rulers are on by
+/// default, as a measured sign workspace expects; the grid and the transparent
+/// checkerboard are opt-in from the View menu or the canvas menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CanvasViewOptions {
+    pub(crate) rulers: bool,
+    pub(crate) grid: bool,
+    /// Cyan guides dragged out of the rulers.
+    pub(crate) guides: bool,
+    /// Draw the sheet as white vinyl instead of a transparent checkerboard.
+    pub(crate) white_paper: bool,
+}
+
+impl Default for CanvasViewOptions {
+    fn default() -> Self {
+        Self {
+            rulers: true,
+            grid: false,
+            guides: true,
+            white_paper: true,
+        }
+    }
+}
+
+/// A view tool that moves the canvas instead of the artwork.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CanvasNav {
+    #[default]
+    None,
+    /// Drag the sheet around; the same as holding Space or the middle button.
+    Hand,
+    /// Click to zoom in, Alt-click to zoom out.
+    Zoom,
+}
+
+/// A zoom asked for from the View menu, the keyboard, or the canvas menu. The
+/// canvas applies it where the current fit scale is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CanvasZoom {
+    In,
+    Out,
+    Fit,
+    Actual,
+}
+
 #[derive(Default)]
 struct ImagePreview {
     /// A right-click on the canvas asked for the floating tool settings here.
     tool_settings_request: Option<egui::Pos2>,
+    /// The active view tool, or `None` for the artwork tool.
+    nav: CanvasNav,
+    /// A menu or keyboard zoom waiting for the canvas to compute its scale.
+    zoom_request: Option<CanvasZoom>,
     key: Option<ImagePreviewKey>,
     texture: Option<egui::TextureHandle>,
     /// `None` follows the window size; `Some` is display points per image pixel.
@@ -505,6 +558,11 @@ struct ImagePreview {
     /// Bumped for every live dab. History only moves when the stroke ends, so
     /// the texture cache needs its own revision to repaint during a drag.
     live_revision: u64,
+    /// The last display scale the canvas drew at, for the status bar's zoom
+    /// readout. Fit mode has no fixed zoom until the canvas measures itself.
+    last_scale: Option<f32>,
+    /// The guide being dragged out of a ruler, or moved with Alt.
+    guide_drag: Option<GuideDrag>,
 }
 
 #[derive(Clone, Copy)]
@@ -512,6 +570,12 @@ struct ImageMarquee {
     start: [f32; 2],
     current: [f32; 2],
     op: SelectionOp,
+}
+
+#[derive(Clone, Copy)]
+struct GuideDrag {
+    id: u64,
+    axis: GuideAxis,
 }
 
 /// What one frame on the artwork canvas changed. A picked colour updates the
@@ -947,6 +1011,7 @@ impl CutBearApp {
             view: AppView::Image,
             artwork_family: ArtworkFamily::default(),
             image_preview: ImagePreview::default(),
+            canvas_view: CanvasViewOptions::default(),
         };
         if let Some(error) = app.spool.take_error() {
             app.status = Some(error);
@@ -1071,10 +1136,40 @@ impl CutBearApp {
     fn choose_image_tool(&mut self, tool: ImageTool) {
         self.finish_paint_stroke();
         self.canvas_tools.clear_pending();
+        self.image_preview.nav = CanvasNav::None;
         self.design.set_image_tool(tool);
         self.design.open_tab(InspectorTab::Image);
         self.artwork_family = ArtworkFamily::Raster;
         self.ensure_paint_layer();
+    }
+
+    /// Switches the artwork canvas between the hand, the zoom tool, and the
+    /// normal artwork tool. Clicking the active view tool again puts it away.
+    fn toggle_canvas_nav(&mut self, nav: CanvasNav) {
+        if self.image_preview.nav == nav {
+            self.image_preview.nav = CanvasNav::None;
+            return;
+        }
+        self.finish_paint_stroke();
+        self.canvas_tools.clear_pending();
+        self.image_preview.nav = nav;
+        self.image_preview.marquee = None;
+        // The view tools act on the pixel canvas, so bring it back when an
+        // object tool was showing the vector editor.
+        let has_raster = self.doc.as_ref().is_some_and(|doc| {
+            doc.active_layer()
+                .is_some_and(|layer| matches!(layer.kind, LayerKind::Raster(_)))
+        });
+        if !has_raster {
+            self.image_preview.nav = CanvasNav::None;
+            self.status = Some(
+                "Choose an image layer, or add a Paint layer, to pan or zoom the pixel canvas"
+                    .to_string(),
+            );
+            return;
+        }
+        self.artwork_family = ArtworkFamily::Raster;
+        self.design.open_tab(InspectorTab::Image);
     }
 
     /// Gives the pixel tools a raster layer to work on. Choosing the brush with
@@ -1113,6 +1208,7 @@ impl CutBearApp {
     /// Type for new text.
     fn choose_canvas_tool(&mut self, tool: CanvasTool) {
         self.finish_paint_stroke();
+        self.image_preview.nav = CanvasNav::None;
         self.canvas_tools.set_tool(tool);
         self.artwork_family = ArtworkFamily::Vector;
         let tab = match tool {
@@ -1127,6 +1223,12 @@ impl CutBearApp {
     /// objects, M is the pixel marquee, and the raster and vector tools share
     /// the rest of the row. Text fields keep their own keystrokes.
     fn handle_artwork_tool_shortcuts(&mut self, ctx: &egui::Context) {
+        enum ViewShortcut {
+            Rulers,
+            Grid,
+            Guides,
+            Zoom(CanvasZoom),
+        }
         if self.view != AppView::Image
             || self.new_project.open
             || self.raster_import.open
@@ -1136,7 +1238,42 @@ impl CutBearApp {
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.canvas_tools.clear_pending();
+            self.image_preview.nav = CanvasNav::None;
             return;
+        }
+        let view_shortcut = ctx.input(|input| {
+            if !input.modifiers.command {
+                return None;
+            }
+            if input.key_pressed(egui::Key::R) {
+                Some(ViewShortcut::Rulers)
+            } else if input.key_pressed(egui::Key::Quote) {
+                Some(ViewShortcut::Grid)
+            } else if input.key_pressed(egui::Key::Semicolon) {
+                Some(ViewShortcut::Guides)
+            } else if input.key_pressed(egui::Key::Plus) || input.key_pressed(egui::Key::Equals) {
+                Some(ViewShortcut::Zoom(CanvasZoom::In))
+            } else if input.key_pressed(egui::Key::Minus) {
+                Some(ViewShortcut::Zoom(CanvasZoom::Out))
+            } else if input.key_pressed(egui::Key::Num0) {
+                Some(ViewShortcut::Zoom(CanvasZoom::Fit))
+            } else if input.key_pressed(egui::Key::Num1) {
+                Some(ViewShortcut::Zoom(CanvasZoom::Actual))
+            } else {
+                None
+            }
+        });
+        match view_shortcut {
+            Some(ViewShortcut::Rulers) => self.canvas_view.rulers = !self.canvas_view.rulers,
+            Some(ViewShortcut::Grid) => self.canvas_view.grid = !self.canvas_view.grid,
+            Some(ViewShortcut::Guides) => self.canvas_view.guides = !self.canvas_view.guides,
+            Some(ViewShortcut::Zoom(request)) => {
+                self.image_preview.zoom_request = Some(request);
+            }
+            None => {}
+        }
+        if ctx.input(|input| !input.modifiers.command && input.key_pressed(egui::Key::Z)) {
+            self.toggle_canvas_nav(CanvasNav::Zoom);
         }
         enum Choice {
             Vector(CanvasTool),
@@ -3080,6 +3217,86 @@ impl CutBearApp {
                 }
                 ui.separator();
                 if ui
+                    .add(egui::Button::new("Zoom In").shortcut_text("Ctrl++"))
+                    .clicked()
+                {
+                    self.image_preview.zoom_request = Some(CanvasZoom::In);
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new("Zoom Out").shortcut_text("Ctrl+-"))
+                    .clicked()
+                {
+                    self.image_preview.zoom_request = Some(CanvasZoom::Out);
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new("Fit on Screen").shortcut_text("Ctrl+0"))
+                    .clicked()
+                {
+                    self.image_preview.zoom_request = Some(CanvasZoom::Fit);
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new("Actual Pixels (100%)").shortcut_text("Ctrl+1"))
+                    .clicked()
+                {
+                    self.image_preview.zoom_request = Some(CanvasZoom::Actual);
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .checkbox(&mut self.canvas_view.rulers, "Rulers")
+                    .on_hover_text("Measured edges around the artwork canvas (Ctrl+R)")
+                    .changed()
+                {
+                    ui.close();
+                }
+                if ui
+                    .checkbox(&mut self.canvas_view.grid, "Grid")
+                    .on_hover_text("Alignment grid over the sheet (Ctrl+')")
+                    .changed()
+                {
+                    ui.close();
+                }
+                if ui
+                    .checkbox(&mut self.canvas_view.guides, "Guides")
+                    .on_hover_text(
+                        "Drag from a ruler to add a cyan guide; Alt-drag it to move it (Ctrl+;)",
+                    )
+                    .changed()
+                {
+                    ui.close();
+                }
+                if ui
+                    .checkbox(&mut self.canvas_view.white_paper, "White canvas")
+                    .on_hover_text(
+                        "Show the sheet as white vinyl; turn it off for the transparency checkerboard",
+                    )
+                    .changed()
+                {
+                    ui.close();
+                }
+                ui.menu_button("Ruler Units", |ui| {
+                    for (units, label) in [
+                        (CutUnits::Millimeters, "Millimetres"),
+                        (CutUnits::Inches, "Inches"),
+                    ] {
+                        if ui
+                            .selectable_label(self.settings.units == units, label)
+                            .clicked()
+                        {
+                            self.settings.units = units;
+                            self.cut.set_units(units);
+                            if let Err(error) = self.ui.save(&self.settings) {
+                                self.status = Some(error);
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
+                if ui
                     .button("Reset Panel Widths")
                     .on_hover_text("Lay the tool rail and inspector out again for this window")
                     .clicked()
@@ -3119,32 +3336,54 @@ impl CutBearApp {
         } else if image_editor {
             (
                 "Artwork",
-                "Paint the visible stack; the cut traces the active layer's raw pixels unless you pick another source in Cut.",
+                "Paint the visible stack; Cut traces the active layer unless you choose another source.",
             )
         } else {
             let tab = self.design.current_tab();
             (tab.label(), tab.hint())
         };
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.label(
                 RichText::new(scope)
                     .size(15.0)
                     .strong()
                     .color(look::text(ui)),
             );
-            ui.label(RichText::new(scope_hint).small().color(look::muted(ui)));
-            if active_image_is_hidden {
-                ui.label(
-                    RichText::new("Active layer hidden — show it in Layers to see edits")
-                        .small()
-                        .color(look::accent(ui)),
-                );
-            }
-            ui.separator();
-            if image_editor {
+            let action_width = if in_cut { 86.0 } else { 128.0 };
+            let hint_width = (ui.available_width() - action_width - 24.0).max(80.0);
+            ui.add_sized(
+                [hint_width, 18.0],
+                egui::Label::new(RichText::new(scope_hint).small().color(look::muted(ui)))
+                    .truncate(),
+            )
+            .on_hover_text(scope_hint);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if in_cut {
+                    if ui
+                        .button("← Image")
+                        .on_hover_text("Return to the artwork, its tools, and its inspector")
+                        .clicked()
+                    {
+                        request.view = Some(AppView::Image);
+                    }
+                } else if send_to_cut_button(ui, !self.design.image_preview_active()) {
+                    request.view = Some(AppView::Cut);
+                }
+            });
+        });
+        if image_editor {
+            ui.horizontal_wrapped(|ui| {
                 self.design.show_paint_options(ui);
-                ui.separator();
-            } else {
+                if active_image_is_hidden {
+                    ui.label(
+                        RichText::new("Active layer hidden — show it in Layers to see edits")
+                            .small()
+                            .color(look::accent(ui)),
+                    );
+                }
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .button("+ Artwork...")
                     .on_hover_text("Place an SVG, PDF, EPS, DXF, image, or layered document")
@@ -3174,27 +3413,7 @@ impl CutBearApp {
                 {
                     request.export_artwork_svg = true;
                 }
-            }
-            if in_cut {
-                if ui
-                    .button("← Image")
-                    .on_hover_text("Return to the artwork, its tools, and its inspector")
-                    .clicked()
-                {
-                    request.view = Some(AppView::Image);
-                }
-            } else if send_to_cut_button(ui, !self.design.image_preview_active()) {
-                request.view = Some(AppView::Cut);
-            }
-        });
-        if let Some(status) = &self.status {
-            let color = if status_is_error(status) {
-                ERROR
-            } else {
-                look::muted(ui)
-            };
-            ui.add(egui::Label::new(RichText::new(status).small().color(color)).truncate())
-                .on_hover_text(status);
+            });
         }
         request
     }
@@ -3350,7 +3569,7 @@ impl CutBearApp {
                 (ImageTool::Eraser, RailIcon::Eraser),
                 (ImageTool::Eyedropper, RailIcon::Eyedropper),
                 (ImageTool::Fill, RailIcon::Fill),
-                (ImageTool::SmartFill, RailIcon::Fill),
+                (ImageTool::SmartFill, RailIcon::SmartFill),
             ] {
                 let selected = image_page && self.design.image_tool() == tool;
                 if tool_button(
@@ -3362,6 +3581,27 @@ impl CutBearApp {
                 .clicked()
                 {
                     self.choose_image_tool(tool);
+                }
+                ui.add_space(2.0);
+            }
+            ui.add_space(3.0);
+            ui.separator();
+            ui.add_space(3.0);
+            for (nav, icon, hint) in [
+                (
+                    CanvasNav::Hand,
+                    RailIcon::Hand,
+                    "Hand — drag the artwork canvas to scroll it",
+                ),
+                (
+                    CanvasNav::Zoom,
+                    RailIcon::Zoom,
+                    "Zoom (Z) — click to zoom in, Alt-click to zoom out",
+                ),
+            ] {
+                let selected = image_page && self.image_preview.nav == nav;
+                if tool_button(ui, icon, selected, hint.to_string()).clicked() {
+                    self.toggle_canvas_nav(nav);
                 }
                 ui.add_space(2.0);
             }
@@ -3489,10 +3729,40 @@ impl CutBearApp {
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if view == AppView::Image {
+                        let percent = self.image_preview.last_scale.unwrap_or(1.0) * 100.0;
+                        let zoom = if percent < 1.0 {
+                            format!("{percent:.1}%")
+                        } else {
+                            format!("{percent:.0}%")
+                        };
+                        ui.label(RichText::new(zoom).small().color(look::muted(ui)));
+                        if ui.small_button("100%").clicked() {
+                            self.image_preview.zoom_request = Some(CanvasZoom::Actual);
+                        }
+                        if ui.small_button("Fit").clicked() {
+                            self.image_preview.zoom_request = Some(CanvasZoom::Fit);
+                        }
+                        ui.separator();
+                    }
                     let state = if dirty { "Unsaved changes" } else { "Saved" };
                     ui.label(RichText::new(state).small().color(look::muted(ui)));
                     ui.separator();
                     ui.label(RichText::new(view.label()).small().color(look::muted(ui)));
+                    if let Some(status) = &self.status {
+                        ui.separator();
+                        let color = if status_is_error(status) {
+                            ERROR
+                        } else {
+                            look::muted(ui)
+                        };
+                        let width = (ui.available_width() - 8.0).max(80.0);
+                        ui.add_sized(
+                            [width, 16.0],
+                            egui::Label::new(RichText::new(status).small().color(color)).truncate(),
+                        )
+                        .on_hover_text(status);
+                    }
                 });
             } else {
                 ui.label(
@@ -3764,8 +4034,8 @@ impl CutBearApp {
             });
         ui.add_space(6.0);
         ui.hyperlink_to(
-            RichText::new("github.com/morganlowe/CutBear"),
-            "https://github.com/morganlowe/CutBear",
+            RichText::new("github.com/Aureustaur/CutBear"),
+            "https://github.com/Aureustaur/CutBear",
         );
     }
 
@@ -3921,6 +4191,9 @@ enum RailIcon {
     Eraser,
     Eyedropper,
     Fill,
+    SmartFill,
+    Hand,
+    Zoom,
     Pen,
     Rectangle,
     Ellipse,
@@ -4012,6 +4285,53 @@ fn paint_rail_icon(painter: &egui::Painter, rect: egui::Rect, icon: RailIcon, co
             painter.line_segment([at(0.52, 0.16), at(0.63, 0.1)], stroke);
             painter.circle_filled(at(0.78, 0.82), rect.width() * 0.09, color);
         }
+        RailIcon::SmartFill => {
+            // A wand, so the smart fill is not a second paint bucket.
+            painter.line_segment([at(0.2, 0.82), at(0.68, 0.34)], Stroke::new(2.2, color));
+            painter.line_segment([at(0.58, 0.4), at(0.7, 0.52)], stroke);
+            for (x, y) in [(0.78, 0.16), (0.86, 0.3), (0.66, 0.18)] {
+                painter.line_segment(
+                    [at(x, y) + vec2(-2.5, 0.0), at(x, y) + vec2(2.5, 0.0)],
+                    Stroke::new(1.3, color),
+                );
+                painter.line_segment(
+                    [at(x, y) + vec2(0.0, -2.5), at(x, y) + vec2(0.0, 2.5)],
+                    Stroke::new(1.3, color),
+                );
+            }
+        }
+        RailIcon::Hand => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    at(0.3, 0.86),
+                    at(0.2, 0.6),
+                    at(0.26, 0.56),
+                    at(0.34, 0.7),
+                    at(0.34, 0.24),
+                    at(0.42, 0.24),
+                    at(0.42, 0.66),
+                    at(0.46, 0.66),
+                    at(0.46, 0.16),
+                    at(0.54, 0.16),
+                    at(0.54, 0.66),
+                    at(0.58, 0.66),
+                    at(0.58, 0.22),
+                    at(0.66, 0.22),
+                    at(0.66, 0.72),
+                    at(0.74, 0.58),
+                    at(0.8, 0.64),
+                    at(0.66, 0.9),
+                ],
+                faint,
+                stroke,
+            ));
+        }
+        RailIcon::Zoom => {
+            painter.circle_stroke(at(0.44, 0.42), rect.width() * 0.26, stroke);
+            painter.line_segment([at(0.63, 0.63), at(0.84, 0.84)], Stroke::new(2.2, color));
+            painter.line_segment([at(0.32, 0.42), at(0.56, 0.42)], stroke);
+            painter.line_segment([at(0.44, 0.3), at(0.44, 0.54)], stroke);
+        }
         RailIcon::Pen => {
             painter.add(egui::Shape::convex_polygon(
                 vec![at(0.5, 0.08), at(0.78, 0.72), at(0.5, 0.92), at(0.22, 0.72)],
@@ -4076,9 +4396,13 @@ impl CutBearApp {
                             let outcome = paint_image_editor(
                                 ui,
                                 doc,
-                                document_epoch,
-                                bounds,
-                                preview,
+                                ImageCanvasFrame {
+                                    document_epoch,
+                                    content_bounds: bounds,
+                                    preview,
+                                    units: self.cut.units,
+                                    view: &mut self.canvas_view,
+                                },
                                 paint,
                                 &mut self.image_preview,
                             );
@@ -4109,6 +4433,11 @@ impl CutBearApp {
                                 &mut self.status,
                                 &mut self.canvas_tools,
                                 color,
+                                DocumentCanvasFrame {
+                                    document_epoch,
+                                    cache: &mut self.image_preview,
+                                    view_options: &self.canvas_view,
+                                },
                             );
                             if outcome.changed {
                                 self.cut.layout_changed();
@@ -4133,7 +4462,7 @@ impl CutBearApp {
                                         self.canvas_tools.set_tool(CanvasTool::Select);
                                         self.cut.layout_changed();
                                         self.status = Some(
-                                            "Text box added — long copy wraps and clips inside it"
+                                            "Type added — set the words and style in the Type panel"
                                                 .to_string(),
                                         );
                                     }
@@ -5714,6 +6043,7 @@ impl Placement {
     }
 
     /// Document point to placed millimetres for one copy.
+    #[cfg(test)]
     fn forward(self, point: [f32; 2], copy_x: u32, copy_y: u32) -> [f32; 2] {
         let x = if self.mirror_horizontal {
             self.mirror_sum - point[0]
@@ -5823,6 +6153,14 @@ struct CanvasOutcome {
     notice: Option<String>,
 }
 
+/// The shared texture cache and view switches the non-raster Image canvas
+/// needs, bundled so the paint call stays readable.
+struct DocumentCanvasFrame<'a> {
+    document_epoch: u64,
+    cache: &'a mut ImagePreview,
+    view_options: &'a CanvasViewOptions,
+}
+
 fn paint_document(
     ui: &mut egui::Ui,
     doc: &mut CanvasDoc,
@@ -5830,67 +6168,30 @@ fn paint_document(
     status: &mut Option<String>,
     canvas_tools: &mut CanvasToolState,
     color: ColorRgba8,
+    frame: DocumentCanvasFrame<'_>,
 ) -> CanvasOutcome {
+    let DocumentCanvasFrame {
+        document_epoch,
+        cache,
+        view_options,
+    } = frame;
     ui.add_space(8.0);
 
-    // The sheet is the placement the preview was built with, so a colour
-    // preview shows that colour's own cut area rather than the whole layout's.
-    let area = cut.preview_layout();
-    let (sheet_width, sheet_height, paths) = if let Some(tiling) = cut.tiling.as_ref() {
-        if let Some(sheet) = tiling.sheets.get(cut.sheet_index) {
-            (
-                sheet.width_mm,
-                sheet.height_mm,
-                Some(sheet.job.polylines.as_slice()),
-            )
-        } else {
-            (area.media_width_mm, area.media_height_mm, None)
-        }
-    } else {
-        (
-            area.media_width_mm,
-            area.media_height_mm,
-            cut.preview
-                .as_ref()
-                .map(|plan| plan.job.polylines.as_slice()),
-        )
-    };
+    // The Image workspace shows the document's own sheet, not the loaded
+    // vinyl. Type and vector tools draw here while a text layer is active, and
+    // switching to the cutter's tiled media would move the sheet under the
+    // pointer and refit the view to the new text.
+    let dpi = doc.dpi.max(1.0);
+    let sheet_width = doc.width as f32 * 25.4 / dpi;
+    let sheet_height = doc.height as f32 * 25.4 / dpi;
 
     if let Some(error) = &cut.preview_error {
         ui.label(RichText::new(error).color(ERROR));
     }
-    // A document larger than the loaded sheet is tiled, which the Design view
-    // otherwise shows as one unexplained sheet: say so and offer the one-click
-    // way back to a single piece.
-    let mut fit_to_sheet = false;
-    if let Some(sheets) = cut
-        .tiling
-        .as_ref()
-        .map(|tiling| tiling.sheets.len())
-        .filter(|sheets| *sheets > 1)
-    {
-        let shown = cut.sheet_index.min(sheets - 1) + 1;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "Larger than the sheet, so it is tiled: showing sheet {shown} of {sheets}."
-                ))
-                .color(Color32::from_rgb(225, 160, 80)),
-            );
-            if ui
-                .button("Fit to sheet")
-                .on_hover_text("Scale the artwork down so the whole job cuts as one piece")
-                .clicked()
-            {
-                fit_to_sheet = true;
-            }
-        });
-    }
 
-    // The view follows the job, not the whole sheet: a small design on a big
-    // vinyl would otherwise be a speck in empty space.
-    let art_bounds = paths.and_then(cut_bounds);
-    let view = content_view(art_bounds, sheet_width, sheet_height);
+    // Keep the whole sheet in view so adding a text layer never refits the
+    // canvas to the new glyphs.
+    let view = content_view(None, sheet_width, sheet_height);
     let view_width = (view[2] - view[0]).max(1.0);
     let view_height = (view[3] - view[1]).max(1.0);
     let placement = canvas_placement(doc, cut);
@@ -5901,11 +6202,7 @@ fn paint_document(
     let sheet_rect = fit_rect(plot.shrink2(vec2(24.0, 20.0)), view_width, view_height);
     let tool = canvas_tools.tool;
     let clicked = canvas.clicked();
-    if clicked
-        && tool == CanvasTool::Select
-        && placement.is_none()
-        && paths.is_some_and(|paths| !paths.is_empty())
-    {
+    if clicked && tool == CanvasTool::Select && placement.is_none() {
         *status =
             Some("Canvas picking is off for this layout; choose the object in Layers".to_string());
     }
@@ -5942,6 +6239,47 @@ fn paint_document(
         egui::StrokeKind::Inside,
     );
 
+    // The Type and vector tools share the Image workspace, so draw the same
+    // visible composite the pixel canvas shows underneath their outlines. A
+    // text layer is part of that composite, which keeps the sheet, the photo,
+    // and the new words together instead of swapping in the cutter's layout.
+    let full = PixelRect::new(0, 0, doc.width, doc.height);
+    let key = ImagePreviewKey {
+        document: document_epoch,
+        layer: doc.active_layer_id,
+        revision: doc.history.revision(),
+        paint: 0,
+        paint_proxy: false,
+        preview: 0,
+        bounds: full,
+    };
+    if cache.key != Some(key) {
+        cache.key = Some(key);
+        match raster_preview_image(doc, doc.active_layer_id, full) {
+            Some(image) => {
+                if let Some(texture) = cache.texture.as_mut() {
+                    texture.set(image, egui::TextureOptions::LINEAR);
+                } else {
+                    cache.texture = Some(ui.ctx().load_texture(
+                        "cutbear_vector_canvas",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            None => cache.texture = None,
+        }
+    }
+    if let Some(texture) = &cache.texture {
+        let mut mesh = egui::Mesh::with_texture(texture.id());
+        mesh.add_rect_with_uv(
+            sheet_rect,
+            egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
     let project = |x: f32, y: f32| {
         pos2(
             sheet_rect.min.x + sheet_rect.width() * ((x - view[0]) / view_width),
@@ -5949,138 +6287,36 @@ fn paint_document(
         )
     };
 
-    // The artwork itself, in its paint colours, so the colours being cut are
-    // visible instead of only their outlines. It shares the preview's units so
-    // the fill sits exactly under the blade lines.
-    for fill in preview_fills(doc, cut) {
-        let color = Color32::from_rgba_unmultiplied(fill.color.r, fill.color.g, fill.color.b, 150);
-        for polygon in &fill.polygons {
-            let points: Vec<[f32; 2]> = polygon
-                .iter()
-                .map(|[x, y]| {
-                    let point = project(*x, *y);
-                    [point.x, point.y]
-                })
-                .collect();
-            if let Some(mesh) = fill_mesh(&points, color) {
-                painter.add(egui::Shape::mesh(mesh));
-            }
-        }
-    }
-
-    let step = if view_width.max(view_height) <= 700.0 {
-        10.0
-    } else {
-        50.0
-    };
-    let grid = Stroke::new(0.5, Color32::from_rgb(190, 189, 182));
-    let mut x = (view[0] / step).ceil() * step;
-    while x < view[2] {
-        let screen_x = project(x, 0.0).x;
-        painter.line_segment(
-            [
-                pos2(screen_x, sheet_rect.min.y),
-                pos2(screen_x, sheet_rect.max.y),
-            ],
-            grid,
-        );
-        x += step;
-    }
-    let mut y = (view[1] / step).ceil() * step;
-    while y < view[3] {
-        let screen_y = project(0.0, y).y;
-        painter.line_segment(
-            [
-                pos2(sheet_rect.min.x, screen_y),
-                pos2(sheet_rect.max.x, screen_y),
-            ],
-            grid,
-        );
-        y += step;
-    }
-
-    if let Some(polylines) = paths {
-        let project_point = |point: &Point| project(point.x, point.y);
-        let simulating = cut.simulating || cut.simulation_mm > 0.0;
-        let base_stroke = if simulating {
-            Stroke::new(1.3, Color32::from_rgb(165, 162, 150))
+    if view_options.grid {
+        let step = if view_width.max(view_height) <= 700.0 {
+            10.0
         } else {
-            Stroke::new(1.6, Color32::from_rgb(30, 30, 28))
+            50.0
         };
-        for polyline in polylines {
-            let points: Vec<egui::Pos2> =
-                display_points(polyline).iter().map(project_point).collect();
-            if points.len() >= 2 {
-                painter.add(egui::Shape::line(points, base_stroke));
-            }
+        let grid = Stroke::new(0.5, Color32::from_rgb(190, 189, 182));
+        let mut x = (view[0] / step).ceil() * step;
+        while x < view[2] {
+            let screen_x = project(x, 0.0).x;
+            painter.line_segment(
+                [
+                    pos2(screen_x, sheet_rect.min.y),
+                    pos2(screen_x, sheet_rect.max.y),
+                ],
+                grid,
+            );
+            x += step;
         }
-
-        if simulating {
-            let cutter = Color32::from_rgb(232, 146, 74);
-            let done_stroke = Stroke::new(2.0, cutter);
-            let mut remaining = cut.simulation_mm.max(0.0);
-            for polyline in polylines {
-                let (prefix, head) = polyline_prefix(polyline, remaining);
-                if prefix.len() >= 2 {
-                    let points: Vec<egui::Pos2> = prefix.iter().map(project_point).collect();
-                    painter.add(egui::Shape::line(points, done_stroke));
-                }
-                if let Some(head) = head {
-                    painter.circle_filled(project_point(&head), 4.0, cutter);
-                }
-                remaining -= polyline_length(polyline);
-            }
-        }
-
-        if cut.show_cut_order {
-            let travel = Stroke::new(1.0, Color32::from_rgb(90, 160, 225));
-            let badge = Color32::from_rgb(70, 140, 210);
-            let mut previous_end = None;
-            for (index, polyline) in polylines.iter().enumerate() {
-                let Some(first) = polyline.points.first() else {
-                    continue;
-                };
-                let start = project_point(first);
-                if let Some(previous) = previous_end {
-                    painter.line_segment([previous, start], travel);
-                }
-                previous_end = if polyline.closed {
-                    Some(start)
-                } else {
-                    polyline.points.last().map(project_point)
-                };
-                if index < 200 {
-                    painter.circle_filled(start, 7.0, badge);
-                    painter.text(
-                        start,
-                        Align2::CENTER_CENTER,
-                        (index + 1).to_string(),
-                        FontId::proportional(11.0),
-                        Color32::WHITE,
-                    );
-                }
-            }
-        }
-    }
-
-    if let Some(placement) = placement
-        && let Some(bounds) = object_bounds(doc, doc.active_layer_id)
-        && doc
-            .layer(doc.active_layer_id)
-            .is_some_and(|layer| layer.visible)
-    {
-        for copy_y in 0..placement.copies_y {
-            for copy_x in 0..placement.copies_x {
-                let a = placement.forward([bounds[0], bounds[1]], copy_x, copy_y);
-                let b = placement.forward([bounds[2], bounds[3]], copy_x, copy_y);
-                let rect = egui::Rect::from_two_pos(project(a[0], a[1]), project(b[0], b[1]));
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(1),
-                    Stroke::new(1.3, look::accent(ui)),
-                    egui::StrokeKind::Outside,
-                );
-            }
+        let mut y = (view[1] / step).ceil() * step;
+        while y < view[3] {
+            let screen_y = project(0.0, y).y;
+            painter.line_segment(
+                [
+                    pos2(sheet_rect.min.x, screen_y),
+                    pos2(sheet_rect.max.x, screen_y),
+                ],
+                grid,
+            );
+            y += step;
         }
     }
 
@@ -6133,8 +6369,7 @@ fn paint_document(
                 );
             }
             if canvas.drag_stopped_by(egui::PointerButton::Primary) {
-                if let (Some(start), Some(end)) =
-                    (canvas_tools.shape_start.take(), document_point)
+                if let (Some(start), Some(end)) = (canvas_tools.shape_start.take(), document_point)
                 {
                     let (width, height) = (end[0] - start[0], end[1] - start[1]);
                     if width.abs() >= 6.0 && height.abs() >= 6.0 {
@@ -6239,19 +6474,6 @@ fn paint_document(
                 }
             }
         }
-    }
-
-    // The button above only sets a flag: the sheet geometry borrows `cut` for
-    // the whole paint, so the fit is applied once that borrow has ended.
-    if fit_to_sheet {
-        let fitted = cut.fit_to_media(doc);
-        *status = Some(if fitted {
-            "Fitted the artwork to the loaded vinyl".to_string()
-        } else {
-            "The artwork already fills the loaded vinyl".to_string()
-        });
-        cut.layout_changed();
-        cut.ensure_preview(doc);
     }
 
     outcome
@@ -6437,12 +6659,7 @@ fn smart_fill_at(
             if filled[next] || barrier[next] {
                 continue;
             }
-            if !selection_empty
-                && doc
-                    .selection
-                    .sample(bounds.x + nx, bounds.y + ny)
-                    == 0
-            {
+            if !selection_empty && doc.selection.sample(bounds.x + nx, bounds.y + ny) == 0 {
                 continue;
             }
             filled[next] = true;
@@ -6469,12 +6686,9 @@ fn smart_fill_at(
             raster.tiles.set_pixel(x, y, blended);
             changed += 1;
             dirty = Some(match dirty {
-                Some((min_x, min_y, max_x, max_y)) => (
-                    min_x.min(x),
-                    min_y.min(y),
-                    max_x.max(x),
-                    max_y.max(y),
-                ),
+                Some((min_x, min_y, max_x, max_y)) => {
+                    (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+                }
                 None => (x, y, x, y),
             });
         }
@@ -6483,7 +6697,12 @@ fn smart_fill_at(
         return Ok(0);
     };
 
-    let rect = PixelRect::new(min_x, min_y, (max_x - min_x + 1) as u32, (max_y - min_y + 1) as u32);
+    let rect = PixelRect::new(
+        min_x,
+        min_y,
+        (max_x - min_x + 1) as u32,
+        (max_y - min_y + 1) as u32,
+    );
     doc.dirty.mark_rect(rect);
     doc.history.push(HistoryEntry {
         label: "Smart fill".to_string(),
@@ -6502,7 +6721,13 @@ fn smart_fill_at(
 
 /// Grows (`dilate`) or shrinks (`erode`) a one-byte mask by a square radius,
 /// horizontally then vertically. Used to close gaps in the fill boundary.
-fn spread_mask(mask: &[bool], width: usize, height: usize, radius: usize, dilate: bool) -> Vec<bool> {
+fn spread_mask(
+    mask: &[bool],
+    width: usize,
+    height: usize,
+    radius: usize,
+    dilate: bool,
+) -> Vec<bool> {
     let pass = |input: &[bool], across: usize, lines: usize, stride: usize| {
         let mut out = vec![false; input.len()];
         for line in 0..lines {
@@ -6512,11 +6737,19 @@ fn spread_mask(mask: &[bool], width: usize, height: usize, radius: usize, dilate
                 for offset in 1..=radius {
                     if step >= offset {
                         let other = input[line * stride + step - offset];
-                        value = if dilate { value || other } else { value && other };
+                        value = if dilate {
+                            value || other
+                        } else {
+                            value && other
+                        };
                     }
                     if step + offset < across {
                         let other = input[line * stride + step + offset];
-                        value = if dilate { value || other } else { value && other };
+                        value = if dilate {
+                            value || other
+                        } else {
+                            value && other
+                        };
                     }
                 }
                 out[at] = value;
@@ -6533,11 +6766,19 @@ fn spread_mask(mask: &[bool], width: usize, height: usize, radius: usize, dilate
             for offset in 1..=radius {
                 if y >= offset {
                     let other = horizontal[(y - offset) * width + x];
-                    value = if dilate { value || other } else { value && other };
+                    value = if dilate {
+                        value || other
+                    } else {
+                        value && other
+                    };
                 }
                 if y + offset < height {
                     let other = horizontal[(y + offset) * width + x];
-                    value = if dilate { value || other } else { value && other };
+                    value = if dilate {
+                        value || other
+                    } else {
+                        value && other
+                    };
                 }
             }
             vertical[at] = value;
@@ -6558,7 +6799,8 @@ fn fill_over(source: ColorRgba8, opacity: f32, under: ColorRgba8) -> ColorRgba8 
         return ColorRgba8::TRANSPARENT;
     }
     let channel = |top: u8, bottom: u8| {
-        (((f32::from(top) * source_alpha) + (f32::from(bottom) * under_alpha) * (1.0 - source_alpha))
+        (((f32::from(top) * source_alpha)
+            + (f32::from(bottom) * under_alpha) * (1.0 - source_alpha))
             / out_alpha)
             .round()
             .clamp(0.0, 255.0) as u8
@@ -6631,15 +6873,40 @@ fn clamp_image_pan(pan: egui::Vec2, image_size: egui::Vec2, area: egui::Rect) ->
 /// Draws the active image layer as pixels, rather than the cutter paths, while
 /// the Image page is open. This is what makes an adjustment visible before the
 /// image is traced.
+/// Size of the ruler strips around the artwork canvas, in points.
+const IMAGE_RULER_TOP: f32 = 20.0;
+const IMAGE_RULER_LEFT: f32 = 34.0;
+/// White vinyl, not pure white, so a white brush stroke and the paper can be
+/// told apart at a glance.
+const PAPER_COLOR: Color32 = Color32::from_rgb(250, 249, 245);
+/// The cyan ImageBear uses for guides and the ruler cursor marks.
+const IMAGE_GUIDE: Color32 = Color32::from_rgb(0, 216, 255);
+
+/// The document preview and view state the artwork canvas draws. Bundled so
+/// the renderer keeps one argument per concern instead of a long tail of
+/// scalars that are easy to transpose.
+struct ImageCanvasFrame<'a> {
+    document_epoch: u64,
+    content_bounds: Option<PixelRect>,
+    preview: LiveImagePreview<'a>,
+    units: CutUnits,
+    view: &'a mut CanvasViewOptions,
+}
+
 fn paint_image_editor(
     ui: &mut egui::Ui,
     doc: &mut CanvasDoc,
-    document_epoch: u64,
-    content_bounds: Option<PixelRect>,
-    preview: LiveImagePreview<'_>,
+    frame: ImageCanvasFrame<'_>,
     paint: ImagePaintContext,
     cache: &mut ImagePreview,
 ) -> ImageEditOutcome {
+    let ImageCanvasFrame {
+        document_epoch,
+        content_bounds,
+        preview,
+        units,
+        view: canvas_view,
+    } = frame;
     let id = doc.active_layer_id;
     let Some(layer) = doc.layer(id) else {
         paint_image_message(ui, "No image layer is selected.");
@@ -6650,51 +6917,23 @@ fn paint_image_editor(
         return ImageEditOutcome::default();
     }
     let (outer, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-    if response.secondary_clicked() {
-        cache.tool_settings_request = ui.ctx().pointer_latest_pos();
-    }
     let painter = ui.painter_at(outer);
     painter.rect_filled(outer, 0, look::canvas_bg(ui));
     let name = short_layer_name(&layer.name);
-    painter.text(
-        outer.min + vec2(18.0, 10.0),
-        Align2::LEFT_TOP,
-        format!("Image · {name}"),
-        FontId::proportional(18.0),
-        look::text(ui),
-    );
-    let control_hint = match paint.tool {
-        ImageTool::Select => "drag select · Shift adds · Alt subtracts",
-        ImageTool::Brush => "drag to paint · [ and ] resize the brush",
-        ImageTool::Eraser => "drag to erase · [ and ] resize the eraser",
-        ImageTool::Eyedropper => "click to sample a colour",
-        ImageTool::Fill => "click to flood-fill a matching area",
-        ImageTool::SmartFill => "click inside line art to fill it",
-    };
-    painter.text(
-        outer.min + vec2(18.0, 34.0),
-        Align2::LEFT_TOP,
-        format!(
-            "{} · {control_hint} · scroll zoom · Space/middle-drag pan",
-            paint.tool.label()
-        ),
-        FontId::proportional(12.0),
-        look::muted(ui),
-    );
     if preview.document.is_some() {
         let reduced = preview
             .bounds
             .zip(content_bounds)
             .is_some_and(|(preview, real)| preview != real);
         painter.text(
-            pos2(outer.max.x - 18.0, outer.min.y + 12.0),
+            pos2(outer.max.x - 12.0, outer.min.y + 10.0),
             Align2::RIGHT_TOP,
             if reduced {
                 "LIVE PREVIEW · REDUCED"
             } else {
                 "LIVE PREVIEW"
             },
-            FontId::proportional(12.0),
+            FontId::proportional(11.0),
             look::accent(ui),
         );
     }
@@ -6705,10 +6944,25 @@ fn paint_image_editor(
     // stops erasing the edge from re-fitting the artwork on release.
     let bounds = PixelRect::new(0, 0, doc.width, doc.height);
     let preview_display_bounds = content_bounds.unwrap_or(bounds);
-    let area = egui::Rect::from_min_max(outer.min + vec2(24.0, 58.0), outer.max - vec2(24.0, 42.0));
+    // Like ImageBear, the canvas fills the workspace and the rulers overlay its
+    // top and left edges; no title or hint strip pushes the sheet down.
+    let panel = outer;
+    let ruler_left = if canvas_view.rulers {
+        IMAGE_RULER_LEFT
+    } else {
+        0.0
+    };
+    let ruler_top = if canvas_view.rulers {
+        IMAGE_RULER_TOP
+    } else {
+        0.0
+    };
+    let area = egui::Rect::from_min_max(panel.min + vec2(ruler_left, ruler_top), panel.max);
     if area.width() <= 1.0 || area.height() <= 1.0 {
         return ImageEditOutcome::default();
     }
+    let top_ruler = egui::Rect::from_min_max(panel.min, pos2(panel.max.x, area.min.y));
+    let left_ruler = egui::Rect::from_min_max(panel.min, pos2(area.min.x, panel.max.y));
     if cache
         .key
         .as_ref()
@@ -6722,44 +6976,139 @@ fn paint_image_editor(
     if paint.tool != ImageTool::Select {
         cache.marquee = None;
     }
-    let fit_scale = (area.width() / bounds.w.max(1) as f32)
-        .min(area.height() / bounds.h.max(1) as f32)
+    // ImageBear fits with a 36 point pad, so the sheet reads as a sheet on the
+    // table instead of touching the rulers.
+    let fit_scale = ((area.width() - 36.0).max(32.0) / bounds.w.max(1) as f32)
+        .min((area.height() - 36.0).max(32.0) / bounds.h.max(1) as f32)
         .clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM);
-
-    let fit_button =
-        egui::Rect::from_min_size(pos2(area.max.x - 98.0, area.min.y + 8.0), vec2(42.0, 20.0));
-    let actual_button =
-        egui::Rect::from_min_size(pos2(area.max.x - 52.0, area.min.y + 8.0), vec2(44.0, 20.0));
-    let fit_clicked = ui
-        .interact(fit_button, ui.scope_id().with("image_fit"), Sense::click())
-        .on_hover_text("Fit the whole sheet in the window")
-        .clicked();
-    let actual_clicked = ui
-        .interact(
-            actual_button,
-            ui.scope_id().with("image_actual"),
-            Sense::click(),
-        )
-        .on_hover_text("Show the image at one screen point per pixel")
-        .clicked();
-    if fit_clicked {
-        cache.zoom = None;
-        cache.pan = egui::Vec2::ZERO;
+    // A View-menu, keyboard, or canvas-menu zoom is applied here, where the
+    // current fit scale is known.
+    if let Some(request) = cache.zoom_request.take() {
+        match request {
+            CanvasZoom::Fit => {
+                cache.zoom = None;
+                cache.pan = egui::Vec2::ZERO;
+            }
+            CanvasZoom::Actual => {
+                cache.zoom = Some(1.0);
+                cache.pan = egui::Vec2::ZERO;
+            }
+            CanvasZoom::In | CanvasZoom::Out => {
+                let factor = if request == CanvasZoom::In { 1.25 } else { 0.8 };
+                let base = cache.zoom.unwrap_or(fit_scale);
+                cache.zoom = Some((base * factor).clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM));
+            }
+        }
         cache.marquee = None;
     }
-    if actual_clicked {
-        cache.zoom = Some(1.0);
-        cache.pan = egui::Vec2::ZERO;
-        cache.marquee = None;
+
+    // The canvas menu carries the commands a sign editor expects on a
+    // right-click, plus the view switches that used to live only in the View
+    // menu.
+    let menu_at = ui
+        .ctx()
+        .pointer_latest_pos()
+        .unwrap_or_else(|| area.center());
+    let mut menu_committed = false;
+    let mut menu_tool_settings = None;
+    response.context_menu(|ui| {
+        ui.set_min_width(200.0);
+        ui.label(
+            RichText::new(format!("{} · {}", paint.tool.label(), name))
+                .small()
+                .color(look::muted(ui)),
+        );
+        ui.separator();
+        if ui
+            .add_enabled(
+                doc.history.can_undo(),
+                egui::Button::new("Undo").shortcut_text("Ctrl+Z"),
+            )
+            .clicked()
+        {
+            cache.finish_stroke(doc);
+            if doc.undo() {
+                menu_committed = true;
+            }
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                doc.history.can_redo(),
+                egui::Button::new("Redo").shortcut_text("Ctrl+Shift+Z"),
+            )
+            .clicked()
+        {
+            cache.finish_stroke(doc);
+            if doc.redo() {
+                menu_committed = true;
+            }
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Select all").clicked() {
+            doc.select_all();
+            menu_committed = true;
+            ui.close();
+        }
+        if ui
+            .add_enabled(!doc.selection.is_empty(), egui::Button::new("Deselect"))
+            .clicked()
+        {
+            if doc.deselect() {
+                menu_committed = true;
+            }
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Fit on screen").clicked() {
+            cache.zoom = None;
+            cache.pan = egui::Vec2::ZERO;
+            ui.close();
+        }
+        if ui.button("Actual pixels (100%)").clicked() {
+            cache.zoom = Some(1.0);
+            cache.pan = egui::Vec2::ZERO;
+            ui.close();
+        }
+        if ui.button("Zoom in").clicked() {
+            let base = cache.zoom.unwrap_or(fit_scale);
+            cache.zoom = Some((base * 1.25).clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM));
+            ui.close();
+        }
+        if ui.button("Zoom out").clicked() {
+            let base = cache.zoom.unwrap_or(fit_scale);
+            cache.zoom = Some((base * 0.8).clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM));
+            ui.close();
+        }
+        ui.separator();
+        ui.checkbox(&mut canvas_view.rulers, "Rulers");
+        ui.checkbox(&mut canvas_view.grid, "Grid");
+        ui.checkbox(&mut canvas_view.guides, "Guides");
+        if ui
+            .add_enabled(
+                !doc.guides.is_empty(),
+                egui::Button::new(format!("Clear guides ({})", doc.guides.len())),
+            )
+            .clicked()
+        {
+            doc.clear_guides();
+            ui.close();
+        }
+        ui.checkbox(&mut canvas_view.white_paper, "White canvas");
+        ui.separator();
+        if ui.button("Tool settings...").clicked() {
+            menu_tool_settings = Some(menu_at);
+            ui.close();
+        }
+    });
+    if let Some(at) = menu_tool_settings {
+        cache.tool_settings_request = Some(at);
     }
 
     let pointer_over_canvas = ui
         .input(|input| input.pointer.hover_pos())
-        .is_some_and(|pointer| {
-            area.contains(pointer)
-                && !fit_button.contains(pointer)
-                && !actual_button.contains(pointer)
-        });
+        .is_some_and(|pointer| area.contains(pointer));
     if response.hovered() && pointer_over_canvas {
         let (pinch, wheel) = ui.input(|input| {
             (
@@ -6773,26 +7122,27 @@ fn paint_image_editor(
             (wheel * 0.0025).exp()
         };
         if (factor - 1.0).abs() > 1.0e-4 {
-            let old_scale = cache.zoom.unwrap_or(fit_scale);
-            let old_size = vec2(bounds.w as f32, bounds.h as f32) * old_scale;
-            let old_rect = egui::Rect::from_center_size(area.center() + cache.pan, old_size);
             let pointer = ui
                 .input(|input| input.pointer.hover_pos())
                 .unwrap_or(area.center());
-            let source = (pointer - old_rect.min) / old_scale;
-            let new_scale = (old_scale * factor).clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM);
-            if (new_scale - old_scale).abs() > f32::EPSILON {
-                let desired_min = pointer - source * new_scale;
-                let desired_center =
-                    desired_min + vec2(bounds.w as f32, bounds.h as f32) * new_scale * 0.5;
-                cache.zoom = Some(new_scale);
-                cache.pan = desired_center - area.center();
-            }
+            zoom_image_at_pointer(cache, area, bounds, fit_scale, pointer, factor);
         }
     }
     let space_down = ui.input(|input| input.key_down(egui::Key::Space));
-    let panning = response.dragged_by(egui::PointerButton::Middle)
-        || (space_down && response.dragged_by(egui::PointerButton::Primary));
+    let nav = cache.nav;
+    // A press on a ruler belongs to the guide, not to the Hand tool.
+    let over_ruler = ui
+        .input(|input| input.pointer.interact_pos())
+        .is_some_and(|pos| {
+            canvas_view.rulers
+                && ((pos.y < area.min.y && pos.x >= area.min.x)
+                    || (pos.x < area.min.x && pos.y >= area.min.y))
+        });
+    let panning = cache.guide_drag.is_none()
+        && !over_ruler
+        && (response.dragged_by(egui::PointerButton::Middle)
+            || (space_down && response.dragged_by(egui::PointerButton::Primary))
+            || (nav == CanvasNav::Hand && response.dragged_by(egui::PointerButton::Primary)));
     if panning {
         cache.zoom.get_or_insert(fit_scale);
         cache.pan += response.drag_delta();
@@ -6810,16 +7160,150 @@ fn paint_image_editor(
         cache.pan = clamp_image_pan(cache.pan, image_size, area);
     }
     let image_rect = egui::Rect::from_center_size(area.center() + cache.pan, image_size);
+    let pointer = ui.input(|input| input.pointer.interact_pos());
+    let primary_pressed = ui.input(|input| input.pointer.primary_pressed());
+    let primary_released = ui.input(|input| input.pointer.primary_released());
+    let primary_down = ui.input(|input| input.pointer.primary_down());
+    let alt_held = ui.input(|input| input.modifiers.alt);
+
+    // Rulers are not just a scale: dragging out of one drops a guide, exactly
+    // as ImageBear does. Alt-drag an existing guide to move it, and drag it
+    // back into the ruler to remove it.
+    let mut guide_activity = false;
+    if primary_pressed
+        && !space_down
+        && !panning
+        && let Some(pos) = pointer
+    {
+        let doc_value = |axis: GuideAxis, pos: egui::Pos2| match axis {
+            GuideAxis::Horizontal => ((pos.y - image_rect.min.y) / scale)
+                .round()
+                .clamp(0.0, bounds.h as f32),
+            GuideAxis::Vertical => ((pos.x - image_rect.min.x) / scale)
+                .round()
+                .clamp(0.0, bounds.w as f32),
+        };
+        if canvas_view.rulers && pos.y < area.min.y && pos.x >= area.min.x {
+            let id = doc.add_guide(GuideAxis::Horizontal, doc_value(GuideAxis::Horizontal, pos));
+            cache.guide_drag = Some(GuideDrag {
+                id,
+                axis: GuideAxis::Horizontal,
+            });
+            canvas_view.guides = true;
+            guide_activity = true;
+        } else if canvas_view.rulers && pos.x < area.min.x && pos.y >= area.min.y {
+            let id = doc.add_guide(GuideAxis::Vertical, doc_value(GuideAxis::Vertical, pos));
+            cache.guide_drag = Some(GuideDrag {
+                id,
+                axis: GuideAxis::Vertical,
+            });
+            canvas_view.guides = true;
+            guide_activity = true;
+        } else if alt_held
+            && canvas_view.guides
+            && area.contains(pos)
+            && let Some(drag) = guide_near(doc, pos, image_rect, scale)
+        {
+            cache.guide_drag = Some(drag);
+            guide_activity = true;
+        }
+    }
+    if let Some(drag) = cache.guide_drag {
+        guide_activity = true;
+        if primary_down && let Some(pos) = pointer {
+            let value = match drag.axis {
+                GuideAxis::Horizontal => (pos.y - image_rect.min.y) / scale,
+                GuideAxis::Vertical => (pos.x - image_rect.min.x) / scale,
+            };
+            doc.move_guide(drag.id, value);
+        }
+        if primary_released {
+            let removed = pointer.is_some_and(|pos| match drag.axis {
+                GuideAxis::Horizontal => pos.y < area.min.y,
+                GuideAxis::Vertical => pos.x < area.min.x,
+            });
+            if removed {
+                doc.remove_guide(drag.id);
+            }
+            cache.guide_drag = None;
+        }
+    }
+
     let area_painter = ui.painter_at(area);
-    paint_checkerboard(&area_painter, image_rect, area);
+    if canvas_view.white_paper {
+        // A sign sheet is white vinyl, so the artwork sits on paper rather than
+        // on a transparency checkerboard. The shadow lifts the sheet off the
+        // dark workspace the way a real sheet does on the table.
+        area_painter.rect_filled(
+            image_rect.translate(vec2(3.0, 4.0)),
+            CornerRadius::same(2),
+            Color32::from_black_alpha(90),
+        );
+        area_painter.rect_filled(image_rect, CornerRadius::same(1), PAPER_COLOR);
+    } else {
+        paint_checkerboard(&area_painter, image_rect, area);
+    }
 
     // Keep the bytes moving under the cursor, not the blank window around it.
-    if response.hovered() && panning {
+    if let Some(drag) = cache.guide_drag {
+        ui.ctx().set_cursor_icon(match drag.axis {
+            GuideAxis::Horizontal => egui::CursorIcon::ResizeVertical,
+            GuideAxis::Vertical => egui::CursorIcon::ResizeHorizontal,
+        });
+    } else if response.hovered()
+        && canvas_view.rulers
+        && pointer.is_some_and(|pos| top_ruler.contains(pos) && pos.x >= area.min.x)
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    } else if response.hovered()
+        && canvas_view.rulers
+        && pointer.is_some_and(|pos| left_ruler.contains(pos) && pos.y >= area.min.y)
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    } else if response.hovered()
+        && alt_held
+        && canvas_view.guides
+        && pointer.is_some_and(|pos| {
+            area.contains(pos) && guide_near(doc, pos, image_rect, scale).is_some()
+        })
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    } else if response.hovered() && nav == CanvasNav::Hand {
+        ui.ctx().set_cursor_icon(if panning {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        });
+    } else if response.hovered() && panning {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     } else if response.hovered() && space_down {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    } else if response.hovered() && nav == CanvasNav::Zoom {
+        ui.ctx()
+            .set_cursor_icon(if ui.input(|input| input.modifiers.alt) {
+                egui::CursorIcon::ZoomOut
+            } else {
+                egui::CursorIcon::ZoomIn
+            });
     } else if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+
+    // The zoom tool: a click zooms around the pointer, Alt-click zooms out.
+    if nav == CanvasNav::Zoom
+        && !panning
+        && !guide_activity
+        && response.clicked_by(egui::PointerButton::Primary)
+        && let Some(pointer) = ui.input(|input| input.pointer.interact_pos())
+        && area.contains(pointer)
+    {
+        let factor = if ui.input(|input| input.modifiers.alt) {
+            0.8
+        } else {
+            1.25
+        };
+        zoom_image_at_pointer(cache, area, bounds, scale, pointer, factor);
+        cache.marquee = None;
     }
 
     let paint_proxy = cache.stroke.is_some();
@@ -6902,6 +7386,40 @@ fn paint_image_editor(
         Stroke::new(1.0, look::border(ui)),
         egui::StrokeKind::Inside,
     );
+    if scale >= 4.0 {
+        draw_image_pixel_grid(&area_painter, image_rect, bounds, scale);
+    }
+    if canvas_view.grid {
+        draw_image_grid(&area_painter, image_rect, bounds, scale, doc.dpi, units);
+    }
+    if canvas_view.guides && !doc.guides.is_empty() {
+        let guide_stroke = Stroke::new(1.0, IMAGE_GUIDE);
+        // Keep guides inside the sheet: the canvas painter is wider than the
+        // viewport, and a guide must not run across the inspector.
+        let guide_painter = area_painter.with_clip_rect(image_rect);
+        for guide in &doc.guides {
+            match guide.axis {
+                GuideAxis::Horizontal => {
+                    let y = image_rect.min.y + guide.position * scale;
+                    if y >= image_rect.min.y && y <= image_rect.max.y {
+                        guide_painter.line_segment(
+                            [pos2(image_rect.min.x, y), pos2(image_rect.max.x, y)],
+                            guide_stroke,
+                        );
+                    }
+                }
+                GuideAxis::Vertical => {
+                    let x = image_rect.min.x + guide.position * scale;
+                    if x >= image_rect.min.x && x <= image_rect.max.x {
+                        guide_painter.line_segment(
+                            [pos2(x, image_rect.min.y), pos2(x, image_rect.max.y)],
+                            guide_stroke,
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     if !doc.selection.is_empty() {
         // Draw the real contour, not its bounding box: an added or subtracted
@@ -6958,20 +7476,17 @@ fn paint_image_editor(
         );
     }
 
-    let mut outcome = ImageEditOutcome::default();
-    let over_controls = fit_button.union(actual_button).contains(
-        ui.input(|input| input.pointer.interact_pos())
-            .unwrap_or(egui::Pos2::ZERO),
-    );
-    let pointer = ui.input(|input| input.pointer.interact_pos());
-    let primary_pressed = ui.input(|input| input.pointer.primary_pressed());
-    let primary_released = ui.input(|input| input.pointer.primary_released());
-    let primary_down = ui.input(|input| input.pointer.primary_down());
-    let painting_allowed = preview.document.is_none();
+    let mut outcome = ImageEditOutcome {
+        committed: menu_committed,
+        ..Default::default()
+    };
+    let painting_allowed = preview.document.is_none()
+        && nav == CanvasNav::None
+        && !guide_activity
+        && cache.guide_drag.is_none();
     if primary_pressed
         && !space_down
         && painting_allowed
-        && !over_controls
         && pointer.is_some_and(|pointer| area.contains(pointer) && image_rect.contains(pointer))
     {
         let pointer = pointer.expect("the pointer is inside the canvas");
@@ -7045,7 +7560,7 @@ fn paint_image_editor(
         }
     }
 
-    if paint.tool == ImageTool::Select {
+    if paint.tool == ImageTool::Select && painting_allowed {
         if let Some(marquee) = &mut cache.marquee {
             if !space_down
                 && response.dragged_by(egui::PointerButton::Primary)
@@ -7077,7 +7592,6 @@ fn paint_image_editor(
         }
         if response.clicked_by(egui::PointerButton::Primary)
             && !space_down
-            && !over_controls
             && pointer.is_some_and(|pointer| area.contains(pointer))
         {
             cache.marquee = None;
@@ -7087,6 +7601,7 @@ fn paint_image_editor(
 
     if let Some(stroke) = cache.stroke.as_mut()
         && !space_down
+        && painting_allowed
         && response.dragged_by(egui::PointerButton::Primary)
         && let Some(pointer) = pointer
     {
@@ -7099,56 +7614,17 @@ fn paint_image_editor(
         outcome.committed = true;
     }
 
-    for (rect, label) in [(fit_button, "Fit"), (actual_button, "100%")] {
-        let hovered = ui
-            .input(|input| input.pointer.hover_pos())
-            .is_some_and(|pointer| rect.contains(pointer));
-        if hovered {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        painter.rect_filled(
-            rect,
-            CornerRadius::same(3),
-            if hovered {
-                look::well_bg(ui)
-            } else {
-                look::bar_bg(ui)
-            },
-        );
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(3),
-            Stroke::new(1.0, look::border(ui)),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(11.0),
-            look::text(ui),
+    cache.last_scale = Some(scale);
+    if canvas_view.rulers {
+        draw_image_rulers(
+            ui, panel, area, image_rect, bounds, scale, doc.dpi, units, pointer,
         );
     }
-    let zoom_percent = scale * 100.0;
-    let zoom_label = if zoom_percent < 1.0 {
-        format!("{zoom_percent:.1}%")
-    } else {
-        format!("{zoom_percent:.0}%")
-    };
-    let zoom_rect = egui::Rect::from_min_size(area.min + vec2(8.0, 8.0), vec2(52.0, 20.0));
-    painter.rect_filled(zoom_rect, CornerRadius::same(3), look::bar_bg(ui));
-    painter.text(
-        zoom_rect.center(),
-        Align2::CENTER_CENTER,
-        zoom_label,
-        FontId::proportional(11.0),
-        look::muted(ui),
-    );
 
     if paint.tool.paints()
+        && painting_allowed
         && !panning
         && preview.document.is_none()
-        && !over_controls
         && let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
         && area.contains(pointer)
         && image_rect.contains(pointer)
@@ -7163,20 +7639,304 @@ fn paint_image_editor(
         area_painter.circle_filled(pointer, 1.0, Color32::WHITE);
     }
 
+    outcome
+}
+
+/// The guide within five points of the pointer, if any. Used by Alt-drag and
+/// by the cursor so a guide feels like an object, not a painted line.
+fn guide_near(
+    doc: &CanvasDoc,
+    pointer: egui::Pos2,
+    image_rect: egui::Rect,
+    scale: f32,
+) -> Option<GuideDrag> {
+    let mut best: Option<(f32, GuideDrag)> = None;
+    for guide in &doc.guides {
+        let distance = match guide.axis {
+            GuideAxis::Horizontal => (image_rect.min.y + guide.position * scale - pointer.y).abs(),
+            GuideAxis::Vertical => (image_rect.min.x + guide.position * scale - pointer.x).abs(),
+        };
+        if distance <= 5.0 && best.is_none_or(|(nearest, _)| distance < nearest) {
+            best = Some((
+                distance,
+                GuideDrag {
+                    id: guide.id,
+                    axis: guide.axis,
+                },
+            ));
+        }
+    }
+    best.map(|(_, drag)| drag)
+}
+
+/// Zooms around the pointer, so the pixel under it stays under it.
+fn zoom_image_at_pointer(
+    cache: &mut ImagePreview,
+    area: egui::Rect,
+    bounds: PixelRect,
+    base_scale: f32,
+    pointer: egui::Pos2,
+    factor: f32,
+) {
+    let old_scale = cache.zoom.unwrap_or(base_scale);
+    let image_size = vec2(bounds.w as f32, bounds.h as f32) * old_scale;
+    let old_rect = egui::Rect::from_center_size(area.center() + cache.pan, image_size);
+    let source = (pointer - old_rect.min) / old_scale;
+    let new_scale = (old_scale * factor).clamp(MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM);
+    if (new_scale - old_scale).abs() <= f32::EPSILON {
+        return;
+    }
+    let desired_min = pointer - source * new_scale;
+    let desired_center = desired_min + vec2(bounds.w as f32, bounds.h as f32) * new_scale * 0.5;
+    cache.zoom = Some(new_scale);
+    cache.pan = desired_center - area.center();
+}
+
+/// A grid step in display units that is at least `minimum` and reads as a
+/// round number: 1, 2, 5, 10, 20, or 50 in the project's unit.
+fn round_grid_step(minimum: f32) -> f32 {
+    const STEPS: [f32; 10] = [0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0];
+    STEPS
+        .into_iter()
+        .find(|step| *step >= minimum)
+        .unwrap_or(50.0)
+}
+
+/// The single-pixel grid ImageBear shows from 400% up, so a brush dab can be
+/// placed against the pixel it will change.
+fn draw_image_pixel_grid(
+    painter: &egui::Painter,
+    image_rect: egui::Rect,
+    bounds: PixelRect,
+    scale: f32,
+) {
+    let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(128, 128, 128, 55));
+    let painter = painter.with_clip_rect(image_rect.intersect(painter.clip_rect()));
+    let first_x = (((painter.clip_rect().min.x - image_rect.min.x) / scale).floor() as i32)
+        .clamp(0, bounds.w as i32);
+    let last_x = (((painter.clip_rect().max.x - image_rect.min.x) / scale).ceil() as i32)
+        .clamp(0, bounds.w as i32);
+    for x in first_x..=last_x {
+        let screen = image_rect.min.x + x as f32 * scale;
+        painter.line_segment(
+            [
+                pos2(screen, image_rect.min.y),
+                pos2(screen, image_rect.max.y),
+            ],
+            stroke,
+        );
+    }
+    let first_y = (((painter.clip_rect().min.y - image_rect.min.y) / scale).floor() as i32)
+        .clamp(0, bounds.h as i32);
+    let last_y = (((painter.clip_rect().max.y - image_rect.min.y) / scale).ceil() as i32)
+        .clamp(0, bounds.h as i32);
+    for y in first_y..=last_y {
+        let screen = image_rect.min.y + y as f32 * scale;
+        painter.line_segment(
+            [
+                pos2(image_rect.min.x, screen),
+                pos2(image_rect.max.x, screen),
+            ],
+            stroke,
+        );
+    }
+}
+
+/// Paints the optional alignment grid over the sheet. The lines are physical,
+/// not pixel-shaped, so the same grid reads correctly at every zoom.
+fn draw_image_grid(
+    painter: &egui::Painter,
+    image_rect: egui::Rect,
+    bounds: PixelRect,
+    scale: f32,
+    dpi: f32,
+    units: CutUnits,
+) {
+    let mm_per_px = 25.4 / dpi.max(1.0);
+    let units_per_px = units.from_mm(mm_per_px);
+    // A 10 mm (or half-inch) grid is the coarsest useful one; zooming out keeps
+    // at least 18 points between lines.
+    let base = if units == CutUnits::Inches { 0.5 } else { 10.0 };
+    let minimum = ((18.0 / scale) * units_per_px).max(base);
+    let step_px = units.to_mm(round_grid_step(minimum)) / mm_per_px;
+    let step_screen = step_px * scale;
+    if !step_screen.is_finite() || step_screen < 4.0 {
+        return;
+    }
+    let painter = painter.with_clip_rect(image_rect.intersect(painter.clip_rect()));
+    let stroke = Stroke::new(0.6, Color32::from_rgba_unmultiplied(70, 78, 90, 70));
+    let mut x = step_px;
+    while x < bounds.w as f32 {
+        let screen = image_rect.min.x + x * scale;
+        painter.line_segment(
+            [
+                pos2(screen, image_rect.min.y),
+                pos2(screen, image_rect.max.y),
+            ],
+            stroke,
+        );
+        x += step_px;
+    }
+    let mut y = step_px;
+    while y < bounds.h as f32 {
+        let screen = image_rect.min.y + y * scale;
+        painter.line_segment(
+            [
+                pos2(image_rect.min.x, screen),
+                pos2(image_rect.max.x, screen),
+            ],
+            stroke,
+        );
+        y += step_px;
+    }
+}
+
+/// Draws measured rulers along the top and left of the artwork canvas. Ticks
+/// read in the project's unit and follow the sheet as it pans and zooms.
+#[allow(clippy::too_many_arguments)]
+fn draw_image_rulers(
+    ui: &egui::Ui,
+    panel: egui::Rect,
+    area: egui::Rect,
+    image_rect: egui::Rect,
+    bounds: PixelRect,
+    scale: f32,
+    dpi: f32,
+    units: CutUnits,
+    pointer: Option<egui::Pos2>,
+) {
+    let top = egui::Rect::from_min_max(panel.min, pos2(panel.max.x, area.min.y));
+    let left = egui::Rect::from_min_max(panel.min, pos2(area.min.x, panel.max.y));
+    let ruler_bg = look::bar_bg(ui).gamma_multiply(0.94);
+    let painter = ui.painter_at(panel);
+    painter.rect_filled(top, 0.0, ruler_bg);
+    painter.rect_filled(left, 0.0, ruler_bg);
+    let border = Stroke::new(1.0, look::border(ui));
+    painter.line_segment([top.left_bottom(), top.right_bottom()], border);
+    painter.line_segment([left.right_top(), left.right_bottom()], border);
+    let corner = egui::Rect::from_min_max(panel.min, area.min);
+    painter.rect_filled(corner, 0.0, look::bar_bg(ui));
+    painter.rect_stroke(corner, 0.0, border, egui::StrokeKind::Inside);
     painter.text(
-        pos2(outer.min.x + 18.0, outer.max.y - 24.0),
-        Align2::LEFT_TOP,
-        format!(
-            "{} × {} px · {:.0} dpi · {} · finish in Cut when the pixels are final",
-            bounds.w,
-            bounds.h,
-            doc.dpi,
-            paint.tool.label()
-        ),
-        FontId::proportional(12.0),
+        corner.center(),
+        Align2::CENTER_CENTER,
+        units.label(),
+        FontId::proportional(9.0),
         look::muted(ui),
     );
-    outcome
+
+    let mm_per_px = 25.4 / dpi.max(1.0);
+    let units_per_px = units.from_mm(mm_per_px);
+    // ImageBear's continuous 1/2/5 picker, not a short fixed list: at a fit
+    // zoom this lands on 20 mm where the old list jumped to 50 mm and left the
+    // ruler almost empty.
+    let step_units = ruler_step_units(scale / units_per_px.max(1.0e-4));
+    let step_px = units.to_mm(step_units) / mm_per_px;
+    if !step_px.is_finite() || step_px <= 0.0 {
+        return;
+    }
+    let tick = Stroke::new(1.0, look::muted(ui).gamma_multiply(0.75));
+    let label_color = look::muted(ui);
+    let font = FontId::proportional(9.5);
+
+    let first_x = (((area.min.x - image_rect.min.x) / scale) / step_px).floor() * step_px;
+    let mut x = first_x.max(0.0);
+    while x <= bounds.w as f32 {
+        let screen = image_rect.min.x + x * scale;
+        if screen >= area.min.x - 0.5 && screen <= area.max.x + 0.5 {
+            painter.line_segment(
+                [pos2(screen, top.max.y - 6.0), pos2(screen, top.max.y)],
+                tick,
+            );
+            painter.text(
+                pos2(screen + 2.0, top.min.y + 1.0),
+                Align2::LEFT_TOP,
+                units.format_length_value(x * mm_per_px),
+                font.clone(),
+                label_color,
+            );
+        }
+        let mid = x + step_px * 0.5;
+        let mid_screen = image_rect.min.x + mid * scale;
+        if mid <= bounds.w as f32
+            && mid_screen >= area.min.x - 0.5
+            && mid_screen <= area.max.x + 0.5
+        {
+            painter.line_segment(
+                [
+                    pos2(mid_screen, top.max.y - 3.5),
+                    pos2(mid_screen, top.max.y),
+                ],
+                tick,
+            );
+        }
+        x += step_px;
+    }
+
+    let first_y = (((area.min.y - image_rect.min.y) / scale) / step_px).floor() * step_px;
+    let mut y = first_y.max(0.0);
+    while y <= bounds.h as f32 {
+        let screen = image_rect.min.y + y * scale;
+        if screen >= area.min.y - 0.5 && screen <= area.max.y + 0.5 {
+            painter.line_segment(
+                [pos2(left.max.x - 6.0, screen), pos2(left.max.x, screen)],
+                tick,
+            );
+            painter.text(
+                pos2(left.min.x + 2.0, screen + 1.0),
+                Align2::LEFT_TOP,
+                units.format_length_value(y * mm_per_px),
+                font.clone(),
+                label_color,
+            );
+        }
+        let mid = y + step_px * 0.5;
+        let mid_screen = image_rect.min.y + mid * scale;
+        if mid <= bounds.h as f32
+            && mid_screen >= area.min.y - 0.5
+            && mid_screen <= area.max.y + 0.5
+        {
+            painter.line_segment(
+                [
+                    pos2(left.max.x - 3.5, mid_screen),
+                    pos2(left.max.x, mid_screen),
+                ],
+                tick,
+            );
+        }
+        y += step_px;
+    }
+
+    // The cursor marks in both rulers make the scale usable while painting.
+    if let Some(pointer) = pointer.filter(|pointer| area.contains(*pointer)) {
+        let marker = Stroke::new(1.0, IMAGE_GUIDE);
+        painter.line_segment(
+            [pos2(pointer.x, top.min.y), pos2(pointer.x, top.max.y)],
+            marker,
+        );
+        painter.line_segment(
+            [pos2(left.min.x, pointer.y), pos2(left.max.x, pointer.y)],
+            marker,
+        );
+    }
+}
+
+/// ImageBear's 1/2/5 ruler step: a round unit value that keeps major labels
+/// about 70 points apart at the current zoom.
+fn ruler_step_units(point_per_unit: f32) -> f32 {
+    let raw = 70.0 / point_per_unit.max(1.0e-4);
+    let pow10 = 10_f32.powf(raw.log10().floor());
+    let norm = raw / pow10;
+    let nice = if norm < 1.5 {
+        1.0
+    } else if norm < 3.5 {
+        2.0
+    } else if norm < 7.5 {
+        5.0
+    } else {
+        10.0
+    };
+    (nice * pow10).max(0.1)
 }
 
 fn paint_image_message(ui: &mut egui::Ui, message: &str) {
@@ -7461,6 +8221,7 @@ fn pick_object(doc: &CanvasDoc, point: [f32; 2], placement: Placement) -> Option
 
 /// Vertices to draw for the full path, with the closing edge included for a
 /// closed loop. The encoder adds that edge itself, so the preview must too.
+#[cfg(test)]
 fn display_points(polyline: &Polyline) -> Vec<Point> {
     let mut points = polyline.points.clone();
     if polyline.closed && points.len() > 1 && points.first() != points.last() {
@@ -7471,6 +8232,7 @@ fn display_points(polyline: &Polyline) -> Vec<Point> {
 
 /// The part of `polyline` reached by `distance_mm` of cutting, plus the cutter
 /// head when it stops inside the path. Closed loops include their closing edge.
+#[cfg(test)]
 fn polyline_prefix(polyline: &Polyline, distance_mm: f32) -> (Vec<Point>, Option<Point>) {
     let points = &polyline.points;
     if distance_mm <= 0.0 || points.len() < 2 {
@@ -7556,6 +8318,7 @@ fn content_view(art: Option<[f32; 4]>, sheet_width: f32, sheet_height: f32) -> [
 }
 
 /// One layer's outlines in millimetres, ready to fill in its paint colour.
+#[cfg(test)]
 struct ArtworkFill {
     color: ColorRgba8,
     polygons: Vec<Vec<[f32; 2]>>,
@@ -7564,6 +8327,7 @@ struct ArtworkFill {
 /// Flattens the visible cut layers into preview polygons with their paint
 /// colours, so the canvas can show the artwork as drawn instead of only the
 /// lines the blade follows.
+#[cfg(test)]
 fn artwork_fills(doc: &CanvasDoc, layout: CutLayout, art_bounds: [f32; 4]) -> Vec<ArtworkFill> {
     // `art_bounds` is the cut geometry in document pixels before the job is
     // flipped onto the media, which is what `CutPlan::preview_polylines`
@@ -7671,6 +8435,7 @@ fn artwork_fills(doc: &CanvasDoc, layout: CutLayout, art_bounds: [f32; 4]) -> Ve
 }
 
 /// Whether `point` is inside the closed polygon, by the even-odd rule.
+#[cfg(test)]
 fn contains_point(polygon: &[[f32; 2]], point: [f32; 2]) -> bool {
     let mut inside = false;
     for index in 0..polygon.len() {
@@ -7689,6 +8454,7 @@ fn contains_point(polygon: &[[f32; 2]], point: [f32; 2]) -> bool {
 /// Splices a counter into its outline through a zero-width bridge. One ring is
 /// easier to fill than a ring with a hole, and walking the counter the other
 /// way keeps its inside out of the fill.
+#[cfg(test)]
 fn punch_hole(ring: Vec<[f32; 2]>, hole: &[[f32; 2]]) -> Vec<[f32; 2]> {
     if hole.len() < 3 || ring.len() < 3 {
         return ring;
@@ -7731,6 +8497,7 @@ fn punch_hole(ring: Vec<[f32; 2]>, hole: &[[f32; 2]]) -> Vec<[f32; 2]> {
 }
 
 /// The signed area of a closed polygon, whose sign gives its winding.
+#[cfg(test)]
 fn polygon_area(points: &[[f32; 2]]) -> f32 {
     let mut area = 0.0;
     for pair in points.windows(2) {
@@ -7746,6 +8513,7 @@ fn polygon_area(points: &[[f32; 2]]) -> f32 {
 /// only covers a convex outline; a concave glyph would overlap itself and show
 /// darker wedges where the triangles double up, so the fill is triangulated
 /// here instead.
+#[cfg(test)]
 fn fill_mesh(points: &[[f32; 2]], color: Color32) -> Option<egui::Mesh> {
     let ring = simple_ring(points);
     if ring.len() < 3 || polygon_area(&ring).abs() <= 1.0e-6 {
@@ -7767,6 +8535,7 @@ fn fill_mesh(points: &[[f32; 2]], color: Color32) -> Option<egui::Mesh> {
 
 /// A closed polygon without repeated points, wound counter-clockwise so the
 /// corners can be tested with one sign.
+#[cfg(test)]
 fn simple_ring(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
     let mut ring: Vec<[f32; 2]> = Vec::with_capacity(points.len());
     for point in points {
@@ -7785,6 +8554,7 @@ fn simple_ring(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
 
 /// Splits a simple polygon into triangles by clipping ears. The triangles never
 /// overlap, so a translucent fill has the same density everywhere.
+#[cfg(test)]
 fn ear_clip(ring: &[[f32; 2]]) -> Vec<[u32; 3]> {
     if ring.len() < 3 {
         return Vec::new();
@@ -7834,44 +8604,21 @@ fn ear_clip(ring: &[[f32; 2]]) -> Vec<[u32; 3]> {
 
 /// Twice the signed area of the triangle `a`, `b`, `c`; positive for a
 /// left turn on a counter-clockwise ring.
+#[cfg(test)]
 fn corner_cross(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
 /// Whether `point` is strictly inside the counter-clockwise triangle.
+#[cfg(test)]
 fn inside_triangle(point: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
     corner_cross(a, b, point) > 0.0
         && corner_cross(b, c, point) > 0.0
         && corner_cross(c, a, point) > 0.0
 }
 
-/// The artwork fills for the canvas, or nothing when the job is placed per
-/// sheet or copy and one placement would put them somewhere else.
-fn preview_fills(doc: &CanvasDoc, cut: &CutBearState) -> Vec<ArtworkFill> {
-    // The fills are built from unrotated document geometry, so a rotated job
-    // shows its blade lines only rather than a fill that would not line up.
-    if cut.tiling.is_some()
-        || cut.layout.nest_copies
-        || cut.print_cut_enabled
-        || (cut.layout.rotation_degrees.is_finite()
-            && cut.layout.rotation_degrees.rem_euclid(360.0) > 1.0e-3)
-    {
-        return Vec::new();
-    }
-    let Some(plan) = cut.preview.as_ref() else {
-        return Vec::new();
-    };
-    let Some(bounds) = cut_bounds(&plan.preview_polylines) else {
-        return Vec::new();
-    };
-    let mut fills = artwork_fills(doc, cut.layout, bounds);
-    if let Some(Some(rgb)) = cut.color_preview {
-        fills.retain(|fill| (fill.color.r, fill.color.g, fill.color.b) == rgb);
-    }
-    fills
-}
-
 /// Samples one path's cubic segments into one preview polygon.
+#[cfg(test)]
 fn flatten_subpath(
     points: &[AnchorPoint],
     closed: bool,
@@ -8006,6 +8753,7 @@ fn draw_rulers(
 }
 
 /// The point at `t` along one cubic Bezier segment.
+#[cfg(test)]
 fn cubic_at(
     start: [f32; 2],
     control_out: [f32; 2],
@@ -8070,10 +8818,7 @@ mod tests {
         let mut doc = CanvasDoc::new_blank("Line art", 60, 60, None);
         doc.dpi = 25.4;
         let lines = doc.add_raster_layer("Lines");
-        if let Some(raster) = doc
-            .layer_mut(lines)
-            .and_then(|layer| layer.as_raster_mut())
-        {
+        if let Some(raster) = doc.layer_mut(lines).and_then(|layer| layer.as_raster_mut()) {
             for step in 10..50 {
                 let broken = gap && (27..30).contains(&step);
                 for width in 0..3 {
@@ -8194,6 +8939,7 @@ mod tests {
             view: AppView::Image,
             artwork_family: ArtworkFamily::default(),
             image_preview: ImagePreview::default(),
+            canvas_view: CanvasViewOptions::default(),
         }
     }
 
@@ -8569,12 +9315,7 @@ mod tests {
         );
         let colour = ColorRgba8::from_rgba(230, 40, 60, 255);
         app.design.set_paint_color(colour);
-        let before_revision = app
-            .doc
-            .as_ref()
-            .expect("a canvas")
-            .history
-            .revision();
+        let before_revision = app.doc.as_ref().expect("a canvas").history.revision();
 
         let ctx = egui::Context::default();
         ctx.all_styles_mut(apply_text_styles);
@@ -8607,7 +9348,10 @@ mod tests {
         let release = press + image_rect.size() * 0.2;
         frame(
             &mut app,
-            vec![egui::Event::PointerMoved(press), pointer_button(press, true)],
+            vec![
+                egui::Event::PointerMoved(press),
+                pointer_button(press, true),
+            ],
             2.0,
         );
         frame(&mut app, vec![egui::Event::PointerMoved(release)], 3.0);
@@ -8933,7 +9677,7 @@ mod tests {
             for expected in [
                 "Artwork",
                 "Brush",
-                "Preset",
+                "Hard Round",
                 "Hardness",
                 "Opacity",
                 "Send to cut →",
@@ -9138,6 +9882,57 @@ mod tests {
             preview_step_for(20_000, 10_000, IMAGE_PREVIEW_MAX_PIXELS),
             3
         );
+    }
+
+    #[test]
+    fn ruler_steps_are_readable_at_fit_and_native_zoom() {
+        // 4 px/mm at 102 dpi, fitted at 0.63 and at 100%.
+        assert_eq!(
+            ruler_step_units(2.53),
+            20.0,
+            "a fitted mm ruler labels 20 mm"
+        );
+        assert_eq!(ruler_step_units(4.02), 20.0, "100% still reads 20 mm");
+        // 102 px/in, fitted and native. The old fixed list jumped to 2 in and
+        // left the ruler with almost no labels.
+        assert_eq!(
+            ruler_step_units(64.3),
+            1.0,
+            "a fitted inch ruler labels 1 in"
+        );
+        assert!(
+            (ruler_step_units(102.0) - 0.5).abs() < 1.0e-4,
+            "100% labels every half inch"
+        );
+
+        for points_per_unit in [2.53, 4.02, 64.3, 102.0, 12.0, 250.0] {
+            let spacing = ruler_step_units(points_per_unit) * points_per_unit;
+            assert!(
+                (35.0..=105.0).contains(&spacing),
+                "labels stay between 35 and 105 points apart, got {spacing} for {points_per_unit}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_guide_is_found_only_near_its_line() {
+        let mut doc = CanvasDoc::new_blank("Guides", 100, 80, None);
+        let horizontal = doc.add_guide(GuideAxis::Horizontal, 30.0);
+        let vertical = doc.add_guide(GuideAxis::Vertical, 50.0);
+        let image_rect = egui::Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 160.0));
+        let scale = 2.0;
+
+        let near = guide_near(&doc, pos2(120.0, 20.0 + 60.0 + 3.0), image_rect, scale)
+            .expect("three points below the horizontal guide");
+        assert_eq!(near.id, horizontal);
+        let near = guide_near(&doc, pos2(10.0 + 100.0 - 4.0, 100.0), image_rect, scale)
+            .expect("four points left of the vertical guide");
+        assert_eq!(near.id, vertical);
+        assert!(
+            guide_near(&doc, pos2(120.0, 100.0), image_rect, scale).is_none(),
+            "a point away from both guides must not grab one"
+        );
+        assert!(CanvasViewOptions::default().guides);
     }
 
     #[test]
@@ -9374,9 +10169,13 @@ mod tests {
         paint_image_editor(
             &mut root,
             &mut doc,
-            1,
-            bounds,
-            LiveImagePreview::default(),
+            ImageCanvasFrame {
+                document_epoch: 1,
+                content_bounds: bounds,
+                preview: LiveImagePreview::default(),
+                units: CutUnits::Millimeters,
+                view: &mut CanvasViewOptions::default(),
+            },
             ImagePaintContext::default(),
             &mut preview,
         );
@@ -9575,9 +10374,13 @@ mod tests {
         paint_image_editor(
             &mut root,
             &mut doc,
-            1,
-            None,
-            LiveImagePreview::default(),
+            ImageCanvasFrame {
+                document_epoch: 1,
+                content_bounds: None,
+                preview: LiveImagePreview::default(),
+                units: CutUnits::Millimeters,
+                view: &mut CanvasViewOptions::default(),
+            },
             ImagePaintContext {
                 tool: ImageTool::Brush,
                 ..ImagePaintContext::default()
@@ -9615,9 +10418,13 @@ mod tests {
         paint_image_editor(
             &mut root,
             &mut doc,
-            1,
-            content,
-            LiveImagePreview::default(),
+            ImageCanvasFrame {
+                document_epoch: 1,
+                content_bounds: content,
+                preview: LiveImagePreview::default(),
+                units: CutUnits::Millimeters,
+                view: &mut CanvasViewOptions::default(),
+            },
             paint,
             &mut cache,
         );
@@ -9680,9 +10487,13 @@ mod tests {
         paint_image_editor(
             &mut root,
             &mut doc,
-            1,
-            bounds,
-            LiveImagePreview::default(),
+            ImageCanvasFrame {
+                document_epoch: 1,
+                content_bounds: bounds,
+                preview: LiveImagePreview::default(),
+                units: CutUnits::Millimeters,
+                view: &mut CanvasViewOptions::default(),
+            },
             ImagePaintContext::default(),
             &mut cache,
         );
@@ -9706,12 +10517,16 @@ mod tests {
         paint_image_editor(
             &mut root,
             &mut doc,
-            1,
-            bounds,
-            LiveImagePreview {
-                document: Some(&preview_doc),
-                bounds: Some(PixelRect::new(0, 0, 15, 15)),
-                revision: 1,
+            ImageCanvasFrame {
+                document_epoch: 1,
+                content_bounds: bounds,
+                preview: LiveImagePreview {
+                    document: Some(&preview_doc),
+                    bounds: Some(PixelRect::new(0, 0, 15, 15)),
+                    revision: 1,
+                },
+                units: CutUnits::Millimeters,
+                view: &mut CanvasViewOptions::default(),
             },
             ImagePaintContext::default(),
             &mut cache,
@@ -9799,9 +10614,13 @@ mod tests {
             paint_image_editor(
                 &mut root,
                 &mut doc,
-                epoch,
-                bounds,
-                LiveImagePreview::default(),
+                ImageCanvasFrame {
+                    document_epoch: epoch,
+                    content_bounds: bounds,
+                    preview: LiveImagePreview::default(),
+                    units: CutUnits::Millimeters,
+                    view: &mut CanvasViewOptions::default(),
+                },
                 ImagePaintContext::default(),
                 &mut preview,
             );

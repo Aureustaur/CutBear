@@ -4158,8 +4158,8 @@ pub fn show_about_facts(ui: &mut egui::Ui, host_is_imagebear: bool) {
             });
     });
     ui.hyperlink_to(
-        RichText::new("github.com/morganlowe/CutBear"),
-        "https://github.com/morganlowe/CutBear",
+        RichText::new("github.com/Aureustaur/CutBear"),
+        "https://github.com/Aureustaur/CutBear",
     );
 }
 

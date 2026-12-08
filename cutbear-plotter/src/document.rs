@@ -789,17 +789,22 @@ fn styled_text_polylines(
     // to be cut on all four edges: a glyph with a negative bearing, an italic
     // overhang, or a word too wide for the box spills past the left, top, and
     // right edges as well as the bottom one.
+    // The canvas starts its clip rectangle at the text origin as soon as either
+    // dimension is set, so the left and top edges always apply; the right and
+    // bottom edges only close the box in the dimension that was dragged.
     let mut base = base;
-    if let Some(height) = text.box_height {
+    if text.box_width.is_some() || text.box_height.is_some() {
+        let left = transform.transform_point([text.pos[0], 0.0])[0];
         let top = transform.transform_point([0.0, text.pos[1]])[1];
-        let bottom = transform.transform_point([0.0, text.pos[1] + height.max(0.0)])[1];
+        base = clip_to(base, ClipEdge::Left(left));
         base = clip_to(base, ClipEdge::Top(top));
+    }
+    if let Some(height) = text.box_height {
+        let bottom = transform.transform_point([0.0, text.pos[1] + height.max(0.0)])[1];
         base = clip_to(base, ClipEdge::Bottom(bottom));
     }
     if let Some(width) = text.box_width {
-        let left = transform.transform_point([text.pos[0], 0.0])[0];
         let right = transform.transform_point([text.pos[0] + width.max(0.0), 0.0])[0];
-        base = clip_to(base, ClipEdge::Left(left));
         base = clip_to(base, ClipEdge::Right(right));
     }
     if base.is_empty() {
@@ -847,13 +852,15 @@ fn styled_text_polylines(
         let distance = shadow.distance * style_to_unit;
         let angle = shadow.angle_deg.to_radians();
         let (dx, dy) = (distance * angle.cos(), distance * angle.sin());
-        polylines.extend(silhouette.into_iter().map(|polyline| Polyline {
-            points: polyline
-                .points
-                .iter()
-                .map(|point| Point::new(point.x + dx, point.y + dy))
-                .collect(),
-            closed: polyline.closed,
+        polylines.extend(silhouette.into_iter().map(|polyline| {
+            Polyline {
+                points: polyline
+                    .points
+                    .iter()
+                    .map(|point| Point::new(point.x + dx, point.y + dy))
+                    .collect(),
+                closed: polyline.closed,
+            }
         }));
     }
 
@@ -1745,15 +1752,29 @@ mod tests {
 
         let bottom = clipped(ClipEdge::Bottom(20.0));
         assert!(bottom.points.iter().all(|point| point.y <= 20.0 + 0.01));
-        assert!(bottom.points.iter().any(|point| (point.y - 20.0).abs() < 0.01));
+        assert!(
+            bottom
+                .points
+                .iter()
+                .any(|point| (point.y - 20.0).abs() < 0.01)
+        );
 
         let right = clipped(ClipEdge::Right(20.0));
         assert!(right.points.iter().all(|point| point.x <= 20.0 + 0.01));
-        assert!(right.points.iter().any(|point| (point.x - 20.0).abs() < 0.01));
+        assert!(
+            right
+                .points
+                .iter()
+                .any(|point| (point.x - 20.0).abs() < 0.01)
+        );
 
         let left = clipped(ClipEdge::Left(15.0));
         assert!(left.points.iter().all(|point| point.x >= 15.0 - 0.01));
-        assert!(left.points.iter().any(|point| (point.x - 15.0).abs() < 0.01));
+        assert!(
+            left.points
+                .iter()
+                .any(|point| (point.x - 15.0).abs() < 0.01)
+        );
 
         let top = clipped(ClipEdge::Top(15.0));
         assert!(top.points.iter().all(|point| point.y >= 15.0 - 0.01));
@@ -1801,12 +1822,10 @@ mod tests {
             }
         }
         assert!(
-            polylines
+            polylines.iter().any(|polyline| polyline
+                .points
                 .iter()
-                .any(|polyline| polyline
-                    .points
-                    .iter()
-                    .any(|point| (point.y - bottom).abs() < 0.01)),
+                .any(|point| (point.y - bottom).abs() < 0.01)),
             "no contour follows the box's bottom edge"
         );
         // The other two edges hold too: nothing spills left of the box or
@@ -1868,12 +1887,10 @@ mod tests {
             }
         }
         assert!(
-            clipped
+            clipped.iter().any(|polyline| polyline
+                .points
                 .iter()
-                .any(|polyline| polyline
-                    .points
-                    .iter()
-                    .any(|point| (point.x - right).abs() < 0.01)),
+                .any(|point| (point.x - right).abs() < 0.01)),
             "no contour follows the box's right edge"
         );
     }

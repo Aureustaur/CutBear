@@ -22,16 +22,16 @@ use cutbear_plotter::text_outline::outline_paths;
 use cutbear_plotter::{build_cut_plan, cut_layers};
 use cutbear_ui::CutBearState;
 use editor_core::{
-    AdjustmentOp, Affine2D, AnchorPoint, BUILTIN_BRUSH_PRESETS, BlendMode, BrushSettings,
-    BrushTipShape, CanvasDoc, ColorRgba8, EyedropperSampleSize, FilterOp, FreeTransformQuad,
-    HistoryAction, HistoryEntry, HistoryStack, Layer, LayerId, LayerKind, LayerStyles, MarqueeMode,
-    PixelRect, ResampleFilter, SelectionMask, SelectionOp, StrokeCap, StrokeJoin, StrokePosition,
-    TextAlign, TextLayer,
-    TextWarp, TileGrid, VectorContent, VectorFill, VectorPath, VectorStroke, VectorSubpath,
-    apply_adjustment_commit, apply_adjustment_preview, apply_filter_commit, apply_filter_preview,
-    list_system_font_families, raster_non_empty_bounds, resize_rgba8,
+    AdjustmentOp, Affine2D, AnchorPoint, BUILTIN_BRUSH_PRESETS, BlendMode, BrushPreset,
+    BrushSettings, BrushTipShape, CanvasDoc, ColorRgba8, EyedropperSampleSize, FilterOp,
+    FreeTransformQuad, HistoryAction, HistoryEntry, HistoryStack, Layer, LayerId, LayerKind,
+    LayerStyles, MarqueeMode, PixelRect, ResampleFilter, SelectionMask, SelectionOp, StrokeCap,
+    StrokeJoin, StrokePosition, TextAlign, TextLayer, TextWarp, TileGrid, VectorContent,
+    VectorFill, VectorPath, VectorStroke, VectorSubpath, apply_adjustment_commit,
+    apply_adjustment_preview, apply_filter_commit, apply_filter_preview, list_system_font_families,
+    raster_non_empty_bounds, resize_rgba8,
 };
-use egui::{Color32, RichText};
+use egui::{Color32, Pos2, RichText, Shape, Stroke, pos2, vec2};
 
 use crate::app::{ERROR, compose_affine, polylines_to_vector_path};
 use cutbear_ui::theme as look;
@@ -42,9 +42,6 @@ const DEFAULT_TEXT_MM: f32 = 12.0;
 const TEXT_MARGIN_MM: f32 = 20.0;
 /// Longest type layer name built from the words themselves.
 const MAX_NAME_CHARS: usize = 24;
-/// The Layers header note that opacity and blend do not drive raster cuts.
-const LAYER_COMPOSITE_ONLY: &str =
-    "Canvas composite only for cutting — opacity and blend do not change the cut outline.";
 const LAYER_COMPOSITE_ONLY_DETAIL: &str = "Opacity and blend affect the canvas composite only. Raster tracing uses the active layer's raw pixels, so the cut outline does not change.";
 /// Fonts listed by the picker before the font search narrows them.
 const MAX_FONT_OPTIONS: usize = 160;
@@ -788,6 +785,16 @@ struct ImageBoundsKey {
     revision: u64,
 }
 
+/// One cached layer thumbnail. History revisions move when pixels do, so the
+/// strip is redrawn only after an edit instead of once per frame.
+struct LayerThumb {
+    document: u64,
+    layer: LayerId,
+    revision: u64,
+    size: egui::Vec2,
+    texture: egui::TextureHandle,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ImagePreviewKind {
     Adjustment,
@@ -977,6 +984,8 @@ pub(crate) struct DesignTools {
     /// Layer and opacity at the start of a drag, so the whole drag is one
     /// undo step and the canvas can follow every intermediate value.
     layer_opacity_drag: Option<(LayerId, f32)>,
+    /// Thumbnails for the layer rows, with the revision they were drawn at.
+    layer_thumbs: Vec<LayerThumb>,
 }
 
 impl Default for DesignTools {
@@ -1052,6 +1061,7 @@ impl Default for DesignTools {
             image_preview_last_at: 0.0,
             image_preview_dragging: false,
             layer_opacity_drag: None,
+            layer_thumbs: Vec::new(),
         }
     }
 }
@@ -1129,6 +1139,16 @@ impl DesignTools {
         size: [f32; 2],
     ) -> Result<LayerId, String> {
         let mm = mm_per_px(doc).max(f32::MIN_POSITIVE);
+        let font_px = mm_to_px(self.size_mm, mm).max(1.0);
+        let line_px = font_px * self.line_height.max(0.5);
+        // A box shorter than one line, or narrower than a couple of glyphs,
+        // clips the text into unreadable fragments. Treat that small drag as a
+        // point-text placement instead, the way a click already does.
+        if size[0] < font_px * 1.5 || size[1] < line_px * 1.05 {
+            self.type_wrap_mm = None;
+            self.type_box_mm = None;
+            return self.place_text_at(doc, origin);
+        }
         self.type_wrap_mm = Some(px_to_mm(size[0].max(8.0), mm).max(5.0));
         self.type_box_mm = Some(px_to_mm(size[1].max(8.0), mm).max(5.0));
         self.place_text_at(doc, origin)
@@ -1185,6 +1205,8 @@ impl DesignTools {
     /// or tolerance, contiguity, opacity, and colour for the fill. Escape or
     /// the window's close button puts it away.
     fn show_tool_settings(&mut self, ctx: &egui::Context) {
+        let brush_before = self.brush;
+        let preset_before = self.brush_preset;
         let Some(at) = self.tool_settings_at else {
             return;
         };
@@ -1272,12 +1294,24 @@ impl DesignTools {
         if !open || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.tool_settings_at = None;
         }
+        self.mark_custom_brush_if_changed(brush_before, preset_before);
+    }
+
+    /// Editing any brush value by hand means the selected preset no longer
+    /// describes the brush. ImageBear labels that state Custom instead of
+    /// leaving a preset name over different settings.
+    fn mark_custom_brush_if_changed(&mut self, before: BrushSettings, preset_before: usize) {
+        if self.brush != before && self.brush_preset == preset_before {
+            self.brush_preset = BUILTIN_BRUSH_PRESETS.len();
+        }
     }
 
     /// The compact tool controls that sit in the options bar while the Image
     /// page is open. It mirrors ImageBear's preset / size / hardness / opacity /
     /// flow / spacing strip without taking space from the canvas.
     pub(crate) fn show_paint_options(&mut self, ui: &mut egui::Ui) {
+        let brush_before = self.brush;
+        let preset_before = self.brush_preset;
         ui.label(
             RichText::new(self.image_tool.label())
                 .size(15.0)
@@ -1293,7 +1327,7 @@ impl DesignTools {
                 );
             }
             ImageTool::Brush | ImageTool::Eraser => {
-                brush_preset_combo(ui, &mut self.brush_preset, &mut self.brush, true);
+                brush_preset_combo(ui, &mut self.brush_preset, &mut self.brush);
                 if self.image_tool == ImageTool::Brush {
                     ui.label("Mode");
                     blend_mode_combo(ui, &mut self.brush.blend_mode, "cutbear_top_brush_mode");
@@ -1357,12 +1391,15 @@ impl DesignTools {
                     .on_hover_text("Fill colour; click to open the colour picker");
             }
         }
+        self.mark_custom_brush_if_changed(brush_before, preset_before);
     }
 
     /// The full Draw section on the Image page: the same tools as the rail,
     /// the colour picker and swatches, and every brush parameter the engine
     /// exposes for the selected tool.
     fn show_draw_controls(&mut self, ui: &mut egui::Ui) {
+        let brush_before = self.brush;
+        let preset_before = self.brush_preset;
         section(ui, "Draw");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -1412,7 +1449,6 @@ impl DesignTools {
             }
         });
         if self.image_tool.paints() {
-            brush_preset_combo(ui, &mut self.brush_preset, &mut self.brush, false);
             if self.image_tool == ImageTool::Brush {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Mode");
@@ -1489,14 +1525,6 @@ impl DesignTools {
                 "Close breaks up to this wide in the visible outlines before the fill spreads",
             );
             percent_slider(ui, "Fill opacity", &mut self.fill_opacity, 0.0, 100.0);
-        } else {
-            ui.label(
-                RichText::new(
-                    "Drag on the canvas to select. Shift adds, Alt subtracts, and a click without a drag clears the selection. Brush and fill respect the selection.",
-                )
-                .small()
-                .color(look::muted(ui)),
-            );
         }
         if self.image_live_preview.is_some() {
             ui.label(
@@ -1507,6 +1535,7 @@ impl DesignTools {
                 .color(look::accent(ui)),
             );
         }
+        self.mark_custom_brush_if_changed(brush_before, preset_before);
     }
 
     /// Opens the type page and puts the caret in the words field, so the Type
@@ -1961,11 +1990,6 @@ impl DesignTools {
             InspectorTab::Layers => {
                 ui.add_space(6.0);
                 self.show_layer_list(ui, doc, cut);
-                ui.label(
-                    RichText::new("Click a layer to select it, then open Object to move, scale, or rotate it. The eye hides a layer from the cut.")
-                        .small()
-                        .color(look::muted(ui)),
-                );
             }
             InspectorTab::Object => {
                 ui.add_space(6.0);
@@ -2249,25 +2273,38 @@ impl DesignTools {
     /// of living only in the options strip.
     fn show_color_dock(&mut self, ui: &mut egui::Ui) {
         section(ui, "Color");
-        let color = self.paint_color;
+        let mut color = self.paint_color;
         ui.horizontal(|ui| {
-            paint_color_button(ui, &mut self.paint_color)
-                .on_hover_text("Choose the colour for brushes, fills, and new vector shapes");
+            // A full-size well, not a 16 px chip: it is the colour the brush,
+            // fill, and new shapes use, so it has to be findable.
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = 26.0;
+                paint_color_button(ui, &mut color)
+                    .on_hover_text("Choose the colour for brushes, fills, and new vector shapes");
+            });
             ui.label(
                 RichText::new(format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b))
                     .size(13.0)
                     .color(look::text(ui)),
             );
-            if ui
-                .small_button("Black")
-                .on_hover_text("Return to black")
-                .clicked()
-            {
-                self.paint_color = ColorRgba8::BLACK;
-            }
+            ui.menu_button("Picker…", |ui| {
+                ui.set_min_width(250.0);
+                let mut rgba = color.to_array();
+                let mut pick = Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
+                if egui::color_picker::color_picker_color32(
+                    ui,
+                    &mut pick,
+                    egui::color_picker::Alpha::OnlyBlend,
+                ) {
+                    rgba = pick.to_srgba_unmultiplied();
+                    color = ColorRgba8::from_rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
+                }
+            })
+            .response
+            .on_hover_text("Open the full colour picker: hue, saturation, value, and alpha");
         });
-        ui.label(RichText::new("Swatches").small().color(look::muted(ui)));
         ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Swatches").small().color(look::muted(ui)));
             ui.spacing_mut().item_spacing.x = 3.0;
             for swatch in PAINT_SWATCHES {
                 let response = ui
@@ -2279,10 +2316,11 @@ impl DesignTools {
                     )
                     .on_hover_text(format!("#{:02X}{:02X}{:02X}", swatch.r, swatch.g, swatch.b));
                 if response.clicked() {
-                    self.paint_color = swatch;
+                    color = swatch;
                 }
             }
         });
+        self.paint_color = color;
     }
 
     fn show_layer_list(&mut self, ui: &mut egui::Ui, doc: &mut CanvasDoc, cut: &mut CutBearState) {
@@ -2307,15 +2345,19 @@ impl DesignTools {
             .map_or(BlendMode::Normal, |layer| layer.blend_mode);
         let opacity_before = doc.layer(active).map_or(1.0, |layer| layer.opacity);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(short_layer_name(&active_name)).small());
-            egui::ComboBox::from_id_salt("cutbear_layer_blend_mode")
-                .width(112.0)
+            ui.add(
+                egui::Label::new(RichText::new(short_layer_name(&active_name)).small()).truncate(),
+            )
+            .on_hover_text(&active_name);
+            let blend = egui::ComboBox::from_id_salt("cutbear_layer_blend_mode")
+                .width(104.0)
                 .selected_text(blend_mode.display_name())
                 .show_ui(ui, |ui| {
                     for mode in BlendMode::ALL {
                         ui.selectable_value(&mut blend_mode, mode, mode.display_name());
                     }
                 });
+            blend.response.on_hover_text(LAYER_COMPOSITE_ONLY_DETAIL);
         });
         if blend_mode
             != doc
@@ -2331,11 +2373,13 @@ impl DesignTools {
         ui.horizontal(|ui| {
             ui.label("Opacity");
             let mut percent = opacity_before * 100.0;
-            let response = ui.add(
-                egui::Slider::new(&mut percent, 0.0..=100.0)
-                    .fixed_decimals(0)
-                    .suffix("%"),
-            );
+            let response = ui
+                .add(
+                    egui::Slider::new(&mut percent, 0.0..=100.0)
+                        .fixed_decimals(0)
+                        .suffix("%"),
+                )
+                .on_hover_text(LAYER_COMPOSITE_ONLY_DETAIL);
             if response.drag_started() {
                 self.layer_opacity_drag = Some((active, opacity_before));
             }
@@ -2354,57 +2398,75 @@ impl DesignTools {
                 doc.set_layer_opacity_commit(id, before, percent / 100.0);
             }
         });
-        ui.label(
-            RichText::new(LAYER_COMPOSITE_ONLY)
-                .small()
-                .color(look::muted(ui)),
-        )
-        .on_hover_text(LAYER_COMPOSITE_ONLY_DETAIL);
+        let revision = doc.history.revision();
+        let epoch = self.image_document_epoch;
         egui::ScrollArea::vertical()
             .id_salt("cutbear_design_layers")
-            .max_height(170.0)
+            .max_height(190.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for row in &rows {
-                    ui.horizontal(|ui| {
-                        ui.add_space(row.depth as f32 * 12.0);
-                        let mut visible = row.visible;
-                        if ui
-                            .checkbox(&mut visible, "")
-                            .on_hover_text("Show or hide this layer")
-                            .changed()
-                        {
-                            doc.toggle_layer_visible(row.id);
-                            changed = true;
-                        }
-                        if let Some(color) = row.color {
-                            let swatch = Color32::from_rgb(color.r, color.g, color.b);
-                            ui.colored_label(swatch, "■").on_hover_text(format!(
-                                "#{:02X}{:02X}{:02X}",
-                                color.r, color.g, color.b
-                            ));
-                        }
-                        let selected = doc.active_layer_id == row.id;
-                        // A long name must not widen the panel; the hover
-                        // text still carries it whole.
-                        let detail = match row.path_count {
-                            Some(count) => format!("{count} paths"),
-                            None => row.kind.to_string(),
-                        };
-                        if ui
-                            .selectable_label(selected, RichText::new(short_layer_name(&row.name)))
-                            .on_hover_text(format!("{} · {detail}", row.name))
-                            .clicked()
-                        {
-                            doc.active_layer_id = row.id;
-                        }
-                        ui.label(RichText::new(detail).small().color(look::muted(ui)));
-                    });
+                    let selected = doc.active_layer_id == row.id;
+                    let (texture, size) = self.layer_thumbnail(ui, doc, row.id, revision, epoch);
+                    egui::Frame::NONE
+                        .fill(if selected {
+                            look::well_bg(ui)
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .corner_radius(4)
+                        .inner_margin(egui::Margin::symmetric(4, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_space(row.depth as f32 * 12.0);
+                                ui.add(egui::Image::new((texture, size)).corner_radius(2));
+                                if visibility_button(ui, row.visible).clicked() {
+                                    doc.toggle_layer_visible(row.id);
+                                    changed = true;
+                                }
+                                // A long name must not widen the panel; the
+                                // hover text still carries it whole.
+                                let detail = match (row.path_count, row.color) {
+                                    (Some(count), Some(color)) => format!(
+                                        "{count} paths · #{:02X}{:02X}{:02X}",
+                                        color.r, color.g, color.b
+                                    ),
+                                    (Some(count), None) => format!("{count} paths"),
+                                    (None, Some(color)) => format!(
+                                        "{} · #{:02X}{:02X}{:02X}",
+                                        row.kind, color.r, color.g, color.b
+                                    ),
+                                    (None, None) => row.kind.to_string(),
+                                };
+                                let name_color = if selected {
+                                    look::text(ui)
+                                } else {
+                                    look::muted(ui)
+                                };
+                                let name = ui
+                                    .add_sized(
+                                        [(ui.available_width() - 2.0).max(40.0), 18.0],
+                                        egui::Button::new(
+                                            RichText::new(short_layer_name(&row.name))
+                                                .size(12.5)
+                                                .color(name_color),
+                                        )
+                                        .frame(false)
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(format!("{} · {detail}", row.name));
+                                if name.clicked() {
+                                    doc.active_layer_id = row.id;
+                                }
+                            });
+                        });
                 }
             });
-        ui.horizontal_wrapped(|ui| {
+        self.layer_thumbs
+            .retain(|thumb| thumb.document == epoch && thumb.revision == revision);
+        ui.horizontal(|ui| {
             if ui
-                .button("+ Paint layer")
+                .button("+ Paint")
                 .on_hover_text("Add a transparent raster layer for drawing or retouching")
                 .clicked()
             {
@@ -2426,54 +2488,77 @@ impl DesignTools {
                 ));
                 cut.layout_changed();
             }
-            let undo = doc.history.can_undo();
+            let can_duplicate = doc.layer(active).is_some();
             if ui
-                .add_enabled(undo, egui::Button::new("Undo"))
-                .on_hover_text("Undo the last edit (Ctrl+Z)")
+                .add_enabled(can_duplicate, egui::Button::new("Duplicate"))
+                .on_hover_text("Copy the active layer above it")
                 .clicked()
-                && doc.undo()
+                && let Some(copy) = doc.duplicate_layer(active)
             {
-                cut.layout_changed();
+                doc.active_layer_id = copy;
                 self.clear_image_feedback();
                 self.clear_image_preview();
-            }
-            let redo = doc.history.can_redo();
-            if ui
-                .add_enabled(redo, egui::Button::new("Redo"))
-                .on_hover_text("Redo the last undone edit (Ctrl+Shift+Z)")
-                .clicked()
-                && doc.redo()
-            {
+                self.transform_error = None;
+                self.transform_message = Some("Duplicated the active layer".to_string());
                 cut.layout_changed();
-                self.clear_image_feedback();
-                self.clear_image_preview();
             }
+            let can_delete = doc.layer(active).is_some()
+                && doc.layers.len() > 1
+                && !doc.is_background_locked(active);
             if ui
-                .button("Delete layer")
+                .add_enabled(can_delete, egui::Button::new("Delete"))
                 .on_hover_text("Delete the active layer; it can be undone")
                 .clicked()
             {
-                let id = doc.active_layer_id;
                 let name = doc
-                    .layer(id)
+                    .layer(active)
                     .map(|layer| layer.name.clone())
                     .unwrap_or_default();
-                if doc.is_background_locked(id) {
-                    self.transform_message = None;
-                    self.transform_error = Some("The background is locked".to_string());
-                } else if doc.delete_layer(id) {
+                if doc.delete_layer(active) {
                     self.transform_error = None;
                     self.transform_message = Some(format!("Deleted {name}"));
                     cut.layout_changed();
-                } else {
-                    self.transform_message = None;
-                    self.transform_error = Some("The project needs at least one layer".to_string());
                 }
             }
         });
         if changed {
             cut.layout_changed();
         }
+    }
+
+    /// The cached thumbnail for one layer, rendered when the layer or the
+    /// document revision is new.
+    fn layer_thumbnail(
+        &mut self,
+        ui: &egui::Ui,
+        doc: &CanvasDoc,
+        layer: LayerId,
+        revision: u64,
+        epoch: u64,
+    ) -> (egui::TextureId, egui::Vec2) {
+        if let Some(thumb) = self.layer_thumbs.iter().find(|thumb| {
+            thumb.document == epoch && thumb.layer == layer && thumb.revision == revision
+        }) {
+            return (thumb.texture.id(), thumb.size);
+        }
+        let (width, height, bytes) = doc.render_layer_thumbnail_rgba8(layer, 36, 26);
+        let image =
+            egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &bytes);
+        let texture = ui.ctx().load_texture(
+            format!("cutbear_layer_thumb_{layer:?}"),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        let size = egui::vec2(width as f32, height as f32);
+        let texture_id = texture.id();
+        self.layer_thumbs.push(LayerThumb {
+            document: epoch,
+            layer,
+            revision,
+            size,
+            texture,
+        });
+        (texture_id, size)
     }
 
     /// Moves, scales, or rotates the active layer. Values are relative, so a
@@ -2712,24 +2797,16 @@ impl DesignTools {
         let bounds = self
             .active_image_bounds(doc)
             .unwrap_or_else(|| PixelRect::new(0, 0, doc.width, doc.height));
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!("{name} · image"))
-                    .small()
-                    .color(look::muted(ui)),
-            )
-            .truncate(),
-        )
-        .on_hover_text(format!("{name} · image"));
-        ui.label(
-            RichText::new(format!(
-                "{} × {} px · {:.0} dpi",
-                bounds.w, bounds.h, doc.dpi
-            ))
-            .small()
-            .color(look::muted(ui)),
+        let info = format!(
+            "{name} · {} × {} px · {:.0} dpi",
+            bounds.w, bounds.h, doc.dpi
         );
         ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::Label::new(RichText::new(&info).small().color(look::muted(ui)))
+                    .truncate(),
+            )
+            .on_hover_text(&info);
             if ui
                 .button("Vectorize")
                 .on_hover_text(
@@ -2754,27 +2831,6 @@ impl DesignTools {
         });
         self.show_draw_controls(ui);
         if doc.selection.is_empty() {
-            let hint = match self.image_tool {
-                ImageTool::Select => {
-                    "Drag on the image to select an area. Hold Shift to add or Alt to subtract. This selection limits pixel edits here; the cut source stays as chosen in Cut."
-                }
-                ImageTool::Brush => {
-                    "Drag on the image to paint. The brush obeys the colour, size, hardness, flow, and selection above; right-click the canvas for the brush settings."
-                }
-                ImageTool::Eraser => {
-                    "Drag on the image to lift pixels. Hardness, opacity, and flow soften the eraser."
-                }
-                ImageTool::Eyedropper => {
-                    "Click the image to sample its composited colour; the brush and fill use it immediately."
-                }
-                ImageTool::Fill => {
-                    "Click a matching area to flood-fill it. Tolerance and Contiguous decide how far the fill spreads."
-                }
-                ImageTool::SmartFill => {
-                    "Click inside line art to fill it. The visible artwork is the boundary, so outlines on other layers hold the fill, and Gap tolerance closes small breaks."
-                }
-            };
-            ui.label(RichText::new(hint).small().color(look::muted(ui)));
             ui.horizontal_wrapped(|ui| {
                 if ui.small_button("Select all").clicked() {
                     doc.select_all();
@@ -2791,22 +2847,18 @@ impl DesignTools {
             });
         } else {
             let selected = doc.selection.bounds();
-            ui.label(
-                RichText::new(format!(
-                    "Adjustments, filters, brush strokes, and fills apply inside the {} × {} px selection.",
-                    selected.w, selected.h
-                ))
-                .small()
-                .color(look::accent(ui)),
-            );
-            ui.label(
-                RichText::new(
-                    "Scale, rotate, flip, and crop to image act on the whole image or sheet. The cut source stays as chosen in Cut.",
-                )
-                .small()
-                .color(look::muted(ui)),
-            );
             ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Selection {} × {} px",
+                        selected.w, selected.h
+                    ))
+                    .small()
+                    .color(look::accent(ui)),
+                )
+                .on_hover_text(
+                    "Adjustments, filters, brush strokes, and fills apply inside the selection; scale, rotate, flip, and crop act on the whole image.",
+                );
                 if ui.small_button("Select all").clicked() {
                     doc.select_all();
                     self.image_error = None;
@@ -2945,13 +2997,6 @@ impl DesignTools {
                 self.report_image(result, cut);
             }
         });
-        ui.label(
-            RichText::new(
-                "Scaling and rotation resample the pixels about the document centre; parts pushed outside the sheet are clipped. Each edit is one undo step.",
-            )
-            .small()
-            .color(look::muted(ui)),
-        );
 
         section(ui, "Adjust");
         if self.image_scroll_to == Some(ImageSection::Adjust) {
@@ -3947,47 +3992,257 @@ impl DesignTools {
     }
 }
 
+/// A small painted sample of a brush tip, ported from ImageBear's preset
+/// picker. The same preview sits in the options bar and in every library row,
+/// so a preset can be recognised by its edge and texture, not only its name.
+fn draw_brush_preview(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    settings: BrushSettings,
+    color: Color32,
+) {
+    let radius =
+        (rect.width().min(rect.height()) * 0.38).clamp(2.0, rect.width().min(rect.height()) * 0.42);
+    let center = rect.center();
+    let roundness = settings.roundness.clamp(0.15, 1.0);
+    let angle = settings.angle_deg.to_radians();
+    let (sa, ca) = angle.sin_cos();
+    let soft = 1.0 - settings.hardness.clamp(0.0, 1.0);
+    let rings = if soft > 0.15 && settings.tip_shape == BrushTipShape::Round {
+        3
+    } else {
+        1
+    };
+
+    match settings.tip_shape {
+        BrushTipShape::Square => {
+            let hw = radius * 0.85;
+            let hh = hw * roundness;
+            let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
+            let points: Vec<Pos2> = corners
+                .into_iter()
+                .map(|(x, y)| pos2(center.x + x * ca - y * sa, center.y + x * sa + y * ca))
+                .collect();
+            painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+        }
+        BrushTipShape::Spatter => {
+            for (ox, oy, sr) in [
+                (-0.45, -0.25, 0.28),
+                (0.30, -0.45, 0.24),
+                (0.05, 0.05, 0.34),
+                (-0.30, 0.45, 0.22),
+                (0.50, 0.32, 0.26),
+            ] {
+                painter.circle_filled(
+                    pos2(center.x + ox * radius, center.y + oy * radius),
+                    (radius * sr).max(1.2),
+                    color,
+                );
+            }
+        }
+        BrushTipShape::Chalk | BrushTipShape::Charcoal => {
+            let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 190);
+            painter.circle_filled(center, radius * 0.82, fill);
+            for (sx, sy) in [(-0.4, -0.3), (0.35, -0.2), (-0.15, 0.4), (0.4, 0.35)] {
+                painter.circle_filled(
+                    pos2(center.x + sx * radius, center.y + sy * radius),
+                    (radius * 0.2).max(1.0),
+                    Color32::from_rgba_unmultiplied(20, 20, 20, 140),
+                );
+            }
+        }
+        BrushTipShape::WetEdge => {
+            let inner = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 110);
+            painter.circle_filled(center, radius, inner);
+            painter.circle_stroke(center, radius * 0.88, Stroke::new(1.5, color));
+        }
+        BrushTipShape::Round => {
+            for ring in (0..rings).rev() {
+                let fraction = (ring + 1) as f32 / rings as f32;
+                let ring_radius = radius * (1.0 - (rings - 1 - ring) as f32 * 0.22);
+                let alpha = if rings == 1 {
+                    245
+                } else {
+                    (230.0 * (1.0 - fraction * 0.55 * soft)) as u8
+                };
+                let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+                if (roundness - 1.0).abs() < 0.05 {
+                    painter.circle_filled(center, ring_radius, fill);
+                } else {
+                    let steps = 16;
+                    let points: Vec<Pos2> = (0..steps)
+                        .map(|index| {
+                            let theta = (index as f32 / steps as f32) * std::f32::consts::TAU;
+                            let local_x = theta.cos() * ring_radius;
+                            let local_y = theta.sin() * ring_radius * roundness;
+                            pos2(
+                                center.x + local_x * ca - local_y * sa,
+                                center.y + local_x * sa + local_y * ca,
+                            )
+                        })
+                        .collect();
+                    painter.add(Shape::convex_polygon(points, fill, Stroke::NONE));
+                }
+            }
+        }
+    }
+}
+
 /// The named brush presets from the engine. Choosing one replaces the full
 /// brush configuration, including tip shape and spacing, so the options bar
 /// and inspector never disagree about what "Hard Round" means.
-fn brush_preset_combo(
-    ui: &mut egui::Ui,
-    selected: &mut usize,
-    brush: &mut BrushSettings,
-    compact: bool,
-) {
+fn brush_preset_combo(ui: &mut egui::Ui, selected: &mut usize, brush: &mut BrushSettings) {
     if BUILTIN_BRUSH_PRESETS.is_empty() {
         return;
     }
-    let id = if compact {
-        "cutbear_brush_preset_top"
-    } else {
-        "cutbear_brush_preset"
-    };
     let current = BUILTIN_BRUSH_PRESETS
         .get(*selected)
         .map_or("Custom", |preset| preset.name);
-    ui.label("Preset");
-    egui::ComboBox::from_id_salt(id)
-        .width(if compact { 132.0 } else { 210.0 })
-        .selected_text(current)
-        .show_ui(ui, |ui| {
-            for (index, preset) in BUILTIN_BRUSH_PRESETS.iter().enumerate() {
-                if ui
-                    .selectable_label(*selected == index, preset.name)
-                    .on_hover_text(format!(
-                        "{} px · {}% hardness · {} category",
-                        preset.settings.diameter,
-                        (preset.settings.hardness * 100.0).round(),
-                        preset.category
-                    ))
-                    .clicked()
-                {
-                    *selected = index;
-                    *brush = preset.settings;
+    let (preview, _) = ui.allocate_exact_size(vec2(26.0, 24.0), egui::Sense::hover());
+    ui.painter().rect_filled(
+        preview,
+        egui::CornerRadius::same(2),
+        Color32::from_rgb(38, 38, 38),
+    );
+    ui.painter().rect_stroke(
+        preview,
+        egui::CornerRadius::same(2),
+        Stroke::new(1.0, look::border(ui)),
+        egui::StrokeKind::Inside,
+    );
+    draw_brush_preview(ui.painter(), preview.shrink(2.0), *brush, look::text(ui));
+    ui.menu_button(format!("{current} ({:.0} px) ▾", brush.diameter), |ui| {
+        ui.set_width(300.0);
+        ui.strong("Brush Presets");
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("cutbear_brush_preset_scroll")
+            .max_height(300.0)
+            .show(ui, |ui| {
+                let mut category = "";
+                for (index, preset) in BUILTIN_BRUSH_PRESETS.iter().enumerate() {
+                    if preset.category != category {
+                        category = preset.category;
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(category).small().color(look::muted(ui)));
+                    }
+                    if brush_preset_row(ui, preset, *selected == index) {
+                        *selected = index;
+                        *brush = preset.settings;
+                        ui.close();
+                    }
                 }
+            });
+        ui.separator();
+        let mut diameter = brush.diameter;
+        if ui
+            .add(
+                egui::Slider::new(&mut diameter, 1.0..=5000.0)
+                    .logarithmic(true)
+                    .suffix(" px")
+                    .text("Size"),
+            )
+            .changed()
+        {
+            brush.diameter = diameter;
+            *selected = BUILTIN_BRUSH_PRESETS.len();
+        }
+        let mut hardness = brush.hardness * 100.0;
+        if ui
+            .add(
+                egui::Slider::new(&mut hardness, 0.0..=100.0)
+                    .fixed_decimals(0)
+                    .suffix("%")
+                    .text("Hardness"),
+            )
+            .changed()
+        {
+            brush.hardness = hardness / 100.0;
+            *selected = BUILTIN_BRUSH_PRESETS.len();
+        }
+    });
+}
+
+/// One preview row shared by the options-bar picker and the dock library.
+fn brush_preset_row(ui: &mut egui::Ui, preset: &BrushPreset, selected: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width().max(80.0), 28.0),
+        egui::Sense::click(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(3),
+        if selected {
+            look::well_bg(ui)
+        } else if response.hovered() {
+            look::bar_bg(ui)
+        } else {
+            Color32::TRANSPARENT
+        },
+    );
+    if selected {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(3),
+            Stroke::new(1.0, look::accent(ui).gamma_multiply(0.6)),
+            egui::StrokeKind::Inside,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(rect.min, pos2(rect.min.x + 2.0, rect.max.y)),
+            egui::CornerRadius::ZERO,
+            look::accent(ui),
+        );
+    }
+    let preview = egui::Rect::from_min_size(rect.min + vec2(3.0, 2.0), vec2(28.0, 24.0));
+    painter.rect_filled(
+        preview,
+        egui::CornerRadius::same(2),
+        Color32::from_rgb(38, 38, 38),
+    );
+    painter.rect_stroke(
+        preview,
+        egui::CornerRadius::same(2),
+        Stroke::new(1.0, look::border(ui)),
+        egui::StrokeKind::Inside,
+    );
+    draw_brush_preview(
+        &painter,
+        preview.shrink(2.0),
+        preset.settings,
+        look::text(ui),
+    );
+    painter.text(
+        pos2(rect.min.x + 38.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        preset.name,
+        egui::FontId::proportional(12.0),
+        look::text(ui),
+    );
+    painter.text(
+        pos2(rect.max.x - 5.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        format!("{:.0}px", preset.settings.diameter),
+        egui::FontId::proportional(9.5),
+        look::muted(ui),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+        .on_hover_text(format!(
+            "{} · {} px · {}% hardness · {} flow{}",
+            preset.category,
+            preset.settings.diameter.round(),
+            (preset.settings.hardness * 100.0).round(),
+            (preset.settings.flow * 100.0).round(),
+            if preset.settings.scatter > 0.0 {
+                format!(" · {:.0}% scatter", preset.settings.scatter * 100.0)
+            } else {
+                String::new()
             }
-        });
+        ))
+        .clicked()
 }
 
 /// A percentage control backed by a `0.0..=1.0` engine value, with its own
@@ -4049,6 +4304,49 @@ fn paint_color_button(ui: &mut egui::Ui, color: &mut ColorRgba8) -> egui::Respon
         *color = ColorRgba8::from_array(rgba);
     }
     response
+}
+
+/// A small eye toggle for a layer row: filled pupil when visible, slash when
+/// hidden. A bare checkbox reads as "selected", not "visible".
+fn visibility_button(ui: &mut egui::Ui, visible: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+    let painter = ui.painter();
+    let center = rect.center();
+    let color = if visible {
+        look::text(ui)
+    } else {
+        look::muted(ui).gamma_multiply(0.5)
+    };
+    let stroke = egui::Stroke::new(1.3, color);
+    let half_width = 6.0;
+    let height = 3.6;
+    let mut top = Vec::with_capacity(9);
+    let mut bottom = Vec::with_capacity(9);
+    for step in 0..=8 {
+        let t = step as f32 / 8.0;
+        let x = -half_width + 2.0 * half_width * t;
+        let y = height * (std::f32::consts::PI * t).sin();
+        top.push(center + egui::vec2(x, -y));
+        bottom.push(center + egui::vec2(x, y));
+    }
+    painter.add(egui::Shape::line(top, stroke));
+    painter.add(egui::Shape::line(bottom, stroke));
+    if visible {
+        painter.circle_filled(center, 1.8, color);
+    } else {
+        painter.line_segment(
+            [
+                center + egui::vec2(-6.0, 6.0),
+                center + egui::vec2(6.0, -6.0),
+            ],
+            egui::Stroke::new(1.4, color),
+        );
+    }
+    response.on_hover_text(if visible {
+        "Hide this layer"
+    } else {
+        "Show this layer"
+    })
 }
 
 fn blend_mode_combo(ui: &mut egui::Ui, mode: &mut BlendMode, id: &str) {
@@ -6139,31 +6437,42 @@ mod tests {
         text
     }
 
+    /// The layer panel is controls, not a paragraph: the cut note lives on the
+    /// blend and opacity hover text, and every row still fits the narrowest
+    /// inspector.
     #[test]
-    fn the_layers_header_fits_a_composite_only_note() {
+    fn the_layers_panel_fits_without_a_paragraph_of_instructions() {
         use crate::app::DESIGN_PANEL_MIN_WIDTH;
 
         let mut doc = doc();
         doc.add_raster_layer("Photo");
 
         let text = layers_panel_text(DESIGN_PANEL_MIN_WIDTH, doc);
-        let (label_rect, label) = text
-            .iter()
-            .find(|(_, label)| label.contains("Canvas composite only"))
-            .expect("the Layers header must say the controls do not drive the cut");
-
         assert!(
-            label.contains("do not change the cut outline"),
-            "the label must say the controls do not drive the cut: {text:?}"
+            !text
+                .iter()
+                .any(|(_, label)| label.contains("Canvas composite only")),
+            "the layer panel should keep the cut note on hover, not in prose: {text:?}"
         );
         assert!(
-            label_rect.min.x >= -0.5 && label_rect.max.x <= DESIGN_PANEL_MIN_WIDTH + 0.5,
-            "the note must fit the {DESIGN_PANEL_MIN_WIDTH} point panel: {label_rect:?}"
+            text.iter().any(|(_, label)| label == "Photo"),
+            "the layer row is missing: {text:?}"
         );
-        assert!(
-            label_rect.min.y >= 0.0 && label_rect.max.y <= 500.0,
-            "the note must stay inside the panel height: {label_rect:?}"
-        );
+        for (rect, label) in &text {
+            // Colour swatch buttons carry an empty label, whose galley has no
+            // measurable bounds.
+            if label.is_empty() {
+                continue;
+            }
+            assert!(
+                rect.min.x >= -0.5 && rect.max.x <= DESIGN_PANEL_MIN_WIDTH + 0.5,
+                "{label:?} must fit the {DESIGN_PANEL_MIN_WIDTH} point panel: {rect:?}"
+            );
+            assert!(
+                rect.min.y >= 0.0 && rect.max.y <= 500.0,
+                "{label:?} must stay inside the panel height: {rect:?}"
+            );
+        }
     }
 
     #[test]
@@ -6219,6 +6528,43 @@ mod tests {
             "text box should be centred: {left}..{right}"
         );
         assert!(layer.name.starts_with("Type: "));
+    }
+
+    #[test]
+    fn a_text_box_too_small_for_one_line_places_point_text() {
+        let mut doc = doc();
+        let mut design = tool("Bears!");
+        design.size_mm = 12.0;
+        design.line_height = 1.25;
+        design.type_wrap_mm = Some(40.0);
+        design.type_box_mm = Some(40.0);
+
+        design
+            .place_text_box(&mut doc, [10.0, 10.0], [15.0, 8.0])
+            .expect("the point text is added");
+
+        assert!(design.type_wrap_mm.is_none(), "a tiny box must not clip");
+        assert!(design.type_box_mm.is_none());
+        let text = doc
+            .layer(doc.active_layer_id)
+            .and_then(|layer| layer.as_text())
+            .expect("a text layer");
+        assert_eq!(text.text, "Bears!");
+    }
+
+    #[test]
+    fn a_text_box_that_fits_a_line_keeps_its_wrap() {
+        let mut doc = doc();
+        let mut design = tool("Bears!");
+        design.size_mm = 12.0;
+        design.line_height = 1.25;
+
+        design
+            .place_text_box(&mut doc, [10.0, 10.0], [60.0, 30.0])
+            .expect("the text box is added");
+
+        assert!((design.type_wrap_mm.unwrap_or_default() - 60.0).abs() < 1.0e-4);
+        assert!((design.type_box_mm.unwrap_or_default() - 30.0).abs() < 1.0e-4);
     }
 
     #[test]

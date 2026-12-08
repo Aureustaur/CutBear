@@ -5,7 +5,12 @@ All notable changes to **CutBear** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.1] - 2026-12-08
+
+CutBear 1.1.0 was tagged but not published: the release gate found
+[RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) in the
+locked `serde_json` 1.0.154. This release publishes the same changes with
+`serde_json` 1.0.157.
 
 ### Changed
 
@@ -15,8 +20,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   outlines, which 2.0 moved out of the engine, so nothing about cutting
   depends on the new release.
 
+- **The Image workspace follows ImageBear's canvas and rulers.** The canvas
+  now fills the workspace with the rulers overlaid on its top and left, and
+  the old in-canvas title, hint bar, footer, and floating Fit/100% badge are
+  gone; fit uses ImageBear's 36-point pad and the zoom controls moved into
+  the status bar. Rulers pick a readable 1/2/5 step at every zoom, draw major
+  and minor ticks in the document unit, and mark the pointer in cyan. Drag a
+  guide out of either ruler, Alt-drag to move it, drop it back on a ruler to
+  delete it, and toggle guides from View > Guides or Ctrl+;. A pixel grid
+  appears at 400% and above.
+- **Brush presets are picked from painted previews.** The options bar shows
+  the current brush's preview, name, and size, and opens a grouped picker
+  (General, Calligraphy, Dry Media) whose rows carry a painted tip, name, and
+  diameter, with size and hardness at the foot. Editing any brush value
+  labels the brush **Custom** instead of leaving a preset name over different
+  settings. The duplicate preset list in the dock is gone, and the inspector's
+  long explanatory paragraphs were trimmed so the brush controls stay in view.
+
 ### Fixed
 
+- **`serde_json` 1.0.157 closes RUSTSEC-2026-0650.** The 1.1.0 tag was never
+  published because the advisory check failed on 1.0.154; the lockfile now
+  uses the fixed parser.
+- **Adding type kept the Image sheet in place and stopped the zoom jump.**
+  Choosing Type or dropping a text layer used to swap the white image sheet
+  for the cutter's tiled media and then refit the view to the new glyphs, so a
+  small text box filled the whole viewport while the status bar still read
+  Fit 64%. The Type and vector fallback now draws the document's own sheet and
+  visible composite at the same fit, with no cut paths or duplicate text on
+  top. A drag shorter than one line or narrower than a couple of glyphs places
+  point text instead of a box that clips the words into fragments, and text
+  dropped at the pointer stays at that point on the sheet.
+- **Ruler labels were double-converted.** An inch ruler read 0.079, 0.157,
+  0.236 instead of 2, 4, 6 because the display conversion ran twice; labels
+  now come from the document position in millimetres converted once.
+- **Guides painted across the inspector.** Guide lines ran the full width of
+  the canvas painter, through the side panel and status bar; they are now
+  clipped to the sheet.
 - **Area-text cuts clip at the box edge, mid glyph.** A text box with a height
   used to drop any line whose baseline sat below the bottom from the cut, so a
   line the canvas showed half-clipped disappeared from the blade entirely. The
@@ -41,6 +81,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The Image workspace reads like a sign editor again.** The pixel canvas now
+  opens on a white vinyl sheet instead of a transparency checkerboard (View →
+  White canvas brings the checkerboard back), with millimetre or inch rulers on
+  by default and an optional alignment grid. Right-clicking the canvas opens a
+  real menu with Undo/Redo, Select all/Deselect, Fit, 100%, zoom steps, the
+  ruler/grid/paper switches, and the floating tool settings. The tool rail adds
+  **Hand** and **Zoom** (Z) view tools beside the distinct **Smart fill** icon.
+  The Image page lists the engine's twelve brushes in a **Brushes** library
+  rather than hiding them in a combo, the colour dock has a labelled **Picker…**
+  with the full hue/saturation/alpha picker, and the Layers page replaces its
+  two instruction paragraphs with thumbnail rows, an eye toggle, and compact
+  **+ Paint**, **Duplicate**, and **Delete** buttons.
 - **Smart fill colours line art without flooding the layer.** The new **Smart
   fill** tool (H) reads the visible artwork instead of only the active layer:
   the pixel under the click seeds the fill, pixels that differ from it beyond
@@ -956,7 +1008,7 @@ baseline. The changes since 0.1.6 are below.
   installer icon was regenerated from the new 1024 px icon.
 - The ImageBear rename. Current documentation, UI copy, source comments,
   engine-update scripts, and the Cargo git source now use
-  `github.com/morganlowe/ImageBear`; the upstream crate remains published
+  `github.com/Aureustaur/ImageBear`; the upstream crate remains published
   as `photobear-editor-core` for compatibility.
 - Fail-closed cutter sending. HP-GL streams start with an explicit pen-up,
   cancellation and transport failures make a best-effort `PU;` plus flush,
@@ -1132,11 +1184,13 @@ baseline. The changes since 0.1.6 are below.
 - CutBear now consumes PhotoBear's `editor-core` document engine at the tagged `v1.1.0` release instead of sharing a workspace with the PhotoBear application.
 - CutBear releases no longer depend on PhotoBear's release workflow or archive names.
 
-[1.0.0]: https://github.com/morganlowe/CutBear/releases/tag/v1.0.0
-[0.1.6]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.6
-[0.1.5]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.5
-[0.1.4]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.4
-[0.1.0]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.0
-[0.1.2]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.2
-[0.1.3]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.3
-[0.1.1]: https://github.com/morganlowe/CutBear/releases/tag/v0.1.1
+[1.1.1]: https://github.com/Aureustaur/CutBear/releases/tag/v1.1.1
+[1.1.0]: https://github.com/Aureustaur/CutBear/releases/tag/v1.1.0
+[1.0.0]: https://github.com/Aureustaur/CutBear/releases/tag/v1.0.0
+[0.1.6]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.6
+[0.1.5]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.5
+[0.1.4]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.4
+[0.1.0]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.0
+[0.1.2]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.2
+[0.1.3]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.3
+[0.1.1]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.1
