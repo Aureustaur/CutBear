@@ -6,7 +6,7 @@
 
 **Completely local sign-vinyl cutting in Rust. No account, no AI, no nonsense.**
 
-![Version: v1.0.0](https://img.shields.io/badge/Version-v1.0.0-success.svg)![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)![Platform: Linux | Windows | macOS](https://img.shields.io/badge/Platform-Linux_%7C_Windows_%7C_macOS-orange.svg)![Stack: Rust | egui](https://img.shields.io/badge/Stack-Rust_%7C_egui-red.svg)![Local: No AI | No Telemetry](https://img.shields.io/badge/Local-No_AI_%7C_No_Telemetry-success.svg)
+![Version: v1.0.1](https://img.shields.io/badge/Version-v1.0.1-success.svg)![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)![Platform: Linux | Windows | macOS](https://img.shields.io/badge/Platform-Linux_%7C_Windows_%7C_macOS-orange.svg)![Stack: Rust | egui](https://img.shields.io/badge/Stack-Rust_%7C_egui-red.svg)![Local: No AI | No Telemetry](https://img.shields.io/badge/Local-No_AI_%7C_No_Telemetry-success.svg)
 
 [**Releases**](https://github.com/Aureustaur/CutBear/releases) · [**Report Bug**](https://github.com/Aureustaur/CutBear/issues) · [**Request Feature**](https://github.com/Aureustaur/CutBear/issues) · [**Security**](SECURITY.md)
 
@@ -17,7 +17,7 @@
 
 ---
 
-CutBear is version 1.0.0 and lives at [github.com/Aureustaur/CutBear](https://github.com/Aureustaur/CutBear). It is the completely local sign-vinyl cutting companion to [ImageBear](https://github.com/Aureustaur/ImageBear) (formerly PhotoBear) for signs, decals, and apparel — a pure-Rust workspace with no account, no AI, no cloud calls, and no telemetry. The desktop application uses `eframe`/`egui`, and every cutter-facing calculation also runs headlessly through `cutbear-core` and `cutbear-cli`.
+CutBear is version 1.0.1 and lives at [github.com/Aureustaur/CutBear](https://github.com/Aureustaur/CutBear). It is the completely local sign-vinyl cutting companion to [ImageBear](https://github.com/Aureustaur/ImageBear) (formerly PhotoBear) for signs, decals, and apparel — a pure-Rust workspace with no account, no AI, no cloud calls, and no telemetry. The desktop application uses `eframe`/`egui`, and every cutter-facing calculation also runs headlessly through `cutbear-core` and `cutbear-cli`.
 
 CutBear uses ImageBear's `editor-core` document engine at the dedicated `editor-core-v1.2.2` engine tag for RPSD, PSD, SVG, PDF, DXF, and image import (fetched by Cargo during a source build; it does not bundle or launch ImageBear). EPS and PostScript are read by CutBear's own `cutbear-core` importer rather than the engine so vector files cut their true cubic curves: each paint colour becomes its own layer with that fill (separating multi-colour artwork into one vinyl job per colour), and a full-page white background — or a white fill spanning all painted artwork when no `%%BoundingBox` is declared — is automatically skipped instead of being cut.
 
@@ -167,7 +167,7 @@ Download the latest build from the [**GitHub Releases**](https://github.com/Aure
 
 | Platform                   | Asset                              | Run                                               |
 |----------------------------|------------------------------------|---------------------------------------------------|
-| Linux x86_64 (`.deb`)      | `cutbear_1.0.0_amd64.deb`          | `sudo apt install ./cutbear_1.0.0_amd64.deb`      |
+| Linux x86_64 (`.deb`)      | `cutbear_1.0.1_amd64.deb`          | `sudo apt install ./cutbear_1.0.1_amd64.deb`      |
 | Linux x86_64 (Tarball)     | `cutbear-linux-x86_64.tar.gz`      | Extract, then run `./cutbear/cutbear`             |
 | Windows x86_64 (Installer) | `cutbear-windows-x86_64-setup.exe` | Run the installer                                 |
 | Windows x86_64 (Portable)  | `cutbear-windows-x86_64.zip`       | Extract, then run `cutbear.exe`                   |

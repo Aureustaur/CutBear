@@ -317,6 +317,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Total size is the job's real footprint.** The footer quotes the size the
   preview draws, copies included, for one colour's sheet or the whole job.
 
+## [1.0.1] - 2026-12-07
+
+### Changed
+
+- Updated GitHub repository URLs, package metadata, and engine references for the migration to `Aureustaur/CutBear`.
+
 ## [1.0.0] - 2026-12-06
 
 CutBear 1.0.0 is the first stable release: the local-only cutter workflow, the
@@ -1144,6 +1150,7 @@ baseline. The changes since 0.1.6 are below.
 - CutBear now consumes PhotoBear's `editor-core` document engine at the tagged `v1.1.0` release instead of sharing a workspace with the PhotoBear application.
 - CutBear releases no longer depend on PhotoBear's release workflow or archive names.
 
+[1.0.1]: https://github.com/Aureustaur/CutBear/releases/tag/v1.0.1
 [1.0.0]: https://github.com/Aureustaur/CutBear/releases/tag/v1.0.0
 [0.1.6]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.6
 [0.1.5]: https://github.com/Aureustaur/CutBear/releases/tag/v0.1.5
