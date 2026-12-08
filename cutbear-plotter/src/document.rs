@@ -11,10 +11,12 @@
 
 use std::collections::HashMap;
 
-use cutbear_core::{Calibration, NestOptions, WeedingSettings, add_weeding, nest_copies};
+use cutbear_core::{
+    Calibration, NestOptions, WeedingSettings, add_weeding, nest_copies, offset_polylines,
+};
 use editor_core::{
-    Affine2D, CanvasDoc, ColorRgba8, Layer, LayerId, LayerKind, PixelRect, VectorContent,
-    VectorFill,
+    Affine2D, CanvasDoc, ColorRgba8, Layer, LayerId, LayerKind, LayerStyles, PixelRect,
+    StrokePosition, TextLayer, VectorContent, VectorFill,
 };
 use serde::{Deserialize, Serialize};
 
@@ -472,12 +474,19 @@ fn build_plan_for(
                     },
                 }
             }
-            // Text cuts the font's true Bezier outlines, not traced pixels.
-            LayerKind::Text(text) => flatten_path(
-                &text_outline::outline_paths(text),
-                doc_to_mm,
-                CUT_TOLERANCE_MM,
-            ),
+            // Text cuts the font's true Bezier outlines, not traced pixels,
+            // with its stroke and shadow expanded into cut paths.
+            LayerKind::Text(text) => {
+                let (polylines, style_warnings) = styled_text_polylines(
+                    text,
+                    &layer.styles,
+                    doc_to_mm,
+                    CUT_TOLERANCE_MM,
+                    mm_per_px * scale,
+                );
+                warnings.extend(style_warnings);
+                polylines
+            }
             _ => continue,
         };
         if !flattened.is_empty() {
@@ -750,6 +759,149 @@ pub fn build_selection_cut_plan(
     )
 }
 
+/// The largest corner multiple a stroke or shadow offset may reach.
+const STYLE_OFFSET_MITER_LIMIT: f32 = 4.0;
+
+/// The cut geometry of a type layer with its layer effects expanded.
+///
+/// The canvas draws a stroke and a drop shadow over the letters; the blade has
+/// to follow them, so the stroke grows the letters' filled region and the
+/// shadow adds an offset copy of them. Style sizes are document pixels, and
+/// `style_to_unit` converts them into the units of `transform` (millimetres for
+/// a job, pixels for a preview), so the cut is the same width the canvas draws.
+/// A stroke too wide to expand is reported and the plain outlines are kept
+/// instead of dropping the letters from the job.
+fn styled_text_polylines(
+    text: &TextLayer,
+    styles: &LayerStyles,
+    transform: Affine2D,
+    tolerance: f32,
+    style_to_unit: f32,
+) -> (Vec<Polyline>, Vec<String>) {
+    let base = flatten_path(&text_outline::outline_paths(text), transform, tolerance);
+    if base.is_empty() {
+        return (base, Vec::new());
+    }
+
+    let mut warnings = Vec::new();
+    let mut polylines = base;
+    let stroke = styles.stroke;
+    if stroke.enabled && stroke.size > 0.0 {
+        // A stroke straddles the letter's edge: outside widens the silhouette
+        // by the whole width, centre by half of it, and inside leaves the
+        // silhouette on the letters themselves.
+        let width = stroke.size * style_to_unit;
+        let grow = match stroke.position {
+            StrokePosition::Outside => width,
+            StrokePosition::Center => width * 0.5,
+            StrokePosition::Inside => 0.0,
+        };
+        if grow > 0.0 {
+            let (grown, expanded) = grow_filled_region(&polylines, grow);
+            if !expanded {
+                warnings.push(format!(
+                    "a {grow:.1} mm stroke is wider than the letters can take, so the plain outlines were cut"
+                ));
+            }
+            polylines = grown;
+        }
+    }
+
+    let shadow = styles.drop_shadow;
+    if shadow.enabled && (shadow.distance.abs() > f32::EPSILON || shadow.spread > 0.0) {
+        let spread = shadow.spread.max(0.0) * style_to_unit;
+        let silhouette = if spread > 0.0 {
+            let (grown, expanded) = grow_filled_region(&polylines, spread);
+            if !expanded {
+                warnings.push(format!(
+                    "a {spread:.1} mm shadow spread is wider than the letters can take, so the shadow cuts from the plain outlines"
+                ));
+            }
+            grown
+        } else {
+            polylines.clone()
+        };
+        let distance = shadow.distance * style_to_unit;
+        let angle = shadow.angle_deg.to_radians();
+        let (dx, dy) = (distance * angle.cos(), distance * angle.sin());
+        polylines.extend(silhouette.into_iter().map(|polyline| Polyline {
+            points: polyline
+                .points
+                .iter()
+                .map(|point| Point::new(point.x + dx, point.y + dy))
+                .collect(),
+            closed: polyline.closed,
+        }));
+    }
+
+    (polylines, warnings)
+}
+
+/// Grows the filled region bounded by `polylines` by `distance`: outer contours
+/// move out and holes move in by the same amount, so a stroke thickens a letter
+/// instead of inflating its counters. A counter the stroke closes over is left
+/// out of the cut, which is where the blade would find no path. The flag is
+/// `false` when the offset failed and the input came back unchanged.
+fn grow_filled_region(polylines: &[Polyline], distance: f32) -> (Vec<Polyline>, bool) {
+    if polylines.is_empty() || distance <= 0.0 {
+        return (polylines.to_vec(), true);
+    }
+    let outer_sign = polylines
+        .iter()
+        .filter(|polyline| polyline.closed && polyline.points.len() >= 3)
+        .max_by(|a, b| {
+            contour_area(&a.points)
+                .abs()
+                .total_cmp(&contour_area(&b.points).abs())
+        })
+        .map_or(1.0, |polyline| contour_area(&polyline.points).signum());
+
+    let mut outer = Vec::new();
+    let mut holes = Vec::new();
+    for polyline in polylines {
+        if polyline.closed && contour_area(&polyline.points) * outer_sign < 0.0 {
+            holes.push(polyline.clone());
+        } else {
+            outer.push(polyline.clone());
+        }
+    }
+
+    let mut grown = Vec::new();
+    let mut expanded = true;
+    if !outer.is_empty() {
+        match offset_polylines(&outer, distance, STYLE_OFFSET_MITER_LIMIT) {
+            Ok(result) => grown.extend(result.polylines),
+            // A stroke wider than the letter can carry keeps the plain
+            // outlines rather than cutting nothing at all.
+            Err(_) => {
+                expanded = false;
+                grown.extend(outer);
+            }
+        }
+    }
+    if !holes.is_empty()
+        && let Ok(result) = offset_polylines(&holes, -distance, STYLE_OFFSET_MITER_LIMIT)
+    {
+        grown.extend(result.polylines);
+    }
+
+    if grown.is_empty() {
+        (polylines.to_vec(), false)
+    } else {
+        (grown, expanded)
+    }
+}
+
+/// Twice the signed area of a closed contour; the sign is its winding.
+fn contour_area(points: &[Point]) -> f32 {
+    let mut area = 0.0;
+    for (index, point) in points.iter().enumerate() {
+        let next = points[(index + 1) % points.len()];
+        area += point.x * next.y - next.x * point.y;
+    }
+    area * 0.5
+}
+
 /// Flattens one cuttable layer's geometry in document pixels, with the layer
 /// transform applied and no physical scale yet.
 fn layer_polylines_px(doc: &CanvasDoc, info: &CutLayerInfo) -> Option<Vec<Polyline>> {
@@ -766,11 +918,16 @@ fn layer_polylines_px(doc: &CanvasDoc, info: &CutLayerInfo) -> Option<Vec<Polyli
                     .map(|geometry| flatten_path(&geometry.path, transform, CUT_TOLERANCE_MM)),
             }
         }
-        LayerKind::Text(text) => Some(flatten_path(
-            &text_outline::outline_paths(text),
-            Affine2D::IDENTITY,
-            CUT_TOLERANCE_MM,
-        )),
+        LayerKind::Text(text) => Some(
+            styled_text_polylines(
+                text,
+                &layer.styles,
+                Affine2D::IDENTITY,
+                CUT_TOLERANCE_MM,
+                1.0,
+            )
+            .0,
+        ),
         _ => None,
     }
 }
@@ -1459,6 +1616,111 @@ mod tests {
         let mut doc = CanvasDoc::new_blank("Cut test", width, height, None);
         doc.dpi = 25.4;
         doc
+    }
+
+    /// Type effects reach the blade. Outside stroke widens the cut by its full
+    /// width, centre by half of it, and inside leaves the letters' silhouette;
+    /// a drop shadow adds an offset copy of the letters. At 25.4 dpi one
+    /// document pixel is one millimetre, so the sizes read directly.
+    #[test]
+    fn layer_styles_change_the_cut_geometry() {
+        if editor_core::list_system_font_families().is_empty() {
+            return;
+        }
+        let mut doc = path_doc(600, 300);
+        let text = TextLayer::new("O", [120.0, 220.0], ColorRgba8::BLACK, 600, 300);
+        let id = doc.add_text_layer("Type", text);
+        let layout = CutLayout {
+            media_width_mm: 800.0,
+            media_height_mm: 800.0,
+            origin_x_mm: 0.0,
+            origin_y_mm: 0.0,
+            ..CutLayout::default()
+        };
+        let cut = |doc: &CanvasDoc| {
+            build_cut_plan(doc, &[id], layout, CutterSettings::new(80, 100))
+                .expect("the letters fit the media")
+        };
+
+        let plain = cut(&doc);
+        assert!(plain.width_mm > 0.0, "the letter cuts");
+
+        let stroke = |position| LayerStyles {
+            stroke: editor_core::StrokeStyle {
+                enabled: true,
+                size: 2.0,
+                position,
+                ..Default::default()
+            },
+            ..LayerStyles::default()
+        };
+
+        doc.set_layer_styles(id, stroke(StrokePosition::Outside));
+        assert!(
+            doc.layer(id)
+                .is_some_and(|layer| layer.styles.stroke.enabled),
+            "the stroke style did not reach the layer"
+        );
+        let outside = cut(&doc);
+        assert!(
+            (outside.width_mm - (plain.width_mm + 4.0)).abs() < 0.6,
+            "outside stroke grew {} to {} mm instead of {} mm",
+            plain.width_mm,
+            outside.width_mm,
+            plain.width_mm + 4.0
+        );
+
+        doc.set_layer_styles(id, stroke(StrokePosition::Center));
+        let centre = cut(&doc);
+        assert!(
+            (centre.width_mm - (plain.width_mm + 2.0)).abs() < 0.6,
+            "centre stroke grew {} to {} mm instead of {} mm",
+            plain.width_mm,
+            centre.width_mm,
+            plain.width_mm + 2.0
+        );
+
+        doc.set_layer_styles(id, stroke(StrokePosition::Inside));
+        let inside = cut(&doc);
+        assert!(
+            (inside.width_mm - plain.width_mm).abs() < 0.01,
+            "inside stroke moved the silhouette from {} to {} mm",
+            plain.width_mm,
+            inside.width_mm
+        );
+        assert_eq!(
+            inside.path_count, plain.path_count,
+            "inside stroke added cut paths"
+        );
+
+        // A shadow to the right of the letters is a second silhouette that
+        // reaches further than the letters themselves.
+        doc.set_layer_styles(
+            id,
+            LayerStyles {
+                drop_shadow: editor_core::DropShadowStyle {
+                    enabled: true,
+                    distance: 8.0,
+                    angle_deg: 0.0,
+                    spread: 0.0,
+                    ..Default::default()
+                },
+                ..LayerStyles::default()
+            },
+        );
+        let shadow = cut(&doc);
+        assert!(
+            (shadow.width_mm - (plain.width_mm + 8.0)).abs() < 0.6,
+            "the shadow extended the cut to {} instead of {} mm",
+            shadow.width_mm,
+            plain.width_mm + 8.0
+        );
+        assert!(
+            shadow.path_count > plain.path_count,
+            "the shadow added no cut path: {} vs {}",
+            shadow.path_count,
+            plain.path_count
+        );
     }
 
     fn add_square(

@@ -31,6 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Type effects cut as real paths.** The stroke and drop shadow on a type
+  layer are no longer canvas-only. The cut grows the letters by an outside
+  stroke's full width or a centre stroke's half, so the counters shrink by the
+  same amount; an inside stroke leaves the letters' own line where it is. A
+  drop shadow adds an offset copy of the letter outlines, so the blade cuts the
+  shadow too. Effects are measured in the document's pixels, the way the canvas
+  draws them, so the cut matches the preview. A stroke or spread too wide for
+  the letters to carry is reported on the cut plan and the plain outlines are
+  cut instead of dropping the letters from the job.
 - **A right-click on the canvas opens the tool settings** where the pointer
   is: size, hardness, opacity, flow, spacing, blend mode, and colour for the
   brush and eraser, and tolerance, contiguity, opacity, and colour for the
@@ -57,9 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   width in millimetres and an outside, centre, or inside edge, a **Shadow**
   with an offset and a blur, and a **Glow** with a size, each with its own
   colour. They are the engine's non-destructive layer styles, so the letters
-  stay editable, a drag previews live, and the edit undoes as one step. The
-  effects draw on the canvas; the cutter still follows the letter outlines,
-  and expanding the stroke and shadow into cut paths is the next piece.
+  stay editable, a drag previews live, and the edit undoes as one step. They
+  draw on the canvas and now cut with the letters.
 - **New documents open on a sign or decal canvas.** **New Project** now leads
   with a canvas preset — decal (4 × 6 in), bumper sticker (3 × 8 in), small
   sign (12 × 18 in), yard sign (18 × 24 in), storefront sign (24 × 36 in), or

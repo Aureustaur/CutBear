@@ -3659,7 +3659,7 @@ impl DesignTools {
         if self.fx.has_any_effect() {
             ui.label(
                 RichText::new(
-                    "Effects draw on the canvas; the cutter still follows the letter outlines.",
+                    "Stroke and shadow cut too: the stroke widens the cut outline and the shadow adds an offset one. Glow stays on the canvas.",
                 )
                 .small()
                 .color(look::muted(ui)),
