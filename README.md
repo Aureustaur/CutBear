@@ -6,7 +6,11 @@
 
 **Completely local sign-vinyl cutting in Rust. No account, no AI, no nonsense.**
 
-![Version: v1.1.1](https://img.shields.io/badge/Version-v1.1.1-success.svg)![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)![Platform: Linux | Windows | macOS](https://img.shields.io/badge/Platform-Linux_%7C_Windows_%7C_macOS-orange.svg)![Stack: Rust | egui](https://img.shields.io/badge/Stack-Rust_%7C_egui-red.svg)![Local: No AI | No Telemetry](https://img.shields.io/badge/Local-No_AI_%7C_No_Telemetry-success.svg)
+  [![Version: v1.1.1](https://img.shields.io/badge/Version-v1.1.1-success.svg)](https://github.com/Aureustaur/CutBear/releases)
+  [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+  [![Platform: Linux | Windows | macOS](https://img.shields.io/badge/Platform-Linux_%7C_Windows_%7C_macOS-orange.svg)](#install)
+  [![Stack: Rust | egui](https://img.shields.io/badge/Stack-Rust_%7C_egui-red.svg)](#architecture--production-pipeline)
+  [![Local: No AI | No Telemetry](https://img.shields.io/badge/Local-No_AI_%7C_No_Telemetry-success.svg)](#why-cutbear)
 
 [**Releases**](https://github.com/Aureustaur/CutBear/releases) · [**Report Bug**](https://github.com/Aureustaur/CutBear/issues) · [**Request Feature**](https://github.com/Aureustaur/CutBear/issues) · [**Security**](SECURITY.md)
 
@@ -346,7 +350,7 @@ Copyright © 2026 **Aureus K'Tharr**. Licensed under the [**Apache License, Vers
 CutBear is an independent project and is not affiliated with, endorsed by, or sponsored by Adobe, Roland, or Graphtec. Photoshop and PSD are trademarks of Adobe Inc.
 
 <details>
-<summary><strong>View Full Acknowledgements, AI Collaborators < /> Open-Source Stack (Click to expand)</strong></summary>
+<summary><strong>View Full Acknowledgements, AI Collaborators &amp; Open-Source Stack (Click to expand)</strong></summary>
 
 ### Primary Author & Systems Architecture
 
